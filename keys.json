@@ -1,0 +1,11 @@
+{
+  "global": {
+    "cmd-shift-u": {
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "ai-usage-monitor"
+      }
+    }
+  }
+}

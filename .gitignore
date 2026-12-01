@@ -1,0 +1,7 @@
+.DS_Store
+gpui-kit.d.ts
+herdr.d.ts
+jsconfig.json
+mods/**/gpui-kit.d.ts
+mods/**/herdr.d.ts
+mods/**/jsconfig.json

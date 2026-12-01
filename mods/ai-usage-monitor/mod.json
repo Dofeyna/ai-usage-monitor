@@ -1,0 +1,41 @@
+{
+  "place": "none",
+  "title": "AI Usage",
+  "focusable": true,
+  "overlay": {
+    "kind": "window",
+    "key": "ai-usage-monitor",
+    "width": 480,
+    "height": 580
+  },
+  "palette": [
+    {
+      "title": "AI Usage: Open Split Pane (Right)",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "ai-usage-monitor" },
+      "group": "Usage",
+      "words": "antigravity quota tokens credits claude grok codex subscription"
+    },
+    {
+      "title": "AI Usage: Open Split Pane (Down)",
+      "command": "pane.split",
+      "args": { "direction": "down", "mod": "ai-usage-monitor" },
+      "group": "Usage",
+      "words": "antigravity quota tokens credits claude grok codex subscription"
+    },
+    {
+      "title": "AI Usage: Open in New Tab",
+      "command": "tab.new",
+      "args": { "name": "AI Usage", "mod": "ai-usage-monitor" },
+      "group": "Usage",
+      "words": "antigravity quota tokens credits claude grok codex subscription"
+    },
+    {
+      "title": "AI Usage: Toggle Floating Window",
+      "command": "mod.open",
+      "args": { "name": "ai-usage-monitor" },
+      "group": "Usage",
+      "words": "antigravity quota tokens credits claude grok codex subscription overlay"
+    }
+  ]
+}

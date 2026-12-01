@@ -1,0 +1,85 @@
+// Pure formatting & status helpers for usage meters and reset timers.
+
+const EPOCH_CUTOFF_MS = Date.UTC(2000, 0, 1);
+
+export function clampFraction(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+export function formatPercent(fraction) {
+  const pct = clampFraction(fraction) * 100;
+  if (pct === 0 || pct === 100) return `${Math.round(pct)}%`;
+  if (pct < 1) return "<1%";
+  return `${Math.round(pct)}%`;
+}
+
+export function parseResetTime(iso) {
+  if (!iso || typeof iso !== "string") return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < EPOCH_CUTOFF_MS) return null;
+  return ms;
+}
+
+export function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "now";
+  const totalMinutes = Math.floor(ms / 60000);
+  if (totalMinutes < 1) return "<1m";
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return `${minutes}m`;
+}
+
+export function formatResetClock(ms, now = Date.now()) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const current = new Date(now);
+  const sameDay =
+    d.getFullYear() === current.getFullYear() &&
+    d.getMonth() === current.getMonth() &&
+    d.getDate() === current.getDate();
+
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  if (sameDay) return `${hh}:${mm}`;
+
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[d.getMonth()]} ${d.getDate()}, ${hh}:${mm}`;
+}
+
+export function formatRelativeAge(timestampMs, now = Date.now()) {
+  if (!timestampMs) return "Not synced yet";
+  const diff = Math.max(0, now - timestampMs);
+  if (diff < 15000) return "Updated just now";
+  if (diff < 60000) return `Updated ${Math.floor(diff / 1000)}s ago`;
+  const mins = Math.floor(diff / 60000);
+  if (mins < 60) return `Updated ${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  return `Updated ${hrs}h ago`;
+}
+
+export function healthLevel(fraction) {
+  const f = clampFraction(fraction);
+  if (f <= 0.15) return "critical";
+  if (f <= 0.4) return "warning";
+  return "healthy";
+}
+
+export function healthColor(t, fraction) {
+  const level = healthLevel(fraction);
+  if (level === "critical") return t.blocked;
+  if (level === "warning") return t.working;
+  return t.done;
+}
+
+export function windowLabel(windowKey, fallbackName) {
+  if (windowKey === "5h") return "5-Hour Window";
+  if (windowKey === "weekly") return "Weekly Window";
+  if (windowKey === "daily") return "Daily Window";
+  if (windowKey === "monthly") return "Monthly Window";
+  return fallbackName || windowKey || "Quota";
+}
