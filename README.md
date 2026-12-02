@@ -11,12 +11,15 @@ A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and b
 - **Codex (`CDX`)** — Official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) for 5-hour/weekly windows, plan, and free reset credits.
 
 ### Optional Providers (Opt-in via `+`)
-Hidden by default so unused providers never clutter your tabs or run background checks — click **`+`** in the tab bar (or **Profiles** in the header) anytime to add or hide any of the 12 supported providers:
+Hidden by default so unused providers never clutter your tabs or run background checks — click **`+`** in the tab bar (or **Profiles** in the header) anytime to add or hide any of the **15 supported providers**:
 - **GitHub Copilot (`COP`)** — Read-only `/copilot_internal/user` quota snapshots (premium interactions, chat, completions, monthly reset) via `~/.config/github-copilot/` or `gh auth token`.
 - **Cursor (`CUR`)** — Read-only `/api/usage` monthly fast-request quota using your local Cursor desktop login (`state.vscdb`).
 - **OpenRouter (`OR`)** — Read-only `/api/v1/credits` and `/api/v1/auth/key` prepaid balance via `OPENROUTER_API_KEY` or `~/.openrouter/api_key`.
 - **DeepSeek (`DSK`)** — Official `/user/balance` prepaid wallet balance via `DEEPSEEK_API_KEY` or `~/.deepseek/api_key`.
 - **Kimi / Moonshot (`KMI`)** — Official `/v1/users/me/balance` prepaid wallet balance (`.ai` or `.cn`) via `MOONSHOT_API_KEY` or `~/.moonshot/api_key`.
+- **Z.ai / GLM (`ZAI`)** — Official `/api/monitor/usage/quota/limit` GLM Coding Plan quota windows via `ZAI_API_KEY` / `ZHIPU_API_KEY` or `~/.zai/api_key`.
+- **MiniMax (`MMX`)** — Official `/v1/api/openplatform/coding_plan/remains` Coding Plan allowances via `MINIMAX_API_KEY` or `~/.minimax/api_key`.
+- **Vercel AI Gateway (`VCL`)** — Official `/v1/credits` unified gateway balance via `AI_GATEWAY_API_KEY` or `~/.vercel-ai/api_key`.
 - **OpenAI API (`OAI`)** — Official `/v1/organization/costs` month-to-date USD spend via `OPENAI_ADMIN_KEY` (or `~/.openai/admin_key`, with optional `OPENAI_MONTHLY_BUDGET` cap).
 - **Ollama (`OLM`)** — Queries local `http://127.0.0.1:11434` (`/api/ps` & `/api/tags`) to display loaded models, VRAM usage, and system RAM headroom.
 - **LM Studio (`LMS`)** — Queries local `http://127.0.0.1:1234` (`/api/v0/models`) to report loaded local models, quantization, and context lengths.
@@ -38,6 +41,9 @@ Hidden by default so unused providers never clutter your tabs or run background 
 - **In-Panel Profile Manager & Alert Settings** — Click **Profiles** in the header to toggle visible providers, choose bottom-bar density, configure alert thresholds, toggle alert sounds, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
 - **One-Click Account Launch** — Click **Launch** on any account card (or switch suggestion) to open a new Herdr tab running that agent with its profile environment already exported.
 - **24-Hour Quota Timeline Sparkline & Daily Burn** — Persists rolling snapshots across restarts in `localStorage` and renders a native 24-bar hourly timeline plus `Today -X%` burn total inside every provider and account card.
+- **Window Pacing Markers** — Every rolling quota bar (`5h`, `24h`, `7d`, `30d`) renders a vertical expected-remaining pace tick and status (`On pace`, `Fast pace (-X%)`, or `+X% headroom`) comparing quota left against time remaining in the window.
+- **Local Token, Cache Hit % & Subscription ROI** — Parses local Claude Code and Codex session `.jsonl` counters on-device (never reads prompts) to display Today & 7-day token volume, context cache efficiency (`% cache hit`), API-equivalent USD value, and top projects.
+- **One-Click Copy Summary** — Click **Copy** in the panel header to copy a clean, privacy-safe plain-text status summary of your quotas and local ROI to the clipboard.
 
 ## Installation (on the machine running Herdr.app)
 

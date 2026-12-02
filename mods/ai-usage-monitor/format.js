@@ -148,7 +148,7 @@ export function formatCreditsTag(providerId, credits) {
   if (providerId === "openrouter" && credits.display && credits.display !== "—") {
     return credits.display;
   }
-  if ((providerId === "deepseek" || providerId === "kimi" || providerId === "openai-api") && credits.display) {
+  if ((providerId === "deepseek" || providerId === "kimi" || providerId === "openai-api" || providerId === "vercel-gateway") && credits.display) {
     return credits.display;
   }
   if (providerId === "cursor" && credits.display && credits.display.includes("/")) {
@@ -242,6 +242,51 @@ export function buildSparkline(history, currentFrac, now = Date.now(), slotCount
     minPct: Math.round(minFrac * 100),
     maxPct: Math.round(maxFrac * 100),
   };
+}
+
+export function formatTokensCompact(count) {
+  const n = Number(count);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(Math.round(n));
+}
+
+const WINDOW_DURATION_MS = {
+  "5h": 5 * 3600 * 1000,
+  daily: 24 * 3600 * 1000,
+  weekly: 7 * 24 * 3600 * 1000,
+  monthly: 30 * 24 * 3600 * 1000,
+};
+
+/**
+ * Compares remaining quota against remaining time in a rolling window to compute
+ * an expected-remaining pace marker (0..100%) and ahead/behind schedule status.
+ */
+export function computeWindowPace(windowKey, remainingFraction, resetMs, now = Date.now()) {
+  const winMs = WINDOW_DURATION_MS[windowKey];
+  if (!winMs || !resetMs || resetMs <= now) return null;
+  const timeLeftMs = resetMs - now;
+  if (timeLeftMs > winMs * 1.05) return null;
+
+  const expectedRemaining = clampFraction(timeLeftMs / winMs);
+  const actualRemaining = clampFraction(remainingFraction);
+  const delta = actualRemaining - expectedRemaining;
+  const expectedPct = Math.round(expectedRemaining * 100);
+  const deltaPct = Math.round(delta * 100);
+
+  let status = "steady";
+  let label = "On pace";
+  if (delta <= -0.15) {
+    status = "fast";
+    label = `Fast pace (${deltaPct}%)`;
+  } else if (delta >= 0.15) {
+    status = "ahead";
+    label = `+${deltaPct}% headroom`;
+  }
+
+  return { expectedRemaining, expectedPct, deltaPct, status, label };
 }
 
 export function findSwitchSuggestion(liveItems, threshold = 0.2) {

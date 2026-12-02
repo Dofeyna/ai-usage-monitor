@@ -50,6 +50,9 @@ import { cursorProvider } from "./cursor.js";
 import { openrouterProvider } from "./openrouter.js";
 import { deepseekProvider } from "./deepseek.js";
 import { kimiProvider } from "./kimi.js";
+import { zaiProvider } from "./zai.js";
+import { minimaxProvider } from "./minimax.js";
+import { vercelGatewayProvider } from "./vercelGateway.js";
 import { openaiApiProvider } from "./openaiApi.js";
 import { ollamaProvider } from "./ollama.js";
 import { lmstudioProvider } from "./lmstudio.js";
@@ -64,6 +67,9 @@ export const PROVIDERS = [
   openrouterProvider,
   deepseekProvider,
   kimiProvider,
+  zaiProvider,
+  minimaxProvider,
+  vercelGatewayProvider,
   openaiApiProvider,
   ollamaProvider,
   lmstudioProvider,

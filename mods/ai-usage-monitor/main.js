@@ -26,6 +26,7 @@ import {
 } from "herdr";
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
+import { fetchLocalTokens } from "./providers/localTokens.js";
 import {
   ACCOUNTS_FILENAME,
   accountCacheKey,
@@ -44,9 +45,11 @@ import {
   formatAccountSummary,
   formatAccountTag,
   formatCreditsTag,
+  formatTokensCompact,
   estimateBurnEta,
   buildSparkline,
   computeDailyBurn,
+  computeWindowPace,
   findSwitchSuggestion,
   healthColor,
   windowLabel,
@@ -58,6 +61,7 @@ const SHARED_ERRORS_KEY = "ai-usage-monitor.errors.v4";
 const SHARED_HISTORY_KEY = "ai-usage-monitor.history.v2";
 const LOCAL_HISTORY_KEY = "ai-usage-monitor.history.24h.v1";
 const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
+const SHARED_TOKENS_KEY = "ai-usage-monitor.tokens.v1";
 const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
 const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
 const CLOCK_TICK_MS = 60 * 1000;
@@ -297,6 +301,28 @@ function buildCheckFixtures(now) {
         tailscale: { connected: true, ip: "100.64.0.1" },
       },
     },
+    tokens: {
+      local: {
+        machine: null,
+        fetchedAt: now,
+        today: { tokens: 12400000, cacheHitPct: 96, costUsd: 18.4, turns: 142 },
+        week: { tokens: 48200000, cacheHitPct: 95, costUsd: 74.2, turns: 510 },
+        byProvider: {
+          claude: {
+            today: { tokens: 9800000, cacheHitPct: 97, costUsd: 16.5, turns: 102 },
+            week: { tokens: 38000000, cacheHitPct: 96, costUsd: 66.1, turns: 390 },
+          },
+          codex: {
+            today: { tokens: 2600000, cacheHitPct: 92, costUsd: 1.9, turns: 40 },
+            week: { tokens: 10200000, cacheHitPct: 91, costUsd: 8.1, turns: 120 },
+          },
+        },
+        topProjects: [
+          { name: "app", costUsd: 42.3, tokens: 25000000 },
+          { name: "dotfiles", costUsd: 19.8, tokens: 14000000 },
+        ],
+      },
+    },
   };
 }
 
@@ -328,8 +354,11 @@ export default class AIUsageMonitor extends View {
     this.profileDirInput = InputState.new({ placeholder: "Config dir (e.g. ~/.claude-work)" });
     this.loading = {};
     this.loadingHealth = {};
+    this.loadingTokens = {};
     this.lastPollAt = {};
     this.lastHealthPollAt = {};
+    this.lastTokensPollAt = {};
+    this.copiedUntil = 0;
     this.lastScopeKey = this.scopeKey();
     this.lastBarHidden = null;
     this.lastBarWidth = null;
@@ -696,6 +725,17 @@ export default class AIUsageMonitor extends View {
     setShared(SHARED_HEALTH_KEY, { ...prev, [mKey]: health });
   }
 
+  readTokensMap() {
+    if (this.checkFixtures) return this.checkFixtures.tokens;
+    return readSharedObject(SHARED_TOKENS_KEY, {});
+  }
+
+  writeTokens(machine, data) {
+    const mKey = machine || "local";
+    const prev = readSharedObject(SHARED_TOKENS_KEY, {});
+    setShared(SHARED_TOKENS_KEY, { ...prev, [mKey]: data });
+  }
+
   readErrors() {
     return readSharedObject(SHARED_ERRORS_KEY, {});
   }
@@ -998,6 +1038,7 @@ export default class AIUsageMonitor extends View {
     }
     for (const m of machinesList) {
       this.refreshHealth(cx, force, m);
+      this.refreshLocalTokens(cx, force, m);
     }
   }
 
@@ -1083,6 +1124,111 @@ export default class AIUsageMonitor extends View {
         cx.notify();
       }
     });
+  }
+
+  refreshLocalTokens(cx, force = false, machine = this.activeSpaceMachine()) {
+    const mKey = machine || "local";
+    if (this.loadingTokens[mKey]) return;
+    const cached = this.readTokensMap()[mKey];
+    const now = Date.now();
+    const last = Math.max(this.lastTokensPollAt[mKey] || 0, cached?.fetchedAt || 0);
+    if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
+
+    this.loadingTokens[mKey] = true;
+    this.lastTokensPollAt[mKey] = now;
+    cx.spawn(async (cx) => {
+      try {
+        const data = await fetchLocalTokens({ exec, machine });
+        this.writeTokens(machine, data);
+      } catch {
+        // Optional local stats; stay quiet on failure.
+      } finally {
+        this.loadingTokens[mKey] = false;
+        cx.notify();
+      }
+    });
+  }
+
+  copySummary(cx) {
+    const machinesList = this.targetMachines();
+    const snapshots = this.readSnapshots();
+    const liveItems = this.allLiveItems(machinesList, snapshots);
+    const lines = ["AI Usage Monitor"];
+    for (const { provider, entry, snap } of liveItems) {
+      const label = entry.label ? ` (${entry.label})` : "";
+      const reset =
+        snap.nextResetMs && snap.nextResetMs > this.now
+          ? ` · resets in ${formatDuration(snap.nextResetMs - this.now)}`
+          : "";
+      const buckets = this.compactBucketLine(snap);
+      lines.push(`- ${provider.shortName}${label}: ${snap.summary}${buckets ? ` [${buckets}]` : ""}${reset}`);
+    }
+    const tokSummary = this.aggregateLocalTokens(machinesList);
+    if (tokSummary && tokSummary.week.tokens > 0) {
+      lines.push(
+        `Local ROI: $${tokSummary.today.costUsd.toFixed(2)} today (${formatTokensCompact(tokSummary.today.tokens)} tok, ${tokSummary.today.cacheHitPct}% cache) · $${tokSummary.week.costUsd.toFixed(2)} / 7d`,
+      );
+    }
+    const text = lines.join("\n");
+    cx.spawn(async (cx) => {
+      try {
+        const cmd =
+          window()?.platform === "macos"
+            ? "pbcopy"
+            : "if command -v wl-copy >/dev/null 2>&1; then wl-copy; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard; fi";
+        await exec("/bin/sh", ["-lc", `printf '%s' "$1" | ${cmd}`, "--", text], { timeout: 3000 });
+        this.copiedUntil = Date.now() + 2000;
+        cx.notify();
+        await cx.sleep(2100);
+        cx.notify();
+      } catch {
+        // Ignore clipboard errors.
+      }
+    });
+  }
+
+  aggregateLocalTokens(machinesList) {
+    const map = this.readTokensMap();
+    const today = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
+    const week = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
+    const projMap = new Map();
+    let count = 0;
+
+    for (const m of machinesList) {
+      const d = map[m || "local"];
+      if (!d || (!d.today?.tokens && !d.week?.tokens)) continue;
+      count++;
+      if (d.today) {
+        today.tokens += d.today.tokens || 0;
+        today.costUsd += d.today.costUsd || 0;
+        today.cacheWeighted += (d.today.tokens || 0) * (d.today.cacheHitPct || 0);
+        today.turns += d.today.turns || 0;
+      }
+      if (d.week) {
+        week.tokens += d.week.tokens || 0;
+        week.costUsd += d.week.costUsd || 0;
+        week.cacheWeighted += (d.week.tokens || 0) * (d.week.cacheHitPct || 0);
+        week.turns += d.week.turns || 0;
+      }
+      for (const p of d.topProjects || []) {
+        const prev = projMap.get(p.name) || { name: p.name, costUsd: 0, tokens: 0 };
+        prev.costUsd += p.costUsd || 0;
+        prev.tokens += p.tokens || 0;
+        projMap.set(p.name, prev);
+      }
+    }
+    if (count === 0) return null;
+    return {
+      today: {
+        ...today,
+        cacheHitPct: today.tokens > 0 ? Math.round(today.cacheWeighted / today.tokens) : 0,
+      },
+      week: {
+        ...week,
+        cacheHitPct: week.tokens > 0 ? Math.round(week.cacheWeighted / week.tokens) : 0,
+      },
+      topProjects: [...projMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 3),
+    };
   }
 
   openSplitPane(providerId) {
@@ -1647,6 +1793,25 @@ export default class AIUsageMonitor extends View {
       )
       .child(
         div()
+          .id("copy-summary-btn")
+          .px(7)
+          .h(24)
+          .flex()
+          .items_center()
+          .rounded(6)
+          .border(1)
+          .border_color(Date.now() < this.copiedUntil ? t.done : t.border)
+          .bg(t.surface)
+          .text_size(10.5)
+          .text_color(Date.now() < this.copiedUntil ? t.done : t.muted)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => this.copySummary(cx))
+          .child(Date.now() < this.copiedUntil ? "Copied" : "Copy"),
+      )
+      .child(
+        div()
           .id("toggle-settings")
           .px(7)
           .h(24)
@@ -2105,6 +2270,7 @@ export default class AIUsageMonitor extends View {
     const healthRows = machinesList
       .map((m) => ({ host: m || "local", line: this.formatHealthLine(healthMap[m || "local"]) }))
       .filter((x) => Boolean(x.line));
+    const localTokens = this.aggregateLocalTokens(machinesList);
 
     return v_flex()
       .gap(11)
@@ -2289,6 +2455,107 @@ export default class AIUsageMonitor extends View {
                 );
             }),
           ),
+      )
+      .when(Boolean(localTokens && localTokens.week.tokens > 0), (el) =>
+        el.child(
+          v_flex()
+            .id("ov-local-roi")
+            .p(10)
+            .gap(6)
+            .rounded(8)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .child(
+                  div()
+                    .text_size(10)
+                    .font_medium()
+                    .text_color(t.dim)
+                    .child("LOCAL TOKENS & API-EQUIVALENT ROI"),
+                )
+                .child(
+                  div()
+                    .text_size(10)
+                    .text_color(t.done)
+                    .child(`${localTokens.week.cacheHitPct}% cache hit`),
+                ),
+            )
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .child(
+                  v_flex()
+                    .gap(1)
+                    .child(
+                      div()
+                        .text_size(13)
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .child(`$${localTokens.today.costUsd.toFixed(2)} today`),
+                    )
+                    .child(
+                      div()
+                        .text_size(10)
+                        .text_color(t.muted)
+                        .child(
+                          `${formatTokensCompact(localTokens.today.tokens)} tok · ${localTokens.today.turns} turns`,
+                        ),
+                    ),
+                )
+                .child(
+                  v_flex()
+                    .items_end()
+                    .gap(1)
+                    .child(
+                      div()
+                        .text_size(13)
+                        .font_semibold()
+                        .text_color(t.muted)
+                        .child(`$${localTokens.week.costUsd.toFixed(2)} / 7d`),
+                    )
+                    .child(
+                      div()
+                        .text_size(10)
+                        .text_color(t.dim)
+                        .child(`${formatTokensCompact(localTokens.week.tokens)} tok`),
+                    ),
+                ),
+            )
+            .when(localTokens.topProjects.length > 0, (el2) =>
+              el2.child(
+                h_flex()
+                  .pt(5)
+                  .border_t(1)
+                  .border_color(t.border)
+                  .gap(6)
+                  .flex_wrap()
+                  .items_center()
+                  .child(div().text_size(10).text_color(t.dim).child("Top 7d:"))
+                  .children(
+                    localTokens.topProjects.map((proj, i) =>
+                      div()
+                        .id(`roi-proj-${i}`)
+                        .px(6)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.background)
+                        .border(1)
+                        .border_color(t.border)
+                        .text_size(10)
+                        .text_color(t.muted)
+                        .child(`${proj.name} $${proj.costUsd.toFixed(2)}`),
+                    ),
+                  ),
+              ),
+            ),
+        ),
       )
       .when(healthRows.length > 0, (el) =>
         el.child(
@@ -2817,6 +3084,9 @@ export default class AIUsageMonitor extends View {
     const pctNum = Math.round(frac * 100);
     const usedPct = Math.max(0, 100 - pctNum);
     const barColor = healthColor(t, frac);
+    const pace = computeWindowPace(bucket.window, frac, bucket.resetMs, this.now);
+    const paceColor =
+      pace?.status === "fast" ? t.working : pace?.status === "ahead" ? t.done : t.dim;
     const resetText = bucket.resetMs
       ? `Resets in ${formatDuration(bucket.resetMs - this.now)} (${formatResetClock(bucket.resetMs, this.now)})`
       : bucket.description
@@ -2856,6 +3126,7 @@ export default class AIUsageMonitor extends View {
       )
       .child(
         h_flex()
+          .relative()
           .w_full()
           .h(7)
           .rounded_full()
@@ -2863,9 +3134,30 @@ export default class AIUsageMonitor extends View {
           .overflow_hidden()
           .when(pctNum > 0, (el) =>
             el.child(div().h_full().w(`${pctNum}%`).rounded_full().bg(barColor)),
+          )
+          .when(Boolean(pace && pace.expectedPct > 2 && pace.expectedPct < 98), (el) =>
+            el.child(
+              div()
+                .absolute()
+                .top(0)
+                .bottom(0)
+                .left(`${pace.expectedPct}%`)
+                .w(2)
+                .bg(t.foreground),
+            ),
           ),
       )
-      .child(div().text_size(11).text_color(t.muted).child(resetText));
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .text_size(11)
+          .child(div().text_color(t.muted).truncate().child(resetText))
+          .when(Boolean(pace), (el) =>
+            el.child(div().flex_none().text_size(10).text_color(paceColor).child(pace.label)),
+          ),
+      );
   }
 
   renderGroupCard(t, scopePrefix, group) {
