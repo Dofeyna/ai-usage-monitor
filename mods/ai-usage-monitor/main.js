@@ -139,15 +139,21 @@ function buildCheckFixtures(now) {
 }
 
 export default class AIUsageMonitor extends View {
+  isBarMode() {
+    return this.isBar || props()?.mode === "bar";
+  }
+
   init(initialProps, cx) {
     this.handle = cx.focus_handle();
-    this.isBar = initialProps?.mode === "bar";
+    const p = props() || initialProps || {};
+    this.isBar = p?.mode === "bar";
     const prefs = this.readPrefs();
-    this.selectedId = initialProps?.provider || prefs.selectedId || "antigravity";
-    this.localMachineOverride = initialProps?.machine ?? null;
+    this.selectedId = p?.provider || prefs.selectedId || "antigravity";
+    this.localMachineOverride = p?.machine ?? null;
     this.showInfo = false;
     this.loading = {};
     this.lastPollAt = {};
+    this.lastMachine = this.targetMachine();
     this.now = Date.now();
     this.checkSnapshots = null;
 
@@ -160,7 +166,7 @@ export default class AIUsageMonitor extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
-        if (cmd === "focus" && !this.isBar) {
+        if (cmd === "focus" && !this.isBarMode()) {
           this.handle.focus();
         } else if (cmd === "refresh") {
           this.refreshAll(cx, true);
@@ -173,12 +179,23 @@ export default class AIUsageMonitor extends View {
     cx.timer.every(CLOCK_TICK_MS, (cx) => {
       if (window()?.visible === false) return;
       this.now = Date.now();
+      this.lastMachine = this.targetMachine();
       const currentPrefs = this.readPrefs();
       if (currentPrefs.autoRefresh !== false) {
         this.refreshAll(cx, false);
         return;
       }
       cx.notify();
+    });
+
+    // If the user switches to a space on another machine, sync uncached data promptly.
+    cx.timer.every(10 * 1000, (cx) => {
+      if (window()?.visible === false) return;
+      const current = this.targetMachine();
+      if (current !== this.lastMachine) {
+        this.lastMachine = current;
+        this.refreshAll(cx, false);
+      }
     });
 
     // Initial sync for any stale or uncached providers.
@@ -391,95 +408,43 @@ export default class AIUsageMonitor extends View {
   }
 
   renderHoverCardContent(t, machine, snapshots, errors) {
-    const stop = (_e, cx) => cx.stop_propagation();
-    const hasRemotes = this.availableMachines().length > 0;
-    const anyLoading = PROVIDERS.some((p) => this.loading[cacheKey(machine, p.id)]);
+    let newestAt = 0;
+    for (const p of PROVIDERS) {
+      const snap = snapshots[cacheKey(machine, p.id)];
+      if (snap?.fetchedAt && snap.fetchedAt > newestAt) newestAt = snap.fetchedAt;
+    }
+    const meta = [
+      machine || "local",
+      newestAt ? formatRelativeAge(newestAt, this.now) : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
 
     return v_flex()
-      .w(360)
-      .p(12)
-      .gap(10)
-      .rounded(10)
+      .w(276)
+      .px(11)
+      .py(9)
+      .gap(7)
+      .rounded(8)
       .bg(t.popover)
       .border(1)
       .border_color(t.border)
-      .shadow_lg()
+      .shadow_md()
       .text_color(t.foreground)
       .child(
         h_flex()
           .items_center()
           .justify_between()
           .gap(8)
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(
-                svg("mods/ai-usage-monitor/icons/gauge.svg")
-                  .size(14)
-                  .text_color(t.accent),
-              )
-              .child(div().text_size(12.5).font_semibold().child("AI Usage")),
-          )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .when(hasRemotes, (el) =>
-                el.child(
-                  div()
-                    .id("bar-cycle-machine")
-                    .px(7)
-                    .h(22)
-                    .flex()
-                    .items_center()
-                    .rounded(5)
-                    .border(1)
-                    .border_color(t.border)
-                    .bg(t.surface)
-                    .text_size(10.5)
-                    .text_color(t.muted)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .on_mouse_down("left", stop)
-                    .on_click((_e, cx) => this.cycleMachine(cx))
-                    .child(this.machineLabel(machine)),
-                ),
-              )
-              .child(
-                h_flex()
-                  .id("bar-refresh-all")
-                  .px(7)
-                  .h(22)
-                  .gap(4)
-                  .items_center()
-                  .rounded(5)
-                  .border(1)
-                  .border_color(t.border)
-                  .bg(t.raised)
-                  .text_size(10.5)
-                  .text_color(anyLoading ? t.dim : t.foreground)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => this.refreshAll(cx, true))
-                  .child(
-                    anyLoading
-                      ? svg("mods/ai-usage-monitor/icons/refresh.svg")
-                          .size(11)
-                          .text_color(t.accent)
-                          .spin(900)
-                      : svg("mods/ai-usage-monitor/icons/refresh.svg")
-                          .size(11)
-                          .text_color(t.muted),
-                  )
-                  .child(anyLoading ? "Sync" : "Refresh"),
-              ),
-          ),
+          .pb(4)
+          .border_b(1)
+          .border_color(t.border)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("AI Usage"))
+          .child(div().text_size(10).text_color(t.dim).truncate().child(meta)),
       )
       .child(
         v_flex()
-          .gap(6)
+          .gap(7)
           .children(
             PROVIDERS.map((p) => {
               const key = cacheKey(machine, p.id);
@@ -487,31 +452,23 @@ export default class AIUsageMonitor extends View {
               const err = errors[key];
               const isLoad = Boolean(this.loading[key]);
               const frac = snap ? clampFraction(snap.lowestRemaining) : 0;
-              const pctNum = snap ? Math.round(frac * 100) : 0;
               const barColor = snap ? healthColor(t, frac) : t.dim;
-              const acctText = snap?.account?.plan || snap?.account?.email || p.subtitle;
-              const resetText = snap?.nextResetMs
-                ? `Resets ${formatDuration(snap.nextResetMs - this.now)}`
+              const detailLeft = snap
+                ? this.compactBucketLine(snap)
+                : isLoad
+                  ? "Syncing…"
+                  : err
+                    ? "Unavailable"
+                    : "Waiting…";
+              const detailRight = snap?.nextResetMs
+                ? `resets ${formatDuration(snap.nextResetMs - this.now)}`
                 : snap
-                  ? "Fresh"
-                  : isLoad
-                    ? "Syncing…"
-                    : err
-                      ? "Unavailable"
-                      : "Not synced";
+                  ? "fresh"
+                  : "";
 
               return v_flex()
                 .id(`hover-row-${p.id}`)
-                .p(8)
-                .gap(5)
-                .rounded(8)
-                .bg(t.surface)
-                .border(1)
-                .border_color(t.border)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).border_color(t.accent))
-                .on_mouse_down("left", stop)
-                .on_click(() => this.openFullWindow(p.id))
+                .gap(2)
                 .child(
                   h_flex()
                     .items_center()
@@ -519,108 +476,48 @@ export default class AIUsageMonitor extends View {
                     .gap(8)
                     .child(
                       h_flex()
-                        .flex_1()
-                        .min_w(0)
                         .gap(6)
                         .items_center()
                         .child(div().size(6).rounded_full().flex_none().bg(barColor))
                         .child(
                           div()
-                            .text_size(12)
-                            .font_semibold()
+                            .text_size(11.5)
+                            .font_medium()
                             .text_color(t.foreground)
                             .child(p.shortName),
-                        )
-                        .when(Boolean(acctText), (el) =>
-                          el.child(
-                            div()
-                              .text_size(10.5)
-                              .text_color(t.dim)
-                              .truncate()
-                              .child(acctText),
-                          ),
                         ),
                     )
                     .child(
                       div()
-                        .text_size(12)
+                        .text_size(11.5)
                         .font_semibold()
                         .text_color(snap ? barColor : t.dim)
                         .child(snap ? snap.summary : isLoad ? "…" : "—"),
                     ),
                 )
-                .when(Boolean(snap), (el) =>
-                  el
-                    .child(
-                      h_flex()
-                        .w_full()
-                        .h(4)
-                        .rounded_full()
-                        .bg(t.border)
-                        .overflow_hidden()
-                        .when(pctNum > 0, (el2) =>
-                          el2.child(div().h_full().w(`${pctNum}%`).rounded_full().bg(barColor)),
-                        ),
-                    )
-                    .child(
-                      h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(8)
-                        .text_size(10)
-                        .text_color(t.muted)
-                        .child(div().truncate().child(this.compactBucketLine(snap)))
-                        .child(div().flex_none().text_color(t.dim).child(resetText)),
+                .child(
+                  h_flex()
+                    .pl(12)
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .text_size(10)
+                    .child(div().text_color(t.muted).truncate().child(detailLeft))
+                    .when(Boolean(detailRight), (el) =>
+                      el.child(div().flex_none().text_color(t.dim).child(detailRight)),
                     ),
-                )
-                .when(!snap && Boolean(err), (el) =>
-                  el.child(
-                    div()
-                      .text_size(10)
-                      .text_color(t.dim)
-                      .truncate()
-                      .child(err),
-                  ),
                 );
             }),
-          ),
-      )
-      .child(
-        h_flex()
-          .pt(2)
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .text_size(10.5)
-          .text_color(t.dim)
-          .child("Click a provider for full view")
-          .child(
-            div()
-              .id("bar-open-split")
-              .px(7)
-              .py(3)
-              .rounded(5)
-              .bg(t.surface)
-              .border(1)
-              .border_color(t.border)
-              .text_color(t.muted)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_mouse_down("left", stop)
-              .on_click(() => this.openSplitPane(this.selectedId))
-              .child("Split Pane"),
           ),
       );
   }
 
   renderBar(t, machine, snapshots, errors) {
-    const stop = (_e, cx) => cx.stop_propagation();
-
     const trigger = h_flex()
       .id("ai-usage-bar-trigger")
-      .h_full()
-      .px(8)
-      .gap(4)
+      .h(27)
+      .px(10)
+      .gap(10)
       .items_center()
       .justify_end()
       .children(
@@ -636,23 +533,16 @@ export default class AIUsageMonitor extends View {
           const valColor = snap
             ? snap.lowestRemaining <= 0.4
               ? healthColor(t, snap.lowestRemaining)
-              : t.foreground
+              : t.muted
             : t.dim;
           const valText = snap ? snap.summary : isLoad ? "…" : "—";
 
           return h_flex()
-            .id(`bar-pill-${p.id}`)
-            .h(20)
-            .px(6)
+            .id(`bar-item-${p.id}`)
             .gap(4)
             .items_center()
-            .rounded(5)
-            .cursor_pointer()
-            .hover((s) => s.bg(t.hover))
-            .on_mouse_down("left", stop)
-            .on_click(() => this.openFullWindow(p.id))
-            .child(div().size(5).rounded_full().bg(dotColor))
-            .child(div().text_size(10.5).text_color(t.dim).child(p.code))
+            .child(div().size(5).rounded_full().flex_none().bg(dotColor))
+            .child(div().text_size(11).text_color(t.dim).child(p.code))
             .child(div().text_size(11).font_medium().text_color(valColor).child(valText));
         }),
       );
@@ -669,8 +559,8 @@ export default class AIUsageMonitor extends View {
       .child(
         HoverCard.new("ai-usage-bar-hover")
           .anchor("bottom_right")
-          .open_delay(160)
-          .close_delay(280)
+          .open_delay(120)
+          .close_delay(180)
           .trigger(trigger)
           .content(this.renderHoverCardContent(t, machine, snapshots, errors)),
       );
@@ -1232,7 +1122,7 @@ export default class AIUsageMonitor extends View {
     const snapshots = this.readSnapshots();
     const errors = this.readErrors();
 
-    if (this.isBar) {
+    if (this.isBarMode()) {
       return this.renderBar(t, machine, snapshots, errors);
     }
 

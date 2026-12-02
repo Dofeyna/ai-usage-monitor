@@ -91,7 +91,7 @@ with open(path, "r", encoding="utf-8") as f:
 bar_block = {
     "id": "ai-usage-bar",
     "type": "block",
-    "size": {"px": 348},
+    "size": {"px": 328},
     "content": {
         "mod": "ai-usage-monitor",
         "props": {"mode": "bar"},
