@@ -683,11 +683,22 @@ export default class AIUsageMonitor extends View {
     if (!d?.ok || !Array.isArray(d.found)) return null;
     return planDetection({
       enabled: this.readPrefs().enabledProviders,
-      found: d.found,
+      // A provider that is returning usage works, wherever its CLI lives.
+      found: [...new Set([...d.found, ...this.workingProviders()])],
       complete: d.complete !== false,
       order: PROVIDERS.map((p) => p.id),
       keep: this.readCustomAccounts().filter((a) => a.enabled !== false).map((a) => a.provider),
     });
+  }
+
+  /** Providers with a successful usage reading in the last 7 days, on any machine. */
+  workingProviders() {
+    const cutoff = Date.now() - 7 * 86400 * 1000;
+    const ids = new Set();
+    for (const snap of Object.values(this.readSnapshots())) {
+      if (snap?.providerId && (snap.fetchedAt || 0) > cutoff) ids.add(snap.providerId);
+    }
+    return [...ids];
   }
 
   applyDetection(cx) {
@@ -736,8 +747,9 @@ export default class AIUsageMonitor extends View {
       plan = this.detectionPlan();
       if (!plan?.changed) {
         if (!d.manual) return null;
-        text = d.found.length
-          ? `${checked} Everything found is already shown: ${d.found.map((id) => getProvider(id).shortName + foundOn(id)).join(", ")}.${skipped}`
+        const shown = [...new Set([...d.found, ...this.workingProviders()])];
+        text = shown.length
+          ? `${checked} Everything found is already shown: ${shown.map((id) => getProvider(id).shortName + foundOn(id)).join(", ")}.${skipped}`
           : `${checked} No AI tools or API keys found.${skipped} Use + to pick providers.`;
         plan = null;
       } else {
