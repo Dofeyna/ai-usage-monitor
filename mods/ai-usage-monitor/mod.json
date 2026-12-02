@@ -5,10 +5,25 @@
   "overlay": {
     "kind": "window",
     "key": "ai-usage-monitor",
+    "keep": true,
     "width": 480,
     "height": 580
   },
   "palette": [
+    {
+      "title": "AI Usage: Toggle Side Panel (All Tabs)",
+      "command": "layout.toggle",
+      "args": { "id": "ai-usage-panel" },
+      "group": "Usage",
+      "words": "antigravity quota tokens credits claude grok codex subscription panel drawer"
+    },
+    {
+      "title": "AI Usage: Toggle Floating Window",
+      "command": "mod.open",
+      "args": { "name": "ai-usage-monitor" },
+      "group": "Usage",
+      "words": "antigravity quota tokens credits claude grok codex subscription overlay"
+    },
     {
       "title": "AI Usage: Open Split Pane (Right)",
       "command": "pane.split",
@@ -29,13 +44,6 @@
       "args": { "name": "AI Usage", "mod": "ai-usage-monitor" },
       "group": "Usage",
       "words": "antigravity quota tokens credits claude grok codex subscription"
-    },
-    {
-      "title": "AI Usage: Toggle Floating Window",
-      "command": "mod.open",
-      "args": { "name": "ai-usage-monitor" },
-      "group": "Usage",
-      "words": "antigravity quota tokens credits claude grok codex subscription overlay"
     }
   ]
 }

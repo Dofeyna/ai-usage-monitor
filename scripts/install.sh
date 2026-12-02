@@ -38,23 +38,38 @@ if [[ "$WITH_KEYBIND" -eq 1 ]]; then
   else
     SHORTCUT="ctrl-shift-u"
   fi
+  USE_PANEL=0
+  if [[ "$WITH_BAR" -eq 1 ]] || [[ -f "$HERDR_HOME/layouts/$LAYOUT_NAME.json" ]]; then
+    USE_PANEL=1
+  fi
 
   if [[ -f "$KEYS_FILE" ]]; then
-    python3 - "$KEYS_FILE" "$SHORTCUT" <<'PY'
+    python3 - "$KEYS_FILE" "$SHORTCUT" "$USE_PANEL" <<'PY'
 import json, sys
-path, shortcut = sys.argv[1], sys.argv[2]
+path, shortcut, use_panel = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
 global_map = data.setdefault("global", {})
-if shortcut not in global_map:
-    global_map[shortcut] = {
-        "command": "pane.split",
-        "args": {"direction": "right", "mod": "ai-usage-monitor"},
-    }
+desired = (
+    {"command": "layout.toggle", "args": {"id": "ai-usage-panel"}}
+    if use_panel
+    else {"command": "pane.split", "args": {"direction": "right", "mod": "ai-usage-monitor"}}
+)
+existing = global_map.get(shortcut)
+is_ours = (
+    isinstance(existing, dict)
+    and (
+        (existing.get("command") == "pane.split" and (existing.get("args") or {}).get("mod") == "ai-usage-monitor")
+        or (existing.get("command") == "layout.toggle" and (existing.get("args") or {}).get("id") == "ai-usage-panel")
+    )
+)
+if existing is None or (is_ours and existing != desired):
+    global_map[shortcut] = desired
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
-    print(f"Added {shortcut} to {path}")
+    action = "Updated" if existing is not None else "Added"
+    print(f"{action} {shortcut} -> {desired['command']} in {path}")
 else:
     print(f"{shortcut} already set in {path} (left unchanged)")
 PY
@@ -98,14 +113,26 @@ bar_block = {
     },
 }
 
-def patch_node(node):
+panel_block = {
+    "id": "ai-usage-panel",
+    "type": "block",
+    "hidden": True,
+    "size": {"px": 390},
+    "min": 300,
+    "max": 640,
+    "content": {
+        "mod": "ai-usage-monitor",
+        "props": {"mode": "panel"},
+    },
+}
+
+def patch_status(node):
     if not isinstance(node, dict):
         return False
     children = node.get("children")
     if isinstance(children, list):
         for i, child in enumerate(children):
             if isinstance(child, dict) and child.get("id") == "status":
-                # Already converted to a row?
                 if child.get("type") == "row":
                     sub = child.setdefault("children", [])
                     for j, sc in enumerate(sub):
@@ -114,7 +141,6 @@ def patch_node(node):
                             return True
                     sub.append(bar_block)
                     return True
-                # Original workspace-status block -> split into row with bar on the right.
                 children[i] = {
                     "id": "status",
                     "type": "row",
@@ -133,17 +159,47 @@ def patch_node(node):
                     ],
                 }
                 return True
-            if patch_node(child):
+            if patch_status(child):
                 return True
     return False
 
-if patch_node(doc):
+def patch_work_body(node):
+    if not isinstance(node, dict):
+        return False
+    if node.get("id") == "work-body" and isinstance(node.get("children"), list):
+        children = node["children"]
+        for i, child in enumerate(children):
+            if isinstance(child, dict) and child.get("id") == "ai-usage-panel":
+                # Preserve current hidden/size state if user adjusted it.
+                merged = dict(panel_block)
+                if "hidden" in child:
+                    merged["hidden"] = child["hidden"]
+                if "size" in child:
+                    merged["size"] = child["size"]
+                children[i] = merged
+                return True
+        children.append(panel_block)
+        return True
+    for child in node.get("children") or []:
+        if patch_work_body(child):
+            return True
+    return False
+
+did_status = patch_status(doc)
+did_panel = patch_work_body(doc)
+
+if did_status or did_panel:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=2)
         f.write("\n")
-    print(f"Configured bottom usage bar in {path}")
+    parts = []
+    if did_status:
+        parts.append("bottom usage bar")
+    if did_panel:
+        parts.append("persistent cross-tab side panel")
+    print(f"Configured {' + '.join(parts)} in {path}")
 else:
-    print(f"Note: could not find 'status' block in {path} (left unchanged)")
+    print(f"Note: could not find 'status' or 'work-body' in {path} (left unchanged)")
 PY
 
     if [[ -x "$HERDR_APP" ]]; then

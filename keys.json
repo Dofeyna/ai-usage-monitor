@@ -1,10 +1,9 @@
 {
   "global": {
     "cmd-shift-u": {
-      "command": "pane.split",
+      "command": "layout.toggle",
       "args": {
-        "direction": "right",
-        "mod": "ai-usage-monitor"
+        "id": "ai-usage-panel"
       }
     }
   }

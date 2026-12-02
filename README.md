@@ -9,7 +9,8 @@ A native [Herdr](https://herdr.dev) pane, floating window, and bottom status-bar
   - **Claude Code (`CLD`)** — Reads the freshest Claude.ai OAuth token on the target machine (macOS Keychain or `~/.claude/.credentials.json`, read-only without touching refresh tokens) and queries `/api/oauth/usage` for 5-hour, 7-day, and model-scoped limits.
   - **Grok (`GRK`)** — Queries `grok usage --json` and `grok whoami --format json`.
   - **Codex (`CDX`)** — Queries Codex's official JSON-RPC app-server (`codex app-server --stdio` → `account/rateLimits/read`) for 5-hour, weekly, and reset-credit status.
-- **Bottom Bar Glimpse + HoverCard** — Optional quiet status-bar strip (`AGY 95% · CLD 97% · GRK 98% · CDX 99%`) docked right beside Herdr's `workspace-status` bar. Hover over it for a small read-only breakdown card of all 4 providers and reset times.
+- **Bottom Bar Glimpse + HoverCard** — Optional quiet status-bar strip (`AGY 95% · CLD 97% · GRK 98% · CDX 99%`) docked right beside Herdr's `workspace-status` bar. Automatically hides providers that aren't installed on the active space's machine, dynamically sizes/hides itself so no space is wasted, highlights the agent running in your active pane, shows an inline reset countdown + one-time sound alert if a quota drops to `≤ 20%`, and opens a compact read-only hover card with 5h/7d windows, account/plan tags, credits, burn-rate pace ETA, and host health (`CPU / RAM / Tailscale`).
+- **Persistent Cross-Tab Side Panel** — Docked inside the `main-usage` layout beside your tabs (`Cmd+Shift+U` / `Ctrl+Shift+U`) so opening the full monitor keeps it visible across every tab and space.
 - **Multi-Machine Herdr Support** — Automatically targets the active space's Herdr machine (`exec(..., { on: machine })`), with a clickable machine selector pill in the full pane so you can inspect quotas on any connected computer (and see which account/plan is logged in on each machine).
 - **Shared Live Cache** — Shares snapshots between the bottom bar and full panes via Herdr's `shared` state so opening a pane renders immediately and both views stay in sync.
 - **Native Herdr Integration** — Follows your active Herdr theme automatically and supports Split Pane, New Tab, Floating Window overlay, Command Palette actions, and keyboard shortcuts.
@@ -32,9 +33,9 @@ cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-key
 
 ## Usage in Herdr
 
-- **Bottom Bar Glimpse** — Always visible on the bottom-right of the `main-usage` layout. Hover to see a compact read-only summary of all 4 providers (remaining %, 5h/7d windows, and next reset time).
-- **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) — Open AI Usage Monitor as a right split pane.
-- **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Split Right, Split Down, New Tab, or Toggle Floating Window.
+- **Bottom Bar Glimpse** — Always visible on the bottom-right of the `main-usage` layout (auto-hides on spaces with no installed models). Hover to see a compact read-only summary of available providers (remaining %, 5h/7d windows, account/plan, credits, burn-rate pace, reset time, and host CPU/RAM/Tailscale).
+- **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) — Toggle the persistent **AI Usage** side panel (stays visible across all tabs).
+- **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, or New Tab.
 - **Inside the pane**:
   - `r` — Refresh active provider
   - `Shift+R` — Refresh all 4 providers

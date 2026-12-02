@@ -116,3 +116,68 @@ export function formatAccountSummary(account) {
   if (account.plan) parts.push(account.plan);
   return parts.join(" · ");
 }
+
+export function formatAccountTag(account) {
+  if (!account) return "";
+  if (account.plan && account.email) {
+    const handle = account.email.split("@")[0];
+    return `${account.plan} · ${handle}`;
+  }
+  if (account.plan) return account.plan;
+  if (account.email) return account.email.split("@")[0];
+  return account.label || "";
+}
+
+export function formatCreditsTag(providerId, credits) {
+  if (!credits) return "";
+  if (providerId === "antigravity" && typeof credits.remaining === "number") {
+    return `${credits.remaining} cr`;
+  }
+  if (providerId === "codex" && credits.display && credits.display !== "0") {
+    return `${credits.display} reset${credits.display === "1" ? "" : "s"}`;
+  }
+  if (providerId === "grok" && credits.sub && /on$/i.test(credits.sub)) {
+    return "PAYG on";
+  }
+  if (providerId === "claude" && credits.sub && /on/i.test(credits.sub)) {
+    return credits.sub;
+  }
+  return "";
+}
+
+export function estimateBurnEta(history, currentRemaining, nextResetMs, now = Date.now()) {
+  if (!Array.isArray(history) || history.length < 2) return null;
+  const rem = clampFraction(currentRemaining);
+  if (rem <= 0) return { label: "depleted", willDepleteBeforeReset: true };
+
+  // Walk backwards to find the earliest point in the current monotonic drop window (within 5h).
+  const maxAgeMs = 5 * 3600 * 1000;
+  let anchor = null;
+  let prevRem = rem;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const pt = history[i];
+    if (!pt || typeof pt.at !== "number" || typeof pt.rem !== "number") continue;
+    if (now - pt.at > maxAgeMs) break;
+    // If quota increased meaningfully since that older point, a window reset occurred.
+    if (pt.rem + 0.01 < prevRem) break;
+    anchor = pt;
+    prevRem = pt.rem;
+  }
+
+  if (!anchor) return null;
+  const elapsedMs = now - anchor.at;
+  const drop = anchor.rem - rem;
+  // Require >= 4 min span and >= 2% consumed for a meaningful estimate.
+  if (elapsedMs < 4 * 60 * 1000 || drop < 0.02) return null;
+
+  const etaMs = (rem / drop) * elapsedMs;
+  if (!Number.isFinite(etaMs) || etaMs <= 0 || etaMs > 24 * 3600 * 1000) return null;
+
+  const resetInMs = nextResetMs && nextResetMs > now ? nextResetMs - now : null;
+  const willDepleteBeforeReset = resetInMs !== null ? etaMs < resetInMs : false;
+  return {
+    etaMs,
+    willDepleteBeforeReset,
+    label: `~${formatDuration(etaMs)} at this pace`,
+  };
+}

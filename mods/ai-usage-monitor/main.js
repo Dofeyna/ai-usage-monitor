@@ -6,6 +6,10 @@ import {
   readTextFile,
   spaces,
   machines,
+  panes,
+  focused,
+  layout,
+  playSound,
   theme,
   props,
   run,
@@ -18,6 +22,7 @@ import {
   window,
 } from "herdr";
 import { PROVIDERS, getProvider } from "./providers/index.js";
+import { fetchMachineHealth } from "./providers/machineHealth.js";
 import {
   clampFraction,
   formatPercent,
@@ -25,6 +30,9 @@ import {
   formatResetClock,
   formatRelativeAge,
   formatAccountSummary,
+  formatAccountTag,
+  formatCreditsTag,
+  estimateBurnEta,
   healthColor,
   windowLabel,
 } from "./format.js";
@@ -32,8 +40,32 @@ import {
 const SHARED_SNAPSHOTS_KEY = "ai-usage-monitor.snapshots.v3";
 const SHARED_PREFS_KEY = "ai-usage-monitor.prefs.v3";
 const SHARED_ERRORS_KEY = "ai-usage-monitor.errors.v3";
+const SHARED_HISTORY_KEY = "ai-usage-monitor.history.v1";
+const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
+const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v1";
 const AUTO_POLL_MS = 5 * 60 * 1000;
 const CLOCK_TICK_MS = 60 * 1000;
+const LOW_QUOTA_THRESHOLD = 0.2;
+
+function findLayoutNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const found = findLayoutNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
+function matchProviderFromText(text) {
+  if (!text) return null;
+  const s = String(text).toLowerCase();
+  if (/\b(claude|claude-code)\b/.test(s)) return "claude";
+  if (/\bcodex\b/.test(s)) return "codex";
+  if (/\bgrok\b/.test(s)) return "grok";
+  if (/\b(agy|antigravity)\b/.test(s)) return "antigravity";
+  return null;
+}
 
 function readSharedObject(key, fallback = {}) {
   try {
@@ -143,6 +175,10 @@ export default class AIUsageMonitor extends View {
     return this.isBar || props()?.mode === "bar";
   }
 
+  isPanelMode() {
+    return props()?.mode === "panel";
+  }
+
   init(initialProps, cx) {
     this.handle = cx.focus_handle();
     const p = props() || initialProps || {};
@@ -152,13 +188,27 @@ export default class AIUsageMonitor extends View {
     this.localMachineOverride = p?.machine ?? null;
     this.showInfo = false;
     this.loading = {};
+    this.loadingHealth = {};
     this.lastPollAt = {};
+    this.lastHealthPollAt = {};
     this.lastMachine = this.targetMachine();
+    this.lastBarHidden = null;
+    this.lastBarWidth = null;
     this.now = Date.now();
     this.checkSnapshots = null;
+    this.checkHealth = null;
 
     if (checking()) {
       this.checkSnapshots = buildCheckFixtures(this.now);
+      this.checkHealth = {
+        local: {
+          machine: null,
+          fetchedAt: this.now,
+          cpu: { load1: 1.1, cpus: 12, pct: 9 },
+          mem: { usedGb: 12.4, totalGb: 32, pct: 39 },
+          tailscale: { connected: true, ip: "100.64.0.1" },
+        },
+      };
       return;
     }
 
@@ -185,22 +235,27 @@ export default class AIUsageMonitor extends View {
         this.refreshAll(cx, false);
         return;
       }
+      this.syncBarLayout();
       cx.notify();
     });
 
-    // If the user switches to a space on another machine, sync uncached data promptly.
+    // Detect active space/machine switches quickly and keep bar width/visibility in sync.
     cx.timer.every(1000, (cx) => {
       if (window()?.visible === false) return;
       const current = this.targetMachine();
       if (current !== this.lastMachine) {
         this.lastMachine = current;
         this.refreshAll(cx, false);
+        this.syncBarLayout();
         cx.notify();
+      } else if (this.isBarMode()) {
+        this.syncBarLayout();
       }
     });
 
     // Initial sync for any stale or uncached providers.
     this.refreshAll(cx, false);
+    this.syncBarLayout();
   }
 
   readPrefs() {
@@ -233,6 +288,139 @@ export default class AIUsageMonitor extends View {
     const next = { ...prev };
     delete next[key];
     setShared(SHARED_SNAPSHOTS_KEY, next);
+  }
+
+  readHistory() {
+    return readSharedObject(SHARED_HISTORY_KEY, {});
+  }
+
+  recordHistory(key, snapshot) {
+    if (!snapshot || typeof snapshot.lowestRemaining !== "number") return;
+    const all = readSharedObject(SHARED_HISTORY_KEY, {});
+    const list = Array.isArray(all[key]) ? [...all[key]] : [];
+    const now = snapshot.fetchedAt || Date.now();
+    const rem = clampFraction(snapshot.lowestRemaining);
+    const last = list[list.length - 1];
+    // Store when first point, value moved, or >= 2 minutes elapsed.
+    if (!last || Math.abs(last.rem - rem) >= 0.005 || now - last.at >= 2 * 60 * 1000) {
+      list.push({ at: now, rem, resetMs: snapshot.nextResetMs || null });
+      // Trim older than 6h and cap at 16 samples.
+      const trimmed = list.filter((pt) => now - pt.at <= 6 * 3600 * 1000).slice(-16);
+      setShared(SHARED_HISTORY_KEY, { ...all, [key]: trimmed });
+    }
+  }
+
+  readHealthMap() {
+    if (this.checkHealth) return this.checkHealth;
+    return readSharedObject(SHARED_HEALTH_KEY, {});
+  }
+
+  writeHealth(machine, health) {
+    const mKey = machine || "local";
+    const prev = readSharedObject(SHARED_HEALTH_KEY, {});
+    setShared(SHARED_HEALTH_KEY, { ...prev, [mKey]: health });
+  }
+
+  maybeAlertLowQuota(key, prevSnap, nextSnap) {
+    if (!prevSnap || !nextSnap) return;
+    const prevRem = clampFraction(prevSnap.lowestRemaining);
+    const nextRem = clampFraction(nextSnap.lowestRemaining);
+    if (prevRem <= LOW_QUOTA_THRESHOLD || nextRem > LOW_QUOTA_THRESHOLD) return;
+    const alertId = `${key}::${nextSnap.nextResetMs || "none"}`;
+    const alerted = readSharedObject(SHARED_ALERTS_KEY, {});
+    if (alerted[alertId]) return;
+    // Keep only recent alert markers.
+    const now = Date.now();
+    const pruned = {};
+    for (const [k, ts] of Object.entries(alerted)) {
+      if (typeof ts === "number" && now - ts < 7 * 86400 * 1000) pruned[k] = ts;
+    }
+    pruned[alertId] = now;
+    setShared(SHARED_ALERTS_KEY, pruned);
+    try {
+      playSound("blocked");
+    } catch {
+      // Ignore if sound playback is unavailable.
+    }
+  }
+
+  activeAgentProviderId() {
+    try {
+      const focus = focused();
+      const allPanes = panes() || [];
+      const focusedPane =
+        (focus?.pane && allPanes.find((p) => p.pane === focus.pane)) ||
+        allPanes.find((p) => p.focused);
+      const candidates = [];
+      if (focusedPane) candidates.push(focusedPane);
+      if (focus?.tab) {
+        for (const p of allPanes) {
+          if (p.tab === focus.tab && p !== focusedPane && p.program?.agent) {
+            candidates.push(p);
+          }
+        }
+      }
+      for (const pane of candidates) {
+        const match =
+          matchProviderFromText(pane.app) ||
+          matchProviderFromText(pane.program?.key) ||
+          matchProviderFromText(pane.program?.name) ||
+          matchProviderFromText(pane.title);
+        if (match) return match;
+      }
+    } catch {
+      // Safe fallback during check or missing state.
+    }
+    return null;
+  }
+
+  desiredBarWidth(available, machine, snapshots) {
+    if (!available.length) return 0;
+    const activeId = this.activeAgentProviderId();
+    let total = 22; // horizontal padding + breathing room
+    for (const p of available) {
+      const snap = snapshots[cacheKey(machine, p.id)];
+      const isLow =
+        snap &&
+        clampFraction(snap.lowestRemaining) <= LOW_QUOTA_THRESHOLD &&
+        snap.nextResetMs &&
+        snap.nextResetMs > this.now;
+      const isActive = p.id === activeId;
+      total += isLow ? 132 : 76;
+      if (isActive) total += 10;
+    }
+    total += (available.length - 1) * 10;
+    return Math.min(480, Math.max(96, total));
+  }
+
+  syncBarLayout() {
+    if (checking() || !this.isBarMode()) return;
+    const barNode = findLayoutNode(layout(), "ai-usage-bar");
+    if (!barNode) return;
+
+    const machine = this.targetMachine();
+    const snapshots = this.readSnapshots();
+    const available = PROVIDERS.filter((p) => Boolean(snapshots[cacheKey(machine, p.id)]));
+    const width = this.desiredBarWidth(available, machine, snapshots);
+
+    if (width === 0) {
+      if (!barNode.hidden && this.lastBarHidden !== true) {
+        this.lastBarHidden = true;
+        this.lastBarWidth = 0;
+        run("layout.hide", { id: "ai-usage-bar" });
+      }
+      return;
+    }
+
+    if (barNode.hidden || this.lastBarHidden === true) {
+      this.lastBarHidden = false;
+      run("layout.show", { id: "ai-usage-bar" });
+    }
+    const currentPx = barNode.size?.px;
+    if (currentPx !== width && this.lastBarWidth !== width) {
+      this.lastBarWidth = width;
+      run("layout.resize", { id: "ai-usage-bar", px: width });
+    }
   }
 
   readErrors() {
@@ -326,6 +514,31 @@ export default class AIUsageMonitor extends View {
         this.refreshProvider(p.id, cx);
       }
     }
+    this.refreshHealth(cx, force);
+  }
+
+  refreshHealth(cx, force = false) {
+    const machine = this.targetMachine();
+    const mKey = machine || "local";
+    if (this.loadingHealth[mKey]) return;
+    const cached = this.readHealthMap()[mKey];
+    const now = Date.now();
+    const last = Math.max(this.lastHealthPollAt[mKey] || 0, cached?.fetchedAt || 0);
+    if (!force && last > 0 && now - last < AUTO_POLL_MS) return;
+
+    this.loadingHealth[mKey] = true;
+    this.lastHealthPollAt[mKey] = now;
+    cx.spawn(async (cx) => {
+      try {
+        const health = await fetchMachineHealth({ exec, machine });
+        this.writeHealth(machine, health);
+      } catch {
+        // Optional info; stay quiet on failure.
+      } finally {
+        this.loadingHealth[mKey] = false;
+        cx.notify();
+      }
+    });
   }
 
   refreshProvider(id, cx) {
@@ -341,9 +554,12 @@ export default class AIUsageMonitor extends View {
 
     cx.spawn(async (cx) => {
       try {
+        const prevSnap = this.readSnapshots()[key] || null;
         const snapshot = await provider.fetch({ exec, home, readTextFile, machine });
         this.now = Date.now();
         this.writeSnapshot(key, snapshot);
+        this.recordHistory(key, snapshot);
+        this.maybeAlertLowQuota(key, prevSnap, snapshot);
         this.writeError(key, null);
       } catch (err) {
         const msg = err?.message || String(err);
@@ -353,6 +569,7 @@ export default class AIUsageMonitor extends View {
         this.writeError(key, msg);
       } finally {
         this.loading[key] = false;
+        this.syncBarLayout();
         cx.notify();
       }
     });
@@ -378,9 +595,15 @@ export default class AIUsageMonitor extends View {
   }
 
   onKeyDown(e, cx) {
-    if (e.key === "escape" && props()?.overlay) {
-      closeOverlay(props().overlay);
-      return;
+    if (e.key === "escape") {
+      if (props()?.overlay) {
+        closeOverlay(props().overlay);
+        return;
+      }
+      if (this.isPanelMode()) {
+        run("layout.hide", { id: "ai-usage-panel" });
+        return;
+      }
     }
     if (e.key === "r" && e.modifiers?.shift && !e.modifiers?.cmd && !e.modifiers?.ctrl) {
       this.refreshAll(cx, true);
@@ -425,7 +648,30 @@ export default class AIUsageMonitor extends View {
     return parts.join(" · ");
   }
 
-  renderHoverCardContent(t, machine, snapshots, available) {
+  formatHealthLine(health) {
+    if (!health) return "";
+    const parts = [];
+    if (health.cpu && typeof health.cpu.pct === "number") {
+      parts.push(`CPU ${health.cpu.pct}%`);
+    }
+    if (health.mem && typeof health.mem.pct === "number") {
+      const gb =
+        health.mem.usedGb && health.mem.totalGb
+          ? ` (${health.mem.usedGb}/${Math.round(health.mem.totalGb)}G)`
+          : "";
+      parts.push(`RAM ${health.mem.pct}%${gb}`);
+    }
+    if (health.tailscale?.ip) {
+      parts.push(`TS ${health.tailscale.ip}`);
+    }
+    return parts.join(" · ");
+  }
+
+  renderHoverCardContent(t, machine, snapshots, available, activeAgentId) {
+    const historyMap = this.readHistory();
+    const health = this.readHealthMap()[machine || "local"] || null;
+    const healthLine = this.formatHealthLine(health);
+
     let newestAt = 0;
     for (const p of available) {
       const snap = snapshots[cacheKey(machine, p.id)];
@@ -439,10 +685,10 @@ export default class AIUsageMonitor extends View {
       .join(" · ");
 
     return v_flex()
-      .w(276)
+      .w(312)
       .px(11)
       .py(9)
-      .gap(7)
+      .gap(8)
       .rounded(8)
       .bg(t.popover)
       .border(1)
@@ -454,7 +700,7 @@ export default class AIUsageMonitor extends View {
           .items_center()
           .justify_between()
           .gap(8)
-          .pb(4)
+          .pb(5)
           .border_b(1)
           .border_color(t.border)
           .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("AI Usage"))
@@ -462,16 +708,22 @@ export default class AIUsageMonitor extends View {
       )
       .child(
         v_flex()
-          .gap(7)
+          .gap(8)
           .children(
             available.map((p) => {
-              const snap = snapshots[cacheKey(machine, p.id)];
+              const key = cacheKey(machine, p.id);
+              const snap = snapshots[key];
               const frac = clampFraction(snap.lowestRemaining);
               const barColor = healthColor(t, frac);
-              const detailLeft = this.compactBucketLine(snap);
+              const isActive = p.id === activeAgentId;
+              const accountTag = formatAccountTag(snap.account);
+              const creditsTag = formatCreditsTag(p.id, snap.credits);
+              const bucketLine = this.compactBucketLine(snap);
+              const detailLeft = [bucketLine, creditsTag].filter(Boolean).join(" · ");
               const detailRight = snap.nextResetMs
                 ? `resets ${formatDuration(snap.nextResetMs - this.now)}`
                 : "fresh";
+              const pace = estimateBurnEta(historyMap[key], frac, snap.nextResetMs, this.now);
 
               return v_flex()
                 .id(`hover-row-${p.id}`)
@@ -483,19 +735,46 @@ export default class AIUsageMonitor extends View {
                     .gap(8)
                     .child(
                       h_flex()
+                        .flex_1()
+                        .min_w(0)
                         .gap(6)
                         .items_center()
                         .child(div().size(6).rounded_full().flex_none().bg(barColor))
                         .child(
                           div()
+                            .flex_none()
                             .text_size(11.5)
                             .font_medium()
                             .text_color(t.foreground)
                             .child(p.shortName),
+                        )
+                        .when(isActive, (el) =>
+                          el.child(
+                            div()
+                              .flex_none()
+                              .px(4)
+                              .py(1)
+                              .rounded(4)
+                              .bg(t.selected)
+                              .text_size(9.5)
+                              .font_medium()
+                              .text_color(t.accent)
+                              .child("active"),
+                          ),
+                        )
+                        .when(Boolean(accountTag), (el) =>
+                          el.child(
+                            div()
+                              .text_size(10)
+                              .text_color(t.dim)
+                              .truncate()
+                              .child(accountTag),
+                          ),
                         ),
                     )
                     .child(
                       div()
+                        .flex_none()
                         .text_size(11.5)
                         .font_semibold()
                         .text_color(barColor)
@@ -511,9 +790,31 @@ export default class AIUsageMonitor extends View {
                     .text_size(10)
                     .child(div().text_color(t.muted).truncate().child(detailLeft))
                     .child(div().flex_none().text_color(t.dim).child(detailRight)),
+                )
+                .when(Boolean(pace), (el) =>
+                  el.child(
+                    div()
+                      .pl(12)
+                      .text_size(9.5)
+                      .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
+                      .child(pace.label),
+                  ),
                 );
             }),
           ),
+      )
+      .when(Boolean(healthLine), (el) =>
+        el.child(
+          h_flex()
+            .pt(5)
+            .border_t(1)
+            .border_color(t.border)
+            .items_center()
+            .justify_between()
+            .text_size(9.5)
+            .text_color(t.dim)
+            .child(div().truncate().child(healthLine)),
+        ),
       );
   }
 
@@ -529,6 +830,8 @@ export default class AIUsageMonitor extends View {
         .border_color(t.border);
     }
 
+    const activeAgentId = this.activeAgentProviderId();
+
     const trigger = h_flex()
       .id("ai-usage-bar-trigger")
       .h(27)
@@ -539,17 +842,45 @@ export default class AIUsageMonitor extends View {
       .children(
         available.map((p) => {
           const snap = snapshots[cacheKey(machine, p.id)];
-          const dotColor = healthColor(t, snap.lowestRemaining);
+          const frac = clampFraction(snap.lowestRemaining);
+          const isLow = frac <= LOW_QUOTA_THRESHOLD;
+          const isActive = p.id === activeAgentId;
+          const dotColor = healthColor(t, frac);
           const valColor =
-            snap.lowestRemaining <= 0.4 ? healthColor(t, snap.lowestRemaining) : t.muted;
+            frac <= 0.4 ? healthColor(t, frac) : isActive ? t.foreground : t.muted;
+          const lowCountdown =
+            isLow && snap.nextResetMs && snap.nextResetMs > this.now
+              ? `· ${formatDuration(snap.nextResetMs - this.now)}`
+              : "";
 
           return h_flex()
             .id(`bar-item-${p.id}`)
             .gap(4)
             .items_center()
+            .when(isActive, (el) => el.px(5).h(20).rounded(4).bg(t.selected))
             .child(div().size(5).rounded_full().flex_none().bg(dotColor))
-            .child(div().text_size(11).text_color(t.dim).child(p.code))
-            .child(div().text_size(11).font_medium().text_color(valColor).child(snap.summary));
+            .child(
+              div()
+                .text_size(11)
+                .text_color(isActive ? t.foreground : t.dim)
+                .when(isActive, (el) => el.font_medium())
+                .child(p.code),
+            )
+            .child(
+              div()
+                .text_size(11)
+                .font_medium()
+                .text_color(valColor)
+                .child(snap.summary),
+            )
+            .when(Boolean(lowCountdown), (el) =>
+              el.child(
+                div()
+                  .text_size(10)
+                  .text_color(dotColor)
+                  .child(lowCountdown),
+              ),
+            );
         }),
       );
 
@@ -568,7 +899,7 @@ export default class AIUsageMonitor extends View {
           .open_delay(120)
           .close_delay(180)
           .trigger(trigger)
-          .content(this.renderHoverCardContent(t, machine, snapshots, available)),
+          .content(this.renderHoverCardContent(t, machine, snapshots, available, activeAgentId)),
       );
   }
 
@@ -717,9 +1048,13 @@ export default class AIUsageMonitor extends View {
               .on_click(() => {
                 const overlayId = props()?.overlay;
                 if (overlayId) closeOverlay(overlayId);
-                this.openSplitPane(this.selectedId);
+                if (findLayoutNode(layout(), "ai-usage-panel")) {
+                  run("layout.show", { id: "ai-usage-panel" });
+                } else {
+                  this.openSplitPane(this.selectedId);
+                }
               })
-              .child("Dock Pane"),
+              .child("Dock Panel"),
           )
           .child(
             div()
@@ -737,6 +1072,24 @@ export default class AIUsageMonitor extends View {
               .on_click(() => closeOverlay(props().overlay))
               .child("×"),
           ),
+      )
+      .when(!isOverlay && this.isPanelMode(), (el) =>
+        el.child(
+          div()
+            .id("close-panel")
+            .size(24)
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(6)
+            .text_size(12)
+            .text_color(t.dim)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_mouse_down("left", stop)
+            .on_click(() => run("layout.hide", { id: "ai-usage-panel" }))
+            .child("×"),
+        ),
       );
   }
 
@@ -1138,6 +1491,8 @@ export default class AIUsageMonitor extends View {
     const isLoading = Boolean(this.loading[key]);
     const error = errors[key] || null;
 
+    const isPanel = this.isPanelMode();
+
     return v_flex()
       .id("ai-usage-monitor-root")
       .track_focus(this.handle)
@@ -1145,6 +1500,7 @@ export default class AIUsageMonitor extends View {
       .on_key_down((e, cx) => this.onKeyDown(e, cx))
       .size_full()
       .min_h(0)
+      .when(isPanel, (el) => el.rounded(10).overflow_hidden().border_1().border_color(t.border))
       .bg(t.background)
       .text_color(t.foreground)
       .child(this.renderHeader(t, provider, machine, snapshot, isLoading))
