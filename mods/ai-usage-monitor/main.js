@@ -13,6 +13,8 @@ import {
   agents,
   focused,
   layout,
+  layouts,
+  notify,
   playSound,
   theme,
   props,
@@ -53,6 +55,15 @@ import {
   formatTokensCompact,
   healthColor,
 } from "./format.js";
+import * as fs from "fs/promises";
+import {
+  USAGE_LAYOUT,
+  PREV_LAYOUT_STORAGE_KEY,
+  layoutHasAnchors,
+  usageBlocksIn,
+  usageLayoutPath,
+  writeUsageLayout,
+} from "./layoutSetup.js";
 import { compactBucketLine, selectWindowMetric } from "./ui/components.js";
 import { renderBarView } from "./ui/bar.js";
 import { renderOverviewView } from "./ui/overview.js";
@@ -67,6 +78,7 @@ import {
 } from "./ui/settings.js";
 
 const SHARED_SNAPSHOTS_KEY = "ai-usage-monitor.snapshots.v4";
+const LAYOUT_HINT_DISMISSED_KEY = "ai-usage-monitor:layout:hint-dismissed";
 const SHARED_PREFS_KEY = "ai-usage-monitor.prefs.v4";
 const SHARED_ERRORS_KEY = "ai-usage-monitor.errors.v4";
 const SHARED_HISTORY_KEY = "ai-usage-monitor.history.v2";
@@ -418,6 +430,9 @@ export default class AIUsageMonitor extends View {
     this.profileErrorMsg = null;
     this.savingProfile = false;
     this.exportStatusMsg = null;
+    this.layoutSetupBusy = false;
+    this.layoutSetupMsg = null;
+    this.layoutSetupError = null;
     this.profileLabelInput = InputState.new({ placeholder: "Label (e.g. Work, Personal)" });
     this.profileDirInput = InputState.new({ placeholder: "Config dir (e.g. ~/.claude-work)" });
     this.loading = {};
@@ -1544,6 +1559,117 @@ export default class AIUsageMonitor extends View {
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Bottom Bar & Side Panel Setup (in-app replacement for install.sh --with-bar)
+  // ---------------------------------------------------------------------------
+
+  /** Where our blocks live right now: shown layout, main-usage on disk, or nowhere. */
+  usageLayoutStatus() {
+    const current = String(shared("layout") || "main");
+    const blocks = usageBlocksIn(layout());
+    let exists = false;
+    try {
+      exists = (layouts() || []).includes(USAGE_LAYOUT);
+    } catch {
+      exists = false;
+    }
+    return {
+      current,
+      exists,
+      inCurrent: blocks.bar || blocks.panel,
+      bar: blocks.bar,
+      panel: blocks.panel,
+    };
+  }
+
+  setupUsageLayout(cx) {
+    if (checking() || this.layoutSetupBusy) return;
+    const status = this.usageLayoutStatus();
+    this.layoutSetupBusy = true;
+    this.layoutSetupError = null;
+    this.layoutSetupMsg = status.exists ? `Updating ${USAGE_LAYOUT}…` : `Creating ${USAGE_LAYOUT}…`;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        // Copy what the person is looking at when we can attach to it, else Herdr's `main`.
+        const sourceName =
+          status.current !== USAGE_LAYOUT && layoutHasAnchors(layout()) ? status.current : "main";
+        const result = await writeUsageLayout({
+          readTextFile,
+          writeTextFile,
+          appHomeDir: appHome(),
+          sourceName,
+        });
+        if (!result.ok) throw new Error(result.error);
+        if (status.current !== USAGE_LAYOUT) {
+          localStorage.setItem(PREV_LAYOUT_STORAGE_KEY, status.current);
+        }
+        this.layoutSetupMsg = result.changed
+          ? `Bar & side panel added to ${USAGE_LAYOUT}`
+          : `${USAGE_LAYOUT} already has the bar & side panel`;
+        this.layoutSetupBusy = false;
+        cx.notify();
+        if (status.current !== USAGE_LAYOUT) {
+          notify({
+            title: "AI Usage bar & side panel ready",
+            body: `Switched to the "${USAGE_LAYOUT}" layout. Cmd/Ctrl+Shift+U toggles the side panel; Ctrl+Shift+L cycles layouts.`,
+            level: "info",
+          });
+          // Last: switching closes floating windows and restarts this copy.
+          run("layout.switch", { name: USAGE_LAYOUT });
+        }
+      } catch (err) {
+        this.layoutSetupMsg = null;
+        this.layoutSetupError = `Setup failed: ${err?.message || String(err)}`;
+        this.layoutSetupBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  /** Layout to return to from main-usage: the one remembered at setup, else `main`. */
+  previousLayoutName() {
+    const remembered = localStorage.getItem(PREV_LAYOUT_STORAGE_KEY);
+    let available = [];
+    try {
+      available = layouts() || [];
+    } catch {
+      available = [];
+    }
+    return remembered && remembered !== USAGE_LAYOUT && available.includes(remembered) ? remembered : "main";
+  }
+
+  switchToLayout(name) {
+    if (checking()) return;
+    const current = String(shared("layout") || "main");
+    if (current !== USAGE_LAYOUT && name === USAGE_LAYOUT) {
+      localStorage.setItem(PREV_LAYOUT_STORAGE_KEY, current);
+    }
+    run("layout.switch", { name });
+  }
+
+  /** Deletes main-usage.json. Only offered while another layout is shown. */
+  removeUsageLayout(cx) {
+    if (checking() || this.layoutSetupBusy) return;
+    const status = this.usageLayoutStatus();
+    if (!status.exists || status.current === USAGE_LAYOUT) return;
+    this.layoutSetupBusy = true;
+    this.layoutSetupError = null;
+    cx.spawn(async (cx) => {
+      try {
+        await fs.unlink(usageLayoutPath(appHome()));
+        localStorage.removeItem(PREV_LAYOUT_STORAGE_KEY);
+        this.layoutSetupMsg = `Removed the ${USAGE_LAYOUT} layout`;
+      } catch (err) {
+        this.layoutSetupMsg = null;
+        this.layoutSetupError = `Remove failed: ${err?.message || String(err)}`;
+      }
+      this.layoutSetupBusy = false;
+      cx.notify();
+    });
+  }
+
   openSplitPane(providerId) {
     run("pane.split", {
       direction: "right",
@@ -2004,6 +2130,69 @@ export default class AIUsageMonitor extends View {
       );
   }
 
+  /** First-run nudge (floating window / split pane) when the shown layout has no bar or panel yet. */
+  renderLayoutSetupHint(t) {
+    if (localStorage.getItem(LAYOUT_HINT_DISMISSED_KEY) === "1") return null;
+    const st = this.usageLayoutStatus();
+    if (st.inCurrent) return null;
+    const stop = (_e, cx) => cx.stop_propagation();
+    const btn = (id, label, primary, onClick) =>
+      div()
+        .id(id)
+        .px(8)
+        .h(22)
+        .flex()
+        .items_center()
+        .rounded(6)
+        .border(1)
+        .border_color(primary ? t.accent : t.border)
+        .bg(primary ? t.solid : t.background)
+        .text_size(10.5)
+        .text_color(primary ? t.solid_foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(primary ? t.accent : t.hover))
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => onClick(cx))
+        .child(label);
+    return h_flex()
+      .id("layout-setup-hint")
+      .p(10)
+      .gap(8)
+      .items_center()
+      .justify_between()
+      .rounded(8)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.surface)
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .text_size(11)
+          .text_color(t.muted)
+          .child(
+            st.exists
+              ? `The bottom usage bar & side panel are in the "${USAGE_LAYOUT}" layout.`
+              : "Want a bottom usage bar and a side panel that stays across tabs?",
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .child(
+            st.exists
+              ? btn("hint-use-layout", `Use ${USAGE_LAYOUT}`, true, (cx) => this.setupUsageLayout(cx))
+              : btn("hint-setup-layout", "Set up", true, (cx) => this.setupUsageLayout(cx)),
+          )
+          .child(
+            btn("hint-dismiss-layout", "Not now", false, (cx) => {
+              localStorage.setItem(LAYOUT_HINT_DISMISSED_KEY, "1");
+              cx.notify();
+            }),
+          ),
+      );
+  }
+
   renderSettingsNavBar(t) {
     const stop = (_e, cx) => cx.stop_propagation();
     const backTarget =
@@ -2065,11 +2254,13 @@ export default class AIUsageMonitor extends View {
     const entries = isAll ? [] : this.entriesForProvider(provider.id, machinesList);
     const isPanel = this.isPanelMode();
 
-    const bodyEl = this.showSettings
+    const mainBodyEl = this.showSettings
       ? renderSettingsView(this, t)
       : isAll
         ? renderOverviewView(this, t, machinesList, snapshots)
         : renderProviderView(this, t, provider, machinesList, entries, snapshots, errors);
+    const setupHint = this.showSettings || isPanel ? null : this.renderLayoutSetupHint(t);
+    const bodyEl = setupHint ? v_flex().gap(10).child(setupHint).child(mainBodyEl) : mainBodyEl;
 
     const footerLeft = this.showSettings
       ? `Saves to ~/.config/herdr-app/${ACCOUNTS_FILENAME}`

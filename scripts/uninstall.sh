@@ -43,19 +43,29 @@ import json, sys
 path = sys.argv[1]
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
-global_map = data.get("global")
+def is_ours(val):
+    if val == "mod.open:ai-usage-monitor":
+        return True
+    if not isinstance(val, dict):
+        return False
+    cmd, args = val.get("command"), val.get("args") or {}
+    return (
+        (cmd == "pane.split" and args.get("mod") == "ai-usage-monitor")
+        or (cmd == "mod.open" and args.get("name") == "ai-usage-monitor")
+        or (cmd == "layout.toggle" and args.get("id") == "ai-usage-panel")
+    )
+
 removed = []
-if isinstance(global_map, dict):
-    for key in list(global_map.keys()):
-        val = global_map[key]
-        if isinstance(val, dict):
-            cmd = val.get("command")
-            args = val.get("args") or {}
-            if (cmd == "pane.split" and args.get("mod") == "ai-usage-monitor") or (
-                cmd == "layout.toggle" and args.get("id") == "ai-usage-panel"
-            ):
-                del global_map[key]
-                removed.append(key)
+for section in list(data.keys()):
+    sec = data[section]
+    if not (section == "global" or section.startswith("layout:")) or not isinstance(sec, dict):
+        continue
+    for key in list(sec.keys()):
+        if is_ours(sec[key]):
+            del sec[key]
+            removed.append(f"{section}.{key}")
+    if section.startswith("layout:") and not sec:
+        del data[section]
 if removed:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)

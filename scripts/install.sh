@@ -38,40 +38,47 @@ if [[ "$WITH_KEYBIND" -eq 1 ]]; then
   else
     SHORTCUT="ctrl-shift-u"
   fi
-  USE_PANEL=0
-  if [[ "$WITH_BAR" -eq 1 ]] || [[ -f "$HERDR_HOME/layouts/$LAYOUT_NAME.json" ]]; then
-    USE_PANEL=1
-  fi
-
   if [[ -f "$KEYS_FILE" ]]; then
-    python3 - "$KEYS_FILE" "$SHORTCUT" "$USE_PANEL" <<'PY'
+    python3 - "$KEYS_FILE" "$SHORTCUT" "$LAYOUT_NAME" <<'PY'
 import json, sys
-path, shortcut, use_panel = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+path, shortcut, layout_name = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path, "r", encoding="utf-8") as f:
     data = json.load(f)
-global_map = data.setdefault("global", {})
-desired = (
-    {"command": "layout.toggle", "args": {"id": "ai-usage-panel"}}
-    if use_panel
-    else {"command": "pane.split", "args": {"direction": "right", "mod": "ai-usage-monitor"}}
-)
-existing = global_map.get(shortcut)
-is_ours = (
-    isinstance(existing, dict)
-    and (
-        (existing.get("command") == "pane.split" and (existing.get("args") or {}).get("mod") == "ai-usage-monitor")
-        or (existing.get("command") == "layout.toggle" and (existing.get("args") or {}).get("id") == "ai-usage-panel")
+
+def is_ours(val):
+    if val == "mod.open:ai-usage-monitor":
+        return True
+    if not isinstance(val, dict):
+        return False
+    cmd, args = val.get("command"), val.get("args") or {}
+    return (
+        (cmd == "pane.split" and args.get("mod") == "ai-usage-monitor")
+        or (cmd == "mod.open" and args.get("name") == "ai-usage-monitor")
+        or (cmd == "layout.toggle" and args.get("id") == "ai-usage-panel")
     )
-)
-if existing is None or (is_ours and existing != desired):
-    global_map[shortcut] = desired
+
+# Same shape as the repo's keys.json: the floating window everywhere, and the
+# cross-tab side panel while the usage layout is shown.
+wanted = {
+    "global": "mod.open:ai-usage-monitor",
+    f"layout:{layout_name}": {"command": "layout.toggle", "args": {"id": "ai-usage-panel"}},
+}
+changed = False
+for section, desired in wanted.items():
+    sec = data.setdefault(section, {})
+    existing = sec.get(shortcut)
+    if existing is None or (is_ours(existing) and existing != desired):
+        sec[shortcut] = desired
+        changed = True
+        print(f"{'Updated' if existing is not None else 'Added'} {section}.{shortcut} in {path}")
+    elif existing == desired:
+        print(f"{section}.{shortcut} already set")
+    else:
+        print(f"{section}.{shortcut} is bound to something else; left unchanged")
+if changed:
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
-    action = "Updated" if existing is not None else "Added"
-    print(f"{action} {shortcut} -> {desired['command']} in {path}")
-else:
-    print(f"{shortcut} already set in {path} (left unchanged)")
 PY
   else
     echo "Note: $KEYS_FILE not found yet; open Herdr once or add $SHORTCUT manually."

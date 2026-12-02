@@ -4,6 +4,7 @@ import { v_flex, h_flex, Input } from "gpui-base";
 import { PROVIDERS, getProvider } from "../providers/index.js";
 import { ACCOUNTS_FILENAME } from "../providers/accounts.js";
 import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
+import { USAGE_LAYOUT } from "../layoutSetup.js";
 
 export const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 export const BAR_DENSITIES = ["minimal", "compact", "detailed"];
@@ -99,6 +100,124 @@ export function renderProviderPicker(view, t) {
     );
 }
 
+function settingsButton(id, label, t, { primary = false, disabled = false, onClick } = {}) {
+  const stop = (_e, cx) => cx.stop_propagation();
+  return div()
+    .id(id)
+    .px(9)
+    .h(24)
+    .flex()
+    .items_center()
+    .rounded(6)
+    .border(1)
+    .border_color(primary ? t.accent : t.border)
+    .bg(primary ? t.solid : t.background)
+    .text_size(11)
+    .text_color(disabled ? t.dim : primary ? t.solid_foreground : t.foreground)
+    .when(!disabled, (el) =>
+      el
+        .cursor_pointer()
+        .hover((s) => s.bg(primary ? t.accent : t.hover))
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => onClick(cx)),
+    )
+    .child(label);
+}
+
+/** Bottom bar & side panel: set up main-usage from inside Herdr (no install.sh needed). */
+export function renderLayoutSetupCard(view, t) {
+  const st = view.usageLayoutStatus();
+  const busy = view.layoutSetupBusy;
+  const shownIsUsage = st.current === USAGE_LAYOUT;
+
+  let summary;
+  if (st.bar && st.panel) {
+    summary = `Active in "${st.current}". Cmd/Ctrl+Shift+U toggles the side panel.`;
+  } else if (st.exists) {
+    summary = `The "${USAGE_LAYOUT}" layout has them; you're on "${st.current}".`;
+  } else {
+    summary = `Not set up. Copies "${st.current}" (or Herdr's main) to "${USAGE_LAYOUT}" with a bottom usage bar and a side panel that stays across tabs. Your layout is left as it is.`;
+  }
+
+  const buttons = [];
+  if (!st.exists && !(st.bar && st.panel)) {
+    buttons.push(
+      settingsButton("layout-setup", busy ? "Setting up…" : "Set up bar & side panel", t, {
+        primary: true,
+        disabled: busy,
+        onClick: (cx) => view.setupUsageLayout(cx),
+      }),
+    );
+  } else if (st.exists && !shownIsUsage) {
+    buttons.push(
+      settingsButton("layout-use", `Use ${USAGE_LAYOUT}`, t, {
+        primary: true,
+        disabled: busy,
+        onClick: (cx) => view.setupUsageLayout(cx),
+      }),
+      settingsButton("layout-remove", `Delete ${USAGE_LAYOUT}`, t, {
+        disabled: busy,
+        onClick: (cx) => view.removeUsageLayout(cx),
+      }),
+    );
+  } else if (shownIsUsage) {
+    if (!(st.bar && st.panel)) {
+      buttons.push(
+        settingsButton("layout-repair", "Add missing bar / panel", t, {
+          primary: true,
+          disabled: busy,
+          onClick: (cx) => view.setupUsageLayout(cx),
+        }),
+      );
+    }
+    const back = view.previousLayoutName();
+    buttons.push(
+      settingsButton("layout-back", `Switch back to ${back}`, t, {
+        disabled: busy,
+        onClick: () => view.switchToLayout(back),
+      }),
+    );
+  }
+
+  return v_flex()
+    .p(12)
+    .gap(8)
+    .rounded(10)
+    .bg(t.surface)
+    .border(1)
+    .border_color(t.border)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+          div().text_size(12.5).font_semibold().text_color(t.foreground).child("Bottom Bar & Side Panel"),
+        )
+        .child(
+          div()
+            .text_size(10)
+            .text_color(st.bar && st.panel ? t.done : t.dim)
+            .child(st.bar && st.panel ? "● On" : st.exists ? "○ Other layout" : "○ Off"),
+        ),
+    )
+    .child(div().text_size(11).text_color(t.muted).child(summary))
+    .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(buttons)))
+    .when(!!view.layoutSetupMsg, (el) =>
+      el.child(div().text_size(10.5).text_color(t.dim).child(view.layoutSetupMsg)),
+    )
+    .when(!!view.layoutSetupError, (el) =>
+      el.child(div().text_size(10.5).text_color(t.blocked).child(view.layoutSetupError)),
+    )
+    .when(shownIsUsage && st.exists, (el) =>
+      el.child(
+        div()
+          .text_size(10)
+          .text_color(t.dim)
+          .child(`To delete "${USAGE_LAYOUT}", switch back first, then open this view from the floating window (Cmd/Ctrl+Shift+U).`),
+      ),
+    );
+}
+
 export function renderSettingsView(view, t) {
   const stop = (_e, cx) => cx.stop_propagation();
   const prefs = view.readPrefs();
@@ -108,6 +227,7 @@ export function renderSettingsView(view, t) {
 
   return v_flex()
     .gap(12)
+    .child(renderLayoutSetupCard(view, t))
     .child(
       v_flex()
         .p(12)

@@ -59,13 +59,25 @@ Hidden by default so unused providers never clutter your tabs or run background 
 
 ## Installation (on the machine running Herdr.app)
 
+### From herdr.dev/mods
+
+Add it from [herdr.dev/mods](https://herdr.dev/mods) (or ask your Herdr agent to add `herdr.dev/mods/Dofeyna/ai-usage-monitor`). Then:
+
+1. Press **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) to open the floating **AI Usage** window.
+2. Click **Set up** in the hint at the top (or **Settings → Bottom Bar & Side Panel → Set up bar & side panel**). The mod copies your current layout (or Herdr's `main`) to a personal `main-usage` layout with the bottom usage bar and the cross-tab side panel, and switches to it. Your own layout is not changed.
+3. In `main-usage`, the same shortcut toggles the side panel. `Ctrl+Shift+L` cycles layouts; **Settings → Switch back** returns to your previous one, and **Delete main-usage** (shown from any other layout) removes it.
+
+> Linux: the shipped `keys.json` binds `cmd-shift-u`; bind `ctrl-shift-u` the same way (both the `global` and `layout:main-usage` entries).
+
+### From a clone (with the install script)
+
 ```sh
 git clone https://github.com/Dofeyna/ai-usage-monitor.git ~/Development/ai-usage-monitor
 ~/Development/ai-usage-monitor/scripts/install.sh --with-keybind --with-bar
 ```
 
 Flags for `scripts/install.sh`:
-- `--with-keybind` — Binds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) in `~/.config/herdr-app/keys.json` to toggle the persistent cross-tab `ai-usage-panel` (or right split pane without `--with-bar`).
+- `--with-keybind` — Binds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) in `~/.config/herdr-app/keys.json`: globally to the floating window (`mod.open`), and in a `layout:main-usage` section to toggle the persistent cross-tab `ai-usage-panel`. Never replaces a binding that isn't this mod's.
 - `--with-bar` — Clones Herdr's default `main` layout to a personal `main-usage` layout (leaving Herdr's shipped `main` untouched), adds the auto-sizing bottom bar (`ai-usage-bar`) and persistent right side panel (`ai-usage-panel`), and switches to `main-usage`. (Press `Ctrl+Shift+L` anytime to switch layouts.)
 
 Already cloned? Pull updates and apply layout changes:
@@ -81,14 +93,14 @@ cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-key
 
 Flags for `scripts/uninstall.sh`:
 - *(no flags)* — Unlinks `~/.config/herdr-app/mods/ai-usage-monitor` (preserves your keybinds, layouts, and `ai-usage-accounts.json`).
-- `--remove-keybind` — Also removes the `ai-usage-panel` / `ai-usage-monitor` binding from `~/.config/herdr-app/keys.json`.
+- `--remove-keybind` — Also removes this mod's bindings (`global` and `layout:*` sections) from `~/.config/herdr-app/keys.json`.
 - `--remove-layout` — Also removes `~/.config/herdr-app/layouts/main-usage.json` and resets `settings.json` back to `main` if active.
 - `--all` — Runs all of the above (keeps `~/.config/herdr-app/ai-usage-accounts.json` intact in case you reinstall later).
 
 ## Usage in Herdr
 
 - **Bottom Bar Glimpse** — Always visible on the bottom-right of `main-usage` when at least one provider is available on the active space's machine. Hover for the compact read-only breakdown and host health.
-- **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) — Toggle the persistent **AI Usage** side panel (stays visible across all tabs).
+- **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) — In `main-usage`: toggle the persistent **AI Usage** side panel (stays visible across all tabs). In any other layout: toggle the floating window.
 - **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, or New Tab.
 - **Inside the panel**:
   - `0` — **All** overview dashboard
@@ -120,13 +132,14 @@ Flags for `scripts/uninstall.sh`:
 ```text
 ai-usage-monitor/
 ├── RECIPE.md                        # Herdr mod recipe for herdr.dev/mods
-├── keys.json                        # Suggested keybinding (Cmd+Shift+U -> layout.toggle)
+├── keys.json                        # Cmd+Shift+U: floating window (global), side panel (layout:main-usage)
 ├── ai-usage-accounts.example.json   # Optional multi-account config template
 ├── preview.png                      # Screenshot (capture via `herdr-app shot preview.png`)
 ├── mods/
 │   └── ai-usage-monitor/
 │       ├── mod.json                 # Mod metadata, focusable, kept overlay, palette actions
 │       ├── main.js                  # AIUsageMonitor controller, shared state, polling, 429 backoff
+│       ├── layoutSetup.js           # In-app bar + side panel setup (main-usage layout)
 │       ├── format.js                # Formatting, burn-rate ETA, pacing, sparkline & switch suggestions
 │       ├── icons/                   # Tinted SVG icons
 │       ├── ui/                      # Modular GPUI views: components, bar, overview, providerView, settings

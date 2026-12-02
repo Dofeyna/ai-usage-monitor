@@ -1,5 +1,8 @@
 {
   "global": {
+    "cmd-shift-u": "mod.open:ai-usage-monitor"
+  },
+  "layout:main-usage": {
     "cmd-shift-u": {
       "command": "layout.toggle",
       "args": {

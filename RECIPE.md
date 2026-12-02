@@ -50,13 +50,19 @@ Inside the full-height container (`background` fill, `foreground` text; `rounded
   - `mod.json` — `"place": "none"`, `"title": "AI Usage"`, `"focusable": true`, `"overlay": { "kind": "window", "key": "ai-usage-monitor", "keep": true, "width": 480, "height": 580 }`, and 5 `"palette"` actions (`layout.toggle`, `mod.open`, `pane.split` right/down, `tab.new`).
   - `main.js` — `AIUsageMonitor` controller (`View`, `div`, `svg` from `gpui-kit`; `v_flex`, `h_flex`, `InputState` from `gpui-base`).
   - `ui/` — `components.js`, `bar.js`, `overview.js`, `providerView.js`, `settings.js`.
+  - `layoutSetup.js` — in-app setup of the bar and side panel: `planUsageLayout` (pure) copies the shown layout's file (or `layouts/main.json`) when it has `status` + `work-body` nodes, wraps `status` in a row with `workspace-status` + `ai-usage-bar` (`328px`), appends `ai-usage-panel` (`390px`, min 300, max 640, shown on first setup) to `work-body`, and leaves existing blocks as they are; `writeUsageLayout` writes `layouts/main-usage.json` atomically.
   - `format.js` — percentage/duration/clock formatting, burn-rate ETA, rolling window pace math, 24h sparkline bucketing, daily burn, and low-quota switch suggestions.
   - `providers/` — 15 zero-token provider fetchers (`index.js`), `accounts.js`, `machineHealth.js`, `localTokens.js`, `localLlmSavings.js`, `statusPage.js`, `exportReport.js`, `runtime.js`.
   - `icons/gauge.svg`, `icons/refresh.svg` — 16×16 stroke SVGs tinted via `.text_color(...)`.
-- **`herdr` APIs used:** `exec`, `home`, `appHome`, `readTextFile`, `writeTextFile`, `pickFolder`, `spaces`, `machines`, `panes`, `agents`, `focused`, `layout`, `playSound`, `theme`, `props`, `run`, `closeOverlay`, `shared`, `setShared`, `nextCommand`, `checking`, `window`.
-- **Installer & Uninstaller:** `scripts/install.sh` symlinks the mod, clones `main` into `main-usage` with `ai-usage-bar` + `ai-usage-panel`, and binds `Cmd+Shift+U` / `Ctrl+Shift+U` to `layout.toggle { "id": "ai-usage-panel" }` (also documented in `keys.json`). `scripts/uninstall.sh` cleanly reverses installation.
+- **`herdr` APIs used:** `exec`, `home`, `appHome`, `readTextFile`, `writeTextFile`, `pickFolder`, `spaces`, `machines`, `panes`, `agents`, `focused`, `layout`, `layouts`, `notify`, `playSound`, `theme`, `props`, `run`, `closeOverlay`, `shared`, `setShared`, `nextCommand`, `checking`, `window`.
+- **Keys (`keys.json`):** `global` `cmd-shift-u` → `mod.open:ai-usage-monitor` (floating window, works in any layout); `layout:main-usage` `cmd-shift-u` → `layout.toggle { "id": "ai-usage-panel" }`.
+- **Setting up the bar & panel:** from inside the mod (Settings card **Bottom Bar & Side Panel**, or the first-run hint shown in the floating window / split pane when the shown layout has no `ai-usage-bar`/`ai-usage-panel`): write `layouts/main-usage.json`, then `run("layout.switch", { name: "main-usage" })` and `notify(...)`. The previous layout name is kept in `localStorage` for **Switch back to …**; **Delete main-usage** (`fs.unlink`) is offered only while another layout is shown.
+- **Optional scripts:** `scripts/install.sh --with-keybind --with-bar` does the same from a clone (symlink, layout, keys); `scripts/uninstall.sh` reverses it.
 
 ## Watch out
+
+- **Installs from herdr.dev only copy `mods/` and merge `keys.json`:** no script runs, and `mod.json` has `"place": "none"`, so nothing is docked until the person clicks **Set up**. The global key must therefore open the floating window, not toggle a panel that doesn't exist yet.
+- **Switch layouts last:** a layout switch closes floating windows and restarts mod copies in the new layout, cancelling their tasks. Write `main-usage.json` first and call `layout.switch` as the final step; never `layout.clone` (it switches immediately). Likewise, only delete `main-usage.json` while another layout is shown.
 
 - **Herdr `props()` vs `View.init`:** Layout/overlay props arrive via `props()` from `"herdr"`, not as `init(initialProps, cx)`. Always read `props()` so bar and panel modes activate properly.
 - **Claude Keychain isolation on macOS:** Custom `CLAUDE_CONFIG_DIR` profiles hash the absolute config dir path (`sha256(abs_path)[:8]`) into Keychain service `Claude Code-credentials-<hash>` and never fall back to the default Keychain item.
@@ -67,5 +73,6 @@ Inside the full-height container (`background` fill, `foreground` text; `rounded
 
 - `herdr-app check ~/.config/herdr-app/mods/ai-usage-monitor` exits 0 with no warnings in full-pane, bottom-bar, side-panel, settings, and provider-picker modes.
 - Bottom bar shows only enabled, installed providers on the active space's machine, hides completely when 0 exist, highlights the active pane's agent, respects density + window lane settings, and opens the read-only HoverCard on hover.
-- Pressing `Cmd+Shift+U` toggles `ai-usage-panel` on the right and keeps it visible across every tab and space.
+- On a fresh install (no scripts), `Cmd+Shift+U` opens the floating window with a **Set up** hint; clicking it creates `main-usage` with the bar and a visible side panel, switches to it, and shows a toast. Re-running changes nothing.
+- In `main-usage`, `Cmd+Shift+U` toggles `ai-usage-panel` on the right and keeps it visible across every tab and space; **Switch back** returns to the previous layout, and **Delete main-usage** from another layout removes the file.
 - `All` overview, individual provider tabs, local ROI & JSON/CSV export, incident alerts, calm 429 backoff, 24h sparklines, one-click **Launch**, low-quota switch suggestions, and the in-panel **Profiles** manager all work cleanly across local and remote Herdr machines.
