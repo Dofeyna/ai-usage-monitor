@@ -71,6 +71,7 @@ export const grokProvider = {
   subtitle: "xAI / Grok Build",
   implemented: true,
   commandHint: "grok usage --json & whoami",
+  launchCmd: ["grok"],
   async fetch({ exec, machine, profile }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.HOME) env.HOME = profile.configDir;

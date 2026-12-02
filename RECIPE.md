@@ -1,78 +1,69 @@
 # AI Usage Monitor
 
-A native Herdr pane and floating window for checking AI coding subscription quotas, remaining percentages, rolling reset timers, and AI Credits — starting with Google Antigravity (`agy`) and structured with pluggable tabs for Claude Code, Grok, and Codex.
+A native Herdr cross-tab side panel, floating window, and auto-sizing bottom status-bar glimpse for monitoring AI subscription quotas, API balances, local Ollama VRAM, rolling reset timers, burn-rate ETAs, and host health across **Antigravity**, **Claude Code**, **Grok**, **Codex**, **GitHub Copilot**, **OpenRouter**, and **Ollama** — with multi-machine and multi-account support and zero tokens burned.
 
 ![AI Usage Monitor](preview.png)
 
 ## What you see
 
-From top to bottom inside the mod's full-height container (`background` fill, `foreground` text):
+The mod renders in three layout modes driven by `props().mode`:
 
-- **Header bar** (`chrome` fill, 1px bottom `border`, 14px horizontal / 10px vertical padding):
-  - Left: 16px `accent`-tinted gauge icon (`icons/gauge.svg`), title **"AI Usage Monitor"** (13.5px semibold `foreground`), and a 11px `dim` status line (`Updated just now`, `Updated Xm ago`, or `Syncing from <machine>…`).
-  - Right controls (24px tall, 6px radius, 1px `border`):
-    - Optional **machine selector pill** (shown whenever Herdr knows at least one remote machine): displays `auto · <host>` or the pinned host name in 11px `muted` text on `surface`.
-    - **Auto-refresh pill** (`Auto 5m` on `selected` with `accent` border when on, or `Manual` on `surface` with `border` when off).
-    - **Refresh button** on `raised` with a 12px refresh icon (`icons/refresh.svg`) and `"Refresh"` (rotates smoothly with `.spin(900)` and reads `"Syncing"` while fetching).
-    - When opened as an overlay (`props().overlay` is set): a **"Dock Pane"** button and a 24×24 **`×`** close button.
-- **Provider tab strip** (`surface` fill, 1px bottom `border`, 12px horizontal / 8px vertical padding, 6px gap):
-  - Four 28px-tall pills (`Antigravity`, `Claude`, `Grok`, `Codex`), each with a 6px status dot (`done` >40%, `working` 16–40%, `blocked` ≤15%, `dim` for unconfigured slots), 12px label, and compact badge (lowest remaining percentage like `95%`, or `Soon` for planned slots). Active pill uses `selected` fill and `accent` border.
-- **Scrollable body** (`flex_1`, `min_h(0)`, `overflow_y_scrollbar`, 12px padding, 12px vertical gap):
-  - **Error banner** (only when a refresh fails): `surface` card with 1px `blocked` border, error message, and a **Retry** button; previously cached data remains visible below.
-  - **Summary row** (3 equal-width `surface` cards, 8px gap, 10px padding, 8px radius, 1px `border`):
-    - `LOWEST QUOTA` — 18px semibold percentage colored by health (`done` / `working` / `blocked`).
-    - `AI CREDITS` — 18px semibold remaining credit count.
-    - `NEXT RESET` — 18px semibold relative duration (e.g. `4h 56m` or `None`) with local clock time (`At 18:38`) underneath.
-  - **Model group cards** (one `surface` card per quota pool, 12px padding, 10px radius, 1px `border`), e.g. **Gemini Models** and **Claude and GPT models**:
-    - Group header with 13px semibold title, pill showing the group's lowest remaining percentage, and 11px `dim` model list.
-    - One meter per window (`5-Hour Window` sorted before `Weekly Window`): label on the left, `X% used` (`dim`) + remaining percentage (`done`/`working`/`blocked`) on the right, a 7px rounded progress bar (`border` track, percentage-width fill), and reset text (`Resets in 4h 56m (18:38)` or `Full — rolling window starts on first use`).
-  - **Collapsible note card** (`How Antigravity quota works`) showing the provider's quota model description when expanded.
-  - **Planned provider card** (when `Claude`, `Grok`, or `Codex` is selected): explains that the slot is scaffolded and prints the exact provider module path (`mods/ai-usage-monitor/providers/<id>.js`).
-- **Footer strip** (`chrome` fill, 1px top `border`, 12px horizontal / 7px vertical padding, 10.5px `dim`): active provider command hint on the left, `r refresh · 1-4 switch` on the right.
+### 1. Quiet Bottom Status Bar (`props: { mode: "bar" }`)
+Docked beside `workspace-status` in the `main-usage` layout (`28px` tall, `chrome` fill, 1px top/left `border`):
+- Shows only providers that exist on the active space's machine (`● AGY 95%  ● CLD 42–97%  ● GRK 98%  ● CDX 99%`).
+- Auto-resizes (`layout.resize`) to fit 1–7 active providers and auto-hides (`layout.hide`) when a space has 0 detected models.
+- Highlights the provider currently active in your focused pane (`selected` pill, bright `foreground` text).
+- When all accounts for a provider drop below the configured threshold (default `20%`), appends an inline reset countdown (`· 45m`).
+- Resting the pointer opens a read-only `HoverCard` (`316px` wide, `popover` fill, `bottom_right` anchor) listing every available provider and stacked account (remaining %, `5h`/`7d` windows, account/plan tag, credits, reset countdown, burn-rate pace) plus a host health footer (`CPU % · RAM % · Tailscale IP`).
+
+### 2. Persistent Cross-Tab Side Panel (`props: { mode: "panel" }`) & Full Pane / Floating Window
+Inside the full-height container (`background` fill, `foreground` text; `rounded(10)` + 1px `border` when docked as `ai-usage-panel`):
+- **Header bar** (`chrome` fill, 1px bottom `border`): gauge icon, title **"AI Usage Monitor"**, relative sync age, machine scope pill (`auto · <host>` / `all (N)` / `local` / remotes), `5m` / `Off` auto-refresh toggle, **Profiles** settings toggle, spinning refresh button, and `Dock` / `×` controls for overlay/panel modes.
+- **Wrapping tab strip** (`surface` fill): **`All`** overview tab (with live account count) plus all 7 providers (`Antigravity`, `Claude`, `Grok`, `Codex`, `Copilot`, `OpenRouter`, `Ollama`), each showing a health dot (`done` / `working` / `blocked` / `dim`) and compact summary (`97%`, `14–97%`, or `97%×2`).
+- **`All` Overview body**:
+  - **Switch Suggestion Banner** (when any account is at or below the alert threshold and a healthy `≥ 50%` alternative exists) with one-click **Open** launch buttons.
+  - 3-card summary strip (`LIVE ACCOUNTS`, `LOWEST QUOTA`, `NEXT RESET`).
+  - Compact clickable cards for every live account with progress bar, `5h`/`7d` + credits, reset countdown, burn-rate ETA, and one-click **Launch** button.
+  - **Host Health** summary card (`CPU`, `RAM`, `Tailscale IP`) per machine in scope.
+- **Provider detail body** (single-account or stacked multi-account cards):
+  - Summary cards (`LOWEST QUOTA` / `BEST AVAILABLE`, plan/credits, `NEXT RESET`).
+  - Per-account / per-model-group quota cards with percentage meters, reset countdowns + local clock times, per-account **Launch** & refresh buttons, burn-rate pace hint, and a **24h Quota Timeline** native bar sparkline (`24` hourly bars persisted in `localStorage`).
+- **Profiles & Alerts view** (toggled by **Profiles** in the header):
+  - Low-quota threshold selector (`Off` / `10%` / `20%` / `30%`) and `Sound On` / `Sound Off` toggle.
+  - Interactive **Add Account Profile** form (`InputState` + Herdr `pickFolder` folder browser) and list of configured profiles with On/Off and delete controls, persisted atomically to `~/.config/herdr-app/ai-usage-accounts.json`.
 
 ## How it behaves
 
-- **Opening:** Opens as a split pane (`Cmd+Shift+U` via `keys.json`, or `pane.split { direction: "right" | "down", mod: "ai-usage-monitor" }`), as a new tab (`tab.new { name: "AI Usage", mod: "ai-usage-monitor" }`), or as a 480×580 floating window overlay (`mod.open { name: "ai-usage-monitor" }`). All four modes are listed in the Command Palette under the `Usage` group.
-- **Instant cache + background sync:** Renders the last cached snapshot for `(machine, provider)` from `localStorage` immediately on open, then fetches fresh data asynchronously without blocking the UI.
-- **Polling & power behavior:** A 60-second timer updates relative countdowns and age labels and triggers an auto-refresh every 5 minutes when `Auto 5m` is enabled. The timer skips all work when `window()?.visible === false`.
-- **Clicks:**
-  - Machine pill cycles through `auto` (follows the active space's machine), `local`, and each connected remote machine, immediately refreshing the active provider.
-  - `Auto 5m` / `Manual` toggles periodic polling and persists the choice in `localStorage`.
-  - `Refresh` / `Retry` re-fetches immediately.
-  - `Dock Pane` closes the overlay and opens the mod as a right split pane.
-  - Provider pills switch tabs and refresh if the newly selected provider's cache is missing or older than 5 minutes.
-  - `How Antigravity quota works` expands or collapses the explanation text.
-- **Keyboard:** Clicking the pane or navigating with `pane.go` (`focusable: true`) focuses the view: `r` refreshes, `1`–`4` switch provider tabs, and `Esc` closes an overlay.
+- **Shared live state:** Snapshots, 24h history, host health, preferences, and accounts config sync across the bottom bar, side panel, and floating windows via Herdr's `shared` / `setShared` state (with 24h history persisted across restarts in `localStorage`).
+- **Power-friendly polling:** 60-second tick updates relative timers and triggers 5-minute background refreshes when `5m` auto-refresh is enabled; skips all work while `window()?.visible === false`. A 1-second check detects active space switches and adjusts the bottom bar width/visibility without unnecessary layout churn.
+- **One-click launch:** Clicking **Launch** runs `tab.new` with `argv` executing the provider's CLI after exporting that profile's `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `COPILOT_CONFIG_DIR` / `HOME` / custom `env`.
+- **Keyboard:** `0` opens `All` overview, `1`–`7` switch provider tabs, `r` refreshes active tab, `Shift+R` reloads profiles and refreshes all, and `Esc` closes Profiles view, side panel, or overlay.
 
 ## Built from
 
 - **Mod folder:** `mods/ai-usage-monitor/`
-  - `mod.json` — `"place": "none"`, `"title": "AI Usage"`, `"focusable": true`, `"overlay": { "kind": "window", "key": "ai-usage-monitor", "width": 480, "height": 580 }`, and 4 `"palette"` entries (`pane.split` right/down, `tab.new`, `mod.open`).
-  - `main.js` — `AIUsageMonitor` (`View` from `gpui-kit`, `v_flex`/`h_flex` from `gpui-base`).
-  - `format.js` — pure helpers for clamping percentages, filtering epoch timestamps, relative durations, clock formatting, and theme health colors.
-  - `providers/index.js` — provider registry and normalized snapshot contract.
-  - `providers/antigravity.js` — live Google Antigravity provider.
-  - `providers/claude.js`, `providers/grok.js`, `providers/codex.js` — scaffolded provider stubs (`implemented: false`).
+  - `mod.json` — `"place": "none"`, `"title": "AI Usage"`, `"focusable": true`, `"overlay": { "kind": "window", "key": "ai-usage-monitor", "keep": true, "width": 480, "height": 580 }`, and 5 `"palette"` actions (`layout.toggle`, `mod.open`, `pane.split` right/down, `tab.new`).
+  - `main.js` — `AIUsageMonitor` (`View`, `div`, `svg` from `gpui-kit`; `v_flex`, `h_flex`, `HoverCard`, `Input`, `InputState` from `gpui-base`).
+  - `format.js` — percentage/duration/clock formatting, burn-rate ETA estimation, 24h sparkline bucketing, and low-quota switch suggestions.
+  - `providers/index.js` — 7-provider registry and normalized snapshot contract.
+  - `providers/antigravity.js`, `claude.js`, `grok.js`, `codex.js`, `copilot.js`, `openrouter.js`, `ollama.js` — zero-token read-only fetchers with per-profile `env` / `configDir` support.
+  - `providers/accounts.js` — loads/saves `~/.config/herdr-app/ai-usage-accounts.json` and builds safe profile launch `argv`.
+  - `providers/machineHealth.js` — cross-platform macOS/Linux CPU, RAM, and Tailscale IP reader.
+  - `providers/runtime.js` — local/remote `runCli` and `runPython` helpers with safe env injection and binary resolution before `HOME` overrides.
   - `icons/gauge.svg`, `icons/refresh.svg` — 16×16 stroke SVGs tinted via `.text_color(...)`.
-- **`herdr` APIs used:** `exec`, `home`, `readTextFile`, `spaces`, `machines`, `theme`, `props`, `run`, `closeOverlay`, `nextCommand`, `checking`, `window`.
-- **Herdr commands called:** `pane.split` (from `Dock Pane` button and palette/keybind), `tab.new` and `mod.open` (from `mod.json` palette).
-- **External programs executed:**
-  - `agy -p "/usage" --output-format json` and `agy -p "/credits" --output-format json` in parallel (30s timeout, zero LLM turns/tokens). If direct `agy` lookup fails on a remote PATH, falls back to `/bin/zsh -lc` checking `command -v agy` then `"$HOME/.local/bin/agy"`.
-- **Keybindings:** `keys.json` binds `cmd-shift-u` in `global` to `pane.split` right with `mod: "ai-usage-monitor"`.
+- **`herdr` APIs used:** `exec`, `home`, `appHome`, `readTextFile`, `writeTextFile`, `pickFolder`, `spaces`, `machines`, `panes`, `focused`, `layout`, `playSound`, `theme`, `props`, `run`, `openOverlay`, `closeOverlay`, `shared`, `setShared`, `nextCommand`, `checking`, `window`.
+- **Installer & keybinding:** `scripts/install.sh` symlinks the mod, clones `main` into `main-usage` with `ai-usage-bar` + `ai-usage-panel`, and binds `Cmd+Shift+U` / `Ctrl+Shift+U` to `layout.toggle { "id": "ai-usage-panel" }` (also documented in `keys.json`).
 
 ## Watch out
 
-- **Remote Herdr setups:** Herdr loads mods from the machine running `Herdr.app`, while `agy` may live on a remote `herdr-core` machine. Always pass `{ on: machine }` to `exec` (using `spaces().find(s => s.active)?.machine`), and keep the login-shell fallback so `~/.local/bin/agy` is found remotely.
-- **Unused quota buckets:** `agy -p "/usage" --output-format json` reports `reset_time: "1970-01-01T00:00:00Z"` when a 100%-full pool has not started its rolling window yet. Treat timestamps before year 2000 as `null` rather than rendering 1970 dates.
-- **Static check coverage:** `herdr-app check` runs `init()` with empty `localStorage`. Guard side effects with `if (checking()) { ... return; }` and populate an in-memory fixture snapshot inside that branch so `herdr-app check` still validates the full card and progress-bar render tree without invoking `exec`.
-- **Planned providers:** `Claude`, `Grok`, and `Codex` tabs currently show scaffolded placeholder cards (`implemented: false`) until their provider fetchers are implemented.
-- **Quota units:** Antigravity exposes remaining quota as percentages per model group plus AI Credits rather than raw token counts.
-- **Prerequisites:** Requires the official Antigravity CLI (`agy`) installed and signed in on the target machine (local or connected via `herdr-core`).
+- **Herdr `props()` vs `View.init`:** Layout/overlay props arrive via `props()` from `"herdr"`, not as `init(initialProps, cx)`. Always read `props()` so bar and panel modes activate properly.
+- **Claude Keychain isolation on macOS:** Custom `CLAUDE_CONFIG_DIR` profiles hash the absolute config dir path (`sha256(abs_path)[:8]`) into Keychain service `Claude Code-credentials-<hash>` and never fall back to the default Keychain item.
+- **Privacy:** User profile paths and labels live exclusively in `~/.config/herdr-app/ai-usage-accounts.json` (outside the mod repository); OAuth tokens and API keys are read on the target host and never leave it.
+- **Static check coverage:** `if (checking())` populates realistic fixtures (including multi-account, low-quota switch suggestion, 24h sparkline history, and host health) so `herdr-app check` exercises all render paths without invoking `exec`.
 
 ## Done when
 
-- `herdr-app check ~/.config/herdr-app/mods/ai-usage-monitor` exits 0 with no warnings.
-- Opening the mod via `Cmd+Shift+U` or the Command Palette (`AI Usage: Open Split Pane (Right)`) renders the header, 4 provider tabs, and Antigravity's live 5-hour/weekly quota bars, reset countdowns, and AI Credits balance.
-- Clicking the machine pill in a multi-machine Herdr setup switches between `auto`, `local`, and connected remote machines and fetches `agy` on the chosen host.
-- Clicking `Refresh` or pressing `r` spins the refresh icon smoothly and updates the timestamp; pressing `1`–`4` switches provider tabs.
-- Opening via `AI Usage: Toggle Floating Window` shows the `Dock Pane` and `×` buttons; clicking `Dock Pane` converts it into a right split pane and `Esc` closes the floating window.
+- `herdr-app check ~/.config/herdr-app/mods/ai-usage-monitor` exits 0 with no warnings in full-pane, bottom-bar, and side-panel modes.
+- Bottom bar shows only installed providers on the active space's machine, hides completely when 0 exist, highlights the active pane's agent, and opens the read-only HoverCard on hover.
+- Pressing `Cmd+Shift+U` toggles `ai-usage-panel` on the right and keeps it visible across every tab and space.
+- `All` overview, individual provider tabs (`1`–`7`), 24h sparklines, one-click **Launch**, low-quota switch suggestions, and the in-panel **Profiles** manager all work cleanly across local and remote Herdr machines.

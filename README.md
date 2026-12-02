@@ -1,19 +1,35 @@
 # AI Usage Monitor (Herdr Mod)
 
-A native [Herdr](https://herdr.dev) pane, floating window, and bottom status-bar glimpse mod for monitoring AI coding subscription quotas, remaining percentages, rolling reset timers, and credits across **Google Antigravity**, **Claude Code**, **Grok**, and **OpenAI Codex**.
+A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and bottom status-bar glimpse mod for monitoring AI subscription quotas, API balances, local model VRAM, reset timers, burn pace, and host health — with **zero tokens burned**.
+
+## Supported Providers
+
+### Core AI Coding Subscriptions
+- **Antigravity (`AGY`)** — `agy -p "/usage" --output-format json` and `"/credits"` (5-hour/weekly quotas + AI Credits).
+- **Claude Code (`CLD`)** — Read-only Claude.ai OAuth usage query (`/api/oauth/usage`) using the freshest token in macOS Keychain (including SHA-256 hashed Keychain services for custom `CLAUDE_CONFIG_DIR`) or `~/.claude/.credentials.json`, never touching refresh tokens.
+- **Grok (`GRK`)** — `grok usage --json` and `grok whoami --format json`.
+- **Codex (`CDX`)** — Official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) for 5-hour/weekly windows, plan, and free reset credits.
+
+### Auto-Detected Extra Providers
+- **GitHub Copilot (`COP`)** — Read-only `/copilot_internal/user` quota snapshots (premium interactions, chat, completions, monthly reset) via `~/.config/github-copilot/` or `gh auth token`.
+- **OpenRouter (`OR`)** — Read-only `/api/v1/credits` and `/api/v1/auth/key` prepaid balance via `OPENROUTER_API_KEY` or `~/.openrouter/api_key`.
+- **Ollama (`OLM`)** — Queries local `http://127.0.0.1:11434` (`/api/ps` & `/api/tags`) to display loaded models, VRAM usage, and system RAM headroom.
+
+> Providers that are not installed or not configured on the active space's machine are automatically hidden from the bottom bar and hover card.
 
 ## Features
 
-- **All 4 AI Coding Subscriptions (Zero Tokens Burned)**:
-  - **Antigravity (`AGY`)** — Queries `agy -p "/usage" --output-format json` and `agy -p "/credits" --output-format json`.
-  - **Claude Code (`CLD`)** — Reads the freshest Claude.ai OAuth token on the target machine (macOS Keychain or `~/.claude/.credentials.json`, read-only without touching refresh tokens) and queries `/api/oauth/usage` for 5-hour, 7-day, and model-scoped limits.
-  - **Grok (`GRK`)** — Queries `grok usage --json` and `grok whoami --format json`.
-  - **Codex (`CDX`)** — Queries Codex's official JSON-RPC app-server (`codex app-server --stdio` → `account/rateLimits/read`) for 5-hour, weekly, and reset-credit status.
-- **Bottom Bar Glimpse + HoverCard** — Optional quiet status-bar strip (`AGY 95% · CLD 97% · GRK 98% · CDX 99%`) docked right beside Herdr's `workspace-status` bar. Automatically hides providers that aren't installed on the active space's machine, dynamically sizes/hides itself so no space is wasted, highlights the agent running in your active pane, shows an inline reset countdown + one-time sound alert if a quota drops to `≤ 20%`, and opens a compact read-only hover card with 5h/7d windows, account/plan tags, credits, burn-rate pace ETA, and host health (`CPU / RAM / Tailscale`).
-- **Persistent Cross-Tab Side Panel** — Docked inside the `main-usage` layout beside your tabs (`Cmd+Shift+U` / `Ctrl+Shift+U`) so opening the full monitor keeps it visible across every tab and space.
-- **Multi-Account & Multi-Machine Support** — Compare accounts across all connected Herdr machines (`all` mode in the header selector) and/or configure multiple local profiles per provider (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, or isolated profile `HOME` folders) in `~/.config/herdr-app/ai-usage-accounts.json`. All accounts appear stacked together in the panel and hover card, with a compact range/count (`42–97%` or `97%×2`) in the bottom bar.
-- **Shared Live Cache** — Shares snapshots between the bottom bar and full panes via Herdr's `shared` state so opening a pane renders immediately and both views stay in sync.
-- **Native Herdr Integration** — Follows your active Herdr theme automatically and supports Split Pane, New Tab, Floating Window overlay, Command Palette actions, and keyboard shortcuts.
+- **"All" Overview Dashboard (`0`)** — Single-screen view of every live provider and account with progress bars, next reset timers, burn-rate ETAs, host health, and low-quota switch suggestions.
+- **Quiet Bottom Bar + Read-Only HoverCard** — Compact inline indicators (`● AGY 95%  ● CLD 42–97%  ● GRK 98%  ● CDX 99%`) docked beside Herdr's `workspace-status` bar:
+  - Auto-resizes to fit available providers and **auto-hides** on spaces with no detected models so `⌘K commands` stays flush on the right.
+  - **Active-agent highlight** — highlights whichever provider is running in your focused Herdr pane.
+  - **Low-quota countdown & one-time alert sound** — displays an inline reset countdown when all accounts for a provider drop below your threshold (`Off` / `10%` / `20%` / `30%`).
+  - **Read-only HoverCard** — shows all available providers & accounts stacked with 5h/7d windows, plan/account tags, credits, burn-rate pace, reset countdowns, and a host health footer (`CPU % · RAM % · Tailscale IP`).
+- **Persistent Cross-Tab Side Panel (`Cmd+Shift+U`)** — Docked inside the `main-usage` layout beside your tabs so it stays open across every tab and space until you close it.
+- **Multi-Account & Multi-Machine Support** — Compare all connected Herdr machines (`all` mode in the header) and/or configure multiple local profiles (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`, `COPILOT_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `OLLAMA_HOST`).
+- **In-Panel Profile Manager & Alert Settings** — Click **Profiles** in the header to configure alert thresholds, toggle alert sounds, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
+- **One-Click Account Launch** — Click **Launch** on any account card (or switch suggestion) to open a new Herdr tab running that agent with its profile environment already exported.
+- **24-Hour Quota Timeline Sparkline** — Persists rolling snapshots across restarts in `localStorage` and renders a native 24-bar hourly timeline inside every provider and account card.
 
 ## Installation (on the machine running Herdr.app)
 
@@ -23,29 +39,30 @@ git clone https://github.com/Dofeyna/ai-usage-monitor.git ~/Development/ai-usage
 ```
 
 Flags for `scripts/install.sh`:
-- `--with-keybind` — Adds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) to `~/.config/herdr-app/keys.json`.
-- `--with-bar` — Clones Herdr's default `main` layout to a personal `main-usage` layout (leaving Herdr's shipped `main` untouched), docks the compact usage strip with HoverCard on the bottom bar beside `workspace-status`, and switches to it. (Press `Ctrl+Shift+L` anytime to switch layouts.)
+- `--with-keybind` — Binds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) in `~/.config/herdr-app/keys.json` to toggle the persistent cross-tab `ai-usage-panel` (or right split pane without `--with-bar`).
+- `--with-bar` — Clones Herdr's default `main` layout to a personal `main-usage` layout (leaving Herdr's shipped `main` untouched), adds the auto-sizing bottom bar (`ai-usage-bar`) and persistent right side panel (`ai-usage-panel`), and switches to `main-usage`. (Press `Ctrl+Shift+L` anytime to switch layouts.)
 
-Already cloned? Pull updates and apply the bar layout:
+Already cloned? Pull updates and apply layout changes:
 ```sh
 cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-keybind --with-bar
 ```
 
 ## Usage in Herdr
 
-- **Bottom Bar Glimpse** — Always visible on the bottom-right of the `main-usage` layout (auto-hides on spaces with no installed models). Hover to see a compact read-only summary of available providers (remaining %, 5h/7d windows, account/plan, credits, burn-rate pace, reset time, and host CPU/RAM/Tailscale).
+- **Bottom Bar Glimpse** — Always visible on the bottom-right of `main-usage` when at least one provider is available on the active space's machine. Hover for the compact read-only breakdown and host health.
 - **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) — Toggle the persistent **AI Usage** side panel (stays visible across all tabs).
 - **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, or New Tab.
-- **Inside the pane**:
-  - `r` — Refresh all accounts for the active provider
+- **Inside the panel**:
+  - `0` — **All** overview dashboard
+  - `1`–`7` — Switch between Antigravity, Claude, Grok, Codex, Copilot, OpenRouter, and Ollama
+  - `r` — Refresh active tab (all accounts)
   - `Shift+R` — Reload `ai-usage-accounts.json` and refresh all providers
-  - `1`–`4` — Switch between Antigravity, Claude, Grok, and Codex
-  - `Esc` — Close when opened as a side panel or floating overlay
+  - `Esc` — Close Profiles view, side panel, or floating window
 
-## Multi-Account Setup
+## Multi-Account Configuration
 
-1. **Across multiple machines (zero config)** — Click the machine pill in the panel header to switch to **`all`** to see your MacBook and remote Herdr machines stacked side by side.
-2. **Multiple profiles on the same machine** — Copy `ai-usage-accounts.example.json` to `~/.config/herdr-app/ai-usage-accounts.json` and edit it:
+1. **In-Panel UI (easiest)** — Click **Profiles** in the panel header, pick a provider, target machine, label, and click **Browse…** to select the profile directory, then click **Save Profile**.
+2. **Manual JSON (optional)** — Profiles are saved outside the repo in `~/.config/herdr-app/ai-usage-accounts.json` (see [ai-usage-accounts.example.json](ai-usage-accounts.example.json)):
 
 ```json
 {
@@ -57,24 +74,25 @@ cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-key
 }
 ```
 
-- `machine`: `"local"` (or omit) for this computer, a Herdr machine name for a remote host, or `"*"` for every machine.
-- `configDir` maps automatically to `CLAUDE_CONFIG_DIR` (Claude, including macOS hashed Keychain lookup), `CODEX_HOME` (Codex), or isolated `HOME` (Antigravity / Grok). You can also pass an arbitrary `"env": { ... }` map.
-- Changes to `~/.config/herdr-app/ai-usage-accounts.json` reload automatically within a minute (or press `Shift+R`).
+- `machine`: `"local"` (or omit), a remote Herdr machine name, or `"*"` for every machine.
+- `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `OLLAMA_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok). Arbitrary `"env": { ... }` overrides are also supported.
 
 ## Repository Layout (`herdr.dev/mods` compatible)
 
 ```text
 ai-usage-monitor/
-├── RECIPE.md                     # Herdr mod recipe for herdr.dev/mods
-├── keys.json                     # Suggested keybinding (Cmd+Shift+U)
-├── preview.png                   # Screenshot (add via `herdr-app shot preview.png`)
+├── RECIPE.md                        # Herdr mod recipe for herdr.dev/mods
+├── keys.json                        # Suggested keybinding (Cmd+Shift+U -> layout.toggle)
+├── ai-usage-accounts.example.json   # Optional multi-account config template
+├── preview.png                      # Screenshot (capture via `herdr-app shot preview.png`)
 ├── mods/
 │   └── ai-usage-monitor/
-│       ├── mod.json              # Mod metadata, focusable, overlay, palette actions
-│       ├── main.js               # Native GPUI view (full pane + bottom bar HoverCard)
-│       ├── format.js             # Formatting & threshold helpers
-│       ├── icons/                # Tinted SVG icons
-│       └── providers/            # antigravity, claude, grok, codex, runtime helpers
+│       ├── mod.json                 # Mod metadata, focusable, kept overlay, palette actions
+│       ├── main.js                  # Native GPUI view (All overview, provider tabs, Profiles UI, bar HoverCard)
+│       ├── format.js                # Formatting, burn-rate ETA, 24h sparkline & switch-suggestion helpers
+│       ├── icons/                   # Tinted SVG icons
+│       └── providers/               # antigravity, claude, grok, codex, copilot, openrouter, ollama,
+│                                    # accounts, machineHealth, runtime
 └── scripts/
-    └── install.sh                # Links mod, optional keybind & bottom-bar layout setup
+    └── install.sh                   # Symlinks mod, configures keybind, bottom bar & cross-tab panel
 ```

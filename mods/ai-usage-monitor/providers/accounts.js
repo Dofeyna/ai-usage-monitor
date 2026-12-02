@@ -1,7 +1,15 @@
-// Multi-account profile discovery & resolution across Herdr machines and local config directories.
+// Multi-account profile discovery, persistence, and launch command helpers.
 // User config lives at ~/.config/herdr-app/ai-usage-accounts.json (outside this repo).
 
-const VALID_PROVIDERS = new Set(["antigravity", "claude", "grok", "codex"]);
+const VALID_PROVIDERS = new Set([
+  "antigravity",
+  "claude",
+  "grok",
+  "codex",
+  "copilot",
+  "openrouter",
+  "ollama",
+]);
 
 export const ACCOUNTS_FILENAME = "ai-usage-accounts.json";
 
@@ -31,22 +39,28 @@ function normalizeMachine(value) {
   return String(value);
 }
 
-export function parseAccountsConfig(rawText) {
+export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
   if (!rawText || !rawText.trim()) return [];
   const parsed = JSON.parse(rawText);
-  const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.accounts) ? parsed.accounts : [];
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.accounts)
+      ? parsed.accounts
+      : [];
   const out = [];
 
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
     if (!item || typeof item !== "object") continue;
-    if (item.enabled === false) continue;
+    const enabled = item.enabled !== false;
+    if (!enabled && !includeDisabled) continue;
 
     const provider = String(item.provider || "").toLowerCase().trim();
     if (!VALID_PROVIDERS.has(provider)) continue;
 
     const configDir = item.configDir ? String(item.configDir).trim() : null;
-    const env = item.env && typeof item.env === "object" && !Array.isArray(item.env) ? item.env : null;
+    const env =
+      item.env && typeof item.env === "object" && !Array.isArray(item.env) ? item.env : null;
     const label = item.label ? String(item.label).trim() : basename(configDir) || null;
     const id = item.id
       ? slugify(item.id, `acct-${i + 1}`)
@@ -60,37 +74,72 @@ export function parseAccountsConfig(rawText) {
       label,
       configDir,
       env,
+      enabled,
     });
   }
 
   return out;
 }
 
+export function serializeAccountsConfig(accounts) {
+  const clean = (accounts || []).map((a) => {
+    const rec = {
+      id: a.id || slugify(a.label || a.configDir, "profile"),
+      provider: a.provider,
+    };
+    if (a.label) rec.label = a.label;
+    rec.machine = a.machine === null || a.machine === undefined ? "local" : a.machine;
+    if (a.configDir) rec.configDir = a.configDir;
+    if (a.env && Object.keys(a.env).length > 0) rec.env = a.env;
+    if (a.enabled === false) rec.enabled = false;
+    return rec;
+  });
+  return `${JSON.stringify({ accounts: clean }, null, 2)}\n`;
+}
+
 export async function loadAccountsConfig(readTextFile, appHomePath) {
-  if (!appHomePath) return { accounts: [], error: null };
+  if (!appHomePath) return { accounts: [], allAccounts: [], error: null };
   const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;
   try {
     const text = await readTextFile(filePath);
-    if (!text) return { accounts: [], error: null };
-    return { accounts: parseAccountsConfig(text), error: null };
+    if (!text) return { accounts: [], allAccounts: [], error: null };
+    return {
+      accounts: parseAccountsConfig(text, { includeDisabled: false }),
+      allAccounts: parseAccountsConfig(text, { includeDisabled: true }),
+      error: null,
+    };
   } catch (err) {
-    return { accounts: [], error: err?.message || String(err) };
+    return { accounts: [], allAccounts: [], error: err?.message || String(err) };
   }
+}
+
+export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePath, allAccounts) {
+  if (!appHomePath) throw new Error("Herdr app home path is unavailable");
+  const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;
+  const expected = await readTextFile(filePath).catch(() => null);
+  const nextText = serializeAccountsConfig(allAccounts);
+  await writeTextFile(filePath, nextText, expected);
+  return {
+    accounts: parseAccountsConfig(nextText, { includeDisabled: false }),
+    allAccounts: parseAccountsConfig(nextText, { includeDisabled: true }),
+  };
 }
 
 /**
  * Resolves all AccountEntry targets for a given provider across a list of target machines.
- * Each machine gets a "default" entry (which a user can optionally label via id: "default")
- * plus any additional configured profiles for that machine (or machine: "*").
  */
 export function resolveProviderEntries(providerId, targetMachines, customAccounts = []) {
-  const machinesList = Array.isArray(targetMachines) && targetMachines.length > 0 ? targetMachines : [null];
+  const machinesList =
+    Array.isArray(targetMachines) && targetMachines.length > 0 ? targetMachines : [null];
   const entries = [];
   const seen = new Set();
 
   for (const machine of machinesList) {
     const matching = (customAccounts || []).filter(
-      (a) => a.provider === providerId && (a.machine === "*" || a.machine === machine),
+      (a) =>
+        a.enabled !== false &&
+        a.provider === providerId &&
+        (a.machine === "*" || a.machine === machine),
     );
     const defaultOverride = matching.find((a) => a.id === "default") || null;
 
@@ -137,6 +186,8 @@ export function formatEntryTitle(entry, snap, multiMachine) {
     parts.push(entry.label);
   } else if (snap?.account?.email) {
     parts.push(snap.account.email.split("@")[0]);
+  } else if (snap?.account?.label) {
+    parts.push(snap.account.label);
   } else if (multiMachine) {
     parts.push(host);
   } else {
@@ -146,4 +197,59 @@ export function formatEntryTitle(entry, snap, multiMachine) {
     parts.push(host);
   }
   return parts.join(" · ");
+}
+
+function shQuote(str) {
+  return `'${String(str).replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Builds an argv array suitable for Herdr's `tab.new` / `terminal.open` that launches
+ * the provider's CLI with the selected account's profile env already exported.
+ */
+export function buildLaunchArgv(provider, entry) {
+  if (!provider?.launchCmd || !Array.isArray(provider.launchCmd) || provider.launchCmd.length === 0) {
+    return null;
+  }
+  const env = { ...(entry?.env || {}) };
+  if (entry?.configDir) {
+    if (provider.id === "claude" && !env.CLAUDE_CONFIG_DIR) {
+      env.CLAUDE_CONFIG_DIR = entry.configDir;
+    } else if (provider.id === "codex" && !env.CODEX_HOME) {
+      env.CODEX_HOME = entry.configDir;
+    } else if (provider.id === "copilot" && !env.COPILOT_CONFIG_DIR) {
+      env.COPILOT_CONFIG_DIR = entry.configDir;
+    } else if (provider.id === "ollama" && !env.OLLAMA_HOST && /^https?:\/\//i.test(entry.configDir)) {
+      env.OLLAMA_HOST = entry.configDir;
+    } else if ((provider.id === "antigravity" || provider.id === "grok") && !env.HOME) {
+      env.HOME = entry.configDir;
+    }
+  }
+
+  const envPairs = Object.entries(env).filter(
+    ([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && v !== null && v !== undefined && v !== "",
+  );
+  if (envPairs.length === 0) {
+    return [...provider.launchCmd];
+  }
+
+  // Resolve binary before any HOME override, expand leading ~/ against real $HOME, then exec.
+  const bin = provider.launchCmd[0];
+  const rest = provider.launchCmd.slice(1).map(shQuote).join(" ");
+  const exports = envPairs
+    .map(([k, v]) => {
+      const s = String(v);
+      if (s === "~") return `export ${k}="$REAL_HOME"`;
+      if (s.startsWith("~/")) return `export ${k}="$REAL_HOME/"${shQuote(s.slice(2))}`;
+      return `export ${k}=${shQuote(s)}`;
+    })
+    .join("; ");
+
+  const script =
+    `REAL_HOME="$HOME"; ` +
+    `BIN="$(command -v ${shQuote(bin)} || echo "$REAL_HOME/.local/bin/${bin}")"; ` +
+    `${exports}; ` +
+    `exec "$BIN"${rest ? " " + rest : ""}`;
+
+  return ["/bin/sh", "-lc", script];
 }

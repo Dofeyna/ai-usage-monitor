@@ -83,6 +83,7 @@ export const antigravityProvider = {
   subtitle: "Google AI Subscription",
   implemented: true,
   commandHint: 'agy -p "/usage" & "/credits"',
+  launchCmd: ["agy"],
   async fetch({ exec, machine, profile }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.HOME) env.HOME = profile.configDir;

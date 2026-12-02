@@ -45,12 +45,18 @@ import { antigravityProvider } from "./antigravity.js";
 import { claudeProvider } from "./claude.js";
 import { grokProvider } from "./grok.js";
 import { codexProvider } from "./codex.js";
+import { copilotProvider } from "./copilot.js";
+import { openrouterProvider } from "./openrouter.js";
+import { ollamaProvider } from "./ollama.js";
 
 export const PROVIDERS = [
   antigravityProvider,
   claudeProvider,
   grokProvider,
   codexProvider,
+  copilotProvider,
+  openrouterProvider,
+  ollamaProvider,
 ];
 
 export function getProvider(id) {

@@ -302,6 +302,7 @@ export const claudeProvider = {
   subtitle: "Anthropic Subscription",
   implemented: true,
   commandHint: "Claude OAuth /api/oauth/usage",
+  launchCmd: ["claude"],
   async fetch({ exec, machine, profile }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.CLAUDE_CONFIG_DIR) {

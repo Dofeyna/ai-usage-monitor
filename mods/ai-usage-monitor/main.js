@@ -1,10 +1,12 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, HoverCard } from "gpui-base";
+import { v_flex, h_flex, HoverCard, Input, InputState } from "gpui-base";
 import {
   exec,
   home,
   appHome,
   readTextFile,
+  writeTextFile,
+  pickFolder,
   spaces,
   machines,
   panes,
@@ -28,8 +30,10 @@ import {
   ACCOUNTS_FILENAME,
   accountCacheKey,
   loadAccountsConfig,
+  saveAccountsConfig,
   resolveProviderEntries,
   formatEntryTitle,
+  buildLaunchArgv,
 } from "./providers/accounts.js";
 import {
   clampFraction,
@@ -41,6 +45,8 @@ import {
   formatAccountTag,
   formatCreditsTag,
   estimateBurnEta,
+  buildSparkline,
+  findSwitchSuggestion,
   healthColor,
   windowLabel,
 } from "./format.js";
@@ -49,12 +55,13 @@ const SHARED_SNAPSHOTS_KEY = "ai-usage-monitor.snapshots.v4";
 const SHARED_PREFS_KEY = "ai-usage-monitor.prefs.v4";
 const SHARED_ERRORS_KEY = "ai-usage-monitor.errors.v4";
 const SHARED_HISTORY_KEY = "ai-usage-monitor.history.v2";
+const LOCAL_HISTORY_KEY = "ai-usage-monitor.history.24h.v1";
 const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
 const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
 const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
 const AUTO_POLL_MS = 5 * 60 * 1000;
 const CLOCK_TICK_MS = 60 * 1000;
-const LOW_QUOTA_THRESHOLD = 0.2;
+const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 
 function findLayoutNode(node, id) {
   if (!node || typeof node !== "object") return null;
@@ -73,6 +80,8 @@ function matchProviderFromText(text) {
   if (/\bcodex\b/.test(s)) return "codex";
   if (/\bgrok\b/.test(s)) return "grok";
   if (/\b(agy|antigravity)\b/.test(s)) return "antigravity";
+  if (/\bcopilot\b/.test(s)) return "copilot";
+  if (/\bollama\b/.test(s)) return "ollama";
   return null;
 }
 
@@ -82,6 +91,25 @@ function readSharedObject(key, fallback = {}) {
     return val && typeof val === "object" && !Array.isArray(val) ? val : fallback;
   } catch {
     return fallback;
+  }
+}
+
+function readLocalHistory() {
+  try {
+    const raw = localStorage.getItem(LOCAL_HISTORY_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalHistory(map) {
+  try {
+    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable (e.g. during check mode).
   }
 }
 
@@ -111,6 +139,9 @@ function summarizeMulti(snaps) {
 }
 
 function buildCheckFixtures(now) {
+  const hr = 3600 * 1000;
+  const claudeWorkKey = accountCacheKey(null, "claude", "work");
+  const claudeDefKey = accountCacheKey(null, "claude", "default");
   return {
     accounts: [
       {
@@ -120,8 +151,24 @@ function buildCheckFixtures(now) {
         label: "Work",
         configDir: "~/.claude-work",
         env: null,
+        enabled: true,
       },
     ],
+    history: {
+      [claudeDefKey]: [
+        { at: now - 12 * hr, rem: 1.0, resetMs: now + 2 * hr },
+        { at: now - 6 * hr, rem: 0.99, resetMs: now + 2 * hr },
+        { at: now - 2 * hr, rem: 0.98, resetMs: now + 2 * hr },
+        { at: now, rem: 0.97, resetMs: now + 2 * hr },
+      ],
+      [claudeWorkKey]: [
+        { at: now - 8 * hr, rem: 0.95, resetMs: now + 45 * 60 * 1000 },
+        { at: now - 5 * hr, rem: 0.72, resetMs: now + 45 * 60 * 1000 },
+        { at: now - 3 * hr, rem: 0.48, resetMs: now + 45 * 60 * 1000 },
+        { at: now - 1 * hr, rem: 0.26, resetMs: now + 45 * 60 * 1000 },
+        { at: now, rem: 0.14, resetMs: now + 45 * 60 * 1000 },
+      ],
+    },
     snapshots: {
       [accountCacheKey(null, "antigravity", "default")]: {
         providerId: "antigravity",
@@ -130,7 +177,7 @@ function buildCheckFixtures(now) {
         account: null,
         fetchedAt: now,
         lowestRemaining: 0.95,
-        nextResetMs: now + 4 * 3600 * 1000,
+        nextResetMs: now + 4 * hr,
         summary: "95%",
         note: "Sample quota description for static render check.",
         credits: { label: "AI CREDITS", display: "0", sub: "Overage pool", remaining: 0 },
@@ -141,20 +188,20 @@ function buildCheckFixtures(now) {
             description: "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
             lowestRemaining: 0.95,
             buckets: [
-              { id: "gemini-5h", name: "5-Hour Window", window: "5h", remainingFraction: 0.95, resetMs: now + 4 * 3600 * 1000 },
-              { id: "gemini-weekly", name: "Weekly Window", window: "weekly", remainingFraction: 0.98, resetMs: now + 6 * 86400 * 1000 },
+              { id: "gemini-5h", name: "5-Hour Window", window: "5h", remainingFraction: 0.95, resetMs: now + 4 * hr },
+              { id: "gemini-weekly", name: "Weekly Window", window: "weekly", remainingFraction: 0.98, resetMs: now + 6 * 24 * hr },
             ],
           },
         ],
       },
-      [accountCacheKey(null, "claude", "default")]: {
+      [claudeDefKey]: {
         providerId: "claude",
         profileId: "default",
         machine: null,
         account: { email: "personal@example.com", plan: "Max 5x" },
         fetchedAt: now,
         lowestRemaining: 0.97,
-        nextResetMs: now + 2 * 3600 * 1000,
+        nextResetMs: now + 2 * hr,
         summary: "97%",
         credits: { label: "PLAN & EXTRA", display: "Max 5x", sub: "Extra usage off" },
         groups: [
@@ -163,31 +210,31 @@ function buildCheckFixtures(now) {
             name: "Claude Subscription",
             lowestRemaining: 0.97,
             buckets: [
-              { id: "five-hour", name: "5-Hour Session Window", window: "5h", remainingFraction: 0.97, resetMs: now + 2 * 3600 * 1000 },
-              { id: "seven-day", name: "7-Day Weekly Window", window: "weekly", remainingFraction: 1.0, resetMs: now + 6 * 86400 * 1000 },
+              { id: "five-hour", name: "5-Hour Session Window", window: "5h", remainingFraction: 0.97, resetMs: now + 2 * hr },
+              { id: "seven-day", name: "7-Day Weekly Window", window: "weekly", remainingFraction: 1.0, resetMs: now + 6 * 24 * hr },
             ],
           },
         ],
       },
-      [accountCacheKey(null, "claude", "work")]: {
+      [claudeWorkKey]: {
         providerId: "claude",
         profileId: "work",
         profileLabel: "Work",
         machine: null,
         account: { email: "work@example.com", plan: "Pro" },
         fetchedAt: now,
-        lowestRemaining: 0.42,
-        nextResetMs: now + 90 * 60 * 1000,
-        summary: "42%",
+        lowestRemaining: 0.14,
+        nextResetMs: now + 45 * 60 * 1000,
+        summary: "14%",
         credits: { label: "PLAN & EXTRA", display: "Pro", sub: "Extra usage off" },
         groups: [
           {
             id: "claude-subscription",
             name: "Claude Subscription",
-            lowestRemaining: 0.42,
+            lowestRemaining: 0.14,
             buckets: [
-              { id: "five-hour", name: "5-Hour Session Window", window: "5h", remainingFraction: 0.42, resetMs: now + 90 * 60 * 1000 },
-              { id: "seven-day", name: "7-Day Weekly Window", window: "weekly", remainingFraction: 0.78, resetMs: now + 5 * 86400 * 1000 },
+              { id: "five-hour", name: "5-Hour Session Window", window: "5h", remainingFraction: 0.14, resetMs: now + 45 * 60 * 1000 },
+              { id: "seven-day", name: "7-Day Weekly Window", window: "weekly", remainingFraction: 0.78, resetMs: now + 5 * 24 * hr },
             ],
           },
         ],
@@ -199,7 +246,7 @@ function buildCheckFixtures(now) {
         account: { email: "user@example.com", plan: "Free" },
         fetchedAt: now,
         lowestRemaining: 0.975,
-        nextResetMs: now + 10 * 86400 * 1000,
+        nextResetMs: now + 10 * 24 * hr,
         summary: "98%",
         credits: { label: "PLAN & PAYG", display: "Free", sub: "Pay-as-you-go off" },
         groups: [
@@ -208,7 +255,7 @@ function buildCheckFixtures(now) {
             name: "Free Plan",
             lowestRemaining: 0.975,
             buckets: [
-              { id: "grok-primary", name: "Plan Usage Limit", window: "plan", remainingFraction: 0.975, resetMs: now + 10 * 86400 * 1000 },
+              { id: "grok-primary", name: "Plan Usage Limit", window: "plan", remainingFraction: 0.975, resetMs: now + 10 * 24 * hr },
             ],
           },
         ],
@@ -220,7 +267,7 @@ function buildCheckFixtures(now) {
         account: { email: "user@example.com", plan: "Plus" },
         fetchedAt: now,
         lowestRemaining: 0.99,
-        nextResetMs: now + 4 * 3600 * 1000,
+        nextResetMs: now + 4 * hr,
         summary: "99%",
         credits: { label: "RESET CREDITS", display: "2", sub: "Plus · Free full resets" },
         groups: [
@@ -229,8 +276,8 @@ function buildCheckFixtures(now) {
             name: "Codex",
             lowestRemaining: 0.99,
             buckets: [
-              { id: "codex-primary", name: "5-Hour Window", window: "5h", remainingFraction: 0.99, resetMs: now + 4 * 3600 * 1000 },
-              { id: "codex-secondary", name: "Weekly Window", window: "weekly", remainingFraction: 0.99, resetMs: now + 6 * 86400 * 1000 },
+              { id: "codex-primary", name: "5-Hour Window", window: "5h", remainingFraction: 0.99, resetMs: now + 4 * hr },
+              { id: "codex-secondary", name: "Weekly Window", window: "weekly", remainingFraction: 0.99, resetMs: now + 6 * 24 * hr },
             ],
           },
         ],
@@ -262,10 +309,17 @@ export default class AIUsageMonitor extends View {
     const p = props() || initialProps || {};
     this.isBar = p?.mode === "bar";
     const prefs = this.readPrefs();
-    this.selectedId = p?.provider || prefs.selectedId || "antigravity";
+    this.selectedId = p?.provider || prefs.selectedId || "all";
     this.localMachineOverride = p?.machine ?? null;
     this.showInfo = false;
-    this.showAccountsHelp = false;
+    this.showSettings = false;
+    this.draftProvider = "claude";
+    this.draftMachine = "local";
+    this.profileStatusMsg = null;
+    this.profileErrorMsg = null;
+    this.savingProfile = false;
+    this.profileLabelInput = InputState.new({ placeholder: "Label (e.g. Work, Personal)" });
+    this.profileDirInput = InputState.new({ placeholder: "Config dir (e.g. ~/.claude-work)" });
     this.loading = {};
     this.loadingHealth = {};
     this.lastPollAt = {};
@@ -278,12 +332,18 @@ export default class AIUsageMonitor extends View {
 
     if (checking()) {
       this.checkFixtures = buildCheckFixtures(this.now);
-      // Exercise stacked multi-account rendering in check mode as well.
-      this.selectedId = "claude";
       return;
     }
 
-    // Receive keyboard focus & custom commands from Herdr.
+    // Hydrate shared history from persisted 24h localStorage on first startup.
+    const existingSharedHist = readSharedObject(SHARED_HISTORY_KEY, {});
+    if (Object.keys(existingSharedHist).length === 0) {
+      const persisted = readLocalHistory();
+      if (Object.keys(persisted).length > 0) {
+        setShared(SHARED_HISTORY_KEY, persisted);
+      }
+    }
+
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
@@ -297,7 +357,6 @@ export default class AIUsageMonitor extends View {
       }
     });
 
-    // Tick once a minute for relative timestamps, accounts config reload, and 5-minute refresh.
     cx.timer.every(CLOCK_TICK_MS, (cx) => {
       if (window()?.visible === false) return;
       this.now = Date.now();
@@ -312,7 +371,6 @@ export default class AIUsageMonitor extends View {
       cx.notify();
     });
 
-    // Detect active space/machine switches quickly and keep bar width/visibility in sync.
     cx.timer.every(1000, (cx) => {
       if (window()?.visible === false) return;
       const currentKey = this.scopeKey();
@@ -326,22 +384,27 @@ export default class AIUsageMonitor extends View {
       }
     });
 
-    // Load user accounts config, then perform initial sync.
     this.refreshAccountsConfig(cx, true);
     this.refreshAll(cx, false);
     this.syncBarLayout();
   }
 
   // ---------------------------------------------------------------------------
-  // Shared State & Multi-Account Config
+  // Shared State, Alert Preferences & Multi-Account Config
   // ---------------------------------------------------------------------------
 
   readPrefs() {
     const raw = readSharedObject(SHARED_PREFS_KEY, {});
+    const threshold =
+      typeof raw.alertThreshold === "number" && ALERT_THRESHOLDS.includes(raw.alertThreshold)
+        ? raw.alertThreshold
+        : 0.2;
     return {
-      selectedId: raw.selectedId || "antigravity",
+      selectedId: raw.selectedId || "all",
       machineMode: raw.machineMode || "auto",
       autoRefresh: raw.autoRefresh !== false,
+      alertThreshold: threshold,
+      alertSound: raw.alertSound !== false,
     };
   }
 
@@ -352,13 +415,16 @@ export default class AIUsageMonitor extends View {
 
   readCustomAccountsState() {
     if (this.checkFixtures) {
-      return { accounts: this.checkFixtures.accounts, error: null };
+      return {
+        accounts: this.checkFixtures.accounts,
+        allAccounts: this.checkFixtures.accounts,
+        error: null,
+      };
     }
     const raw = readSharedObject(SHARED_ACCOUNTS_KEY, {});
-    return {
-      accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
-      error: raw.error || null,
-    };
+    const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
+    const allAccounts = Array.isArray(raw.allAccounts) ? raw.allAccounts : accounts;
+    return { accounts, allAccounts, error: raw.error || null };
   }
 
   readCustomAccounts() {
@@ -376,11 +442,12 @@ export default class AIUsageMonitor extends View {
       const next = await loadAccountsConfig(readTextFile, dir);
       const prev = this.readCustomAccountsState();
       const changed =
-        JSON.stringify(prev.accounts) !== JSON.stringify(next.accounts) ||
+        JSON.stringify(prev.allAccounts) !== JSON.stringify(next.allAccounts) ||
         prev.error !== next.error;
       if (changed) {
         setShared(SHARED_ACCOUNTS_KEY, {
           accounts: next.accounts,
+          allAccounts: next.allAccounts,
           error: next.error,
           loadedAt: Date.now(),
         });
@@ -391,6 +458,124 @@ export default class AIUsageMonitor extends View {
         cx.notify();
       }
     });
+  }
+
+  persistAccountsMutation(cx, mutator, successMessage) {
+    if (this.savingProfile) return;
+    this.savingProfile = true;
+    this.profileErrorMsg = null;
+    this.profileStatusMsg = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const dir = appHome();
+        const current = await loadAccountsConfig(readTextFile, dir);
+        const updatedList = mutator([...(current.allAccounts || [])]);
+        const saved = await saveAccountsConfig(readTextFile, writeTextFile, dir, updatedList);
+        setShared(SHARED_ACCOUNTS_KEY, {
+          accounts: saved.accounts,
+          allAccounts: saved.allAccounts,
+          error: null,
+          loadedAt: Date.now(),
+        });
+        this.profileStatusMsg = successMessage;
+        this.refreshAll(cx, false);
+        this.syncBarLayout();
+      } catch (err) {
+        this.profileErrorMsg = err?.message || String(err);
+      } finally {
+        this.savingProfile = false;
+        cx.notify();
+      }
+    });
+  }
+
+  addDraftProfile(cx) {
+    const label = (this.profileLabelInput.value() || "").trim();
+    const configDir = (this.profileDirInput.value() || "").trim();
+    if (!label && !configDir) {
+      this.profileErrorMsg = "Enter a label or pick a profile folder first.";
+      cx.notify();
+      return;
+    }
+    const provider = this.draftProvider;
+    const machine = this.draftMachine === "local" ? null : this.draftMachine;
+    const slug = (label || configDir.split("/").pop() || "profile")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    const id = slug || `profile-${Date.now().toString(36).slice(-4)}`;
+
+    this.profileLabelInput.set_value("");
+    this.profileDirInput.set_value("");
+
+    this.persistAccountsMutation(
+      cx,
+      (list) => {
+        const filtered = list.filter(
+          (a) => !(a.provider === provider && a.machine === machine && a.id === id),
+        );
+        filtered.push({
+          id,
+          provider,
+          machine,
+          label: label || id,
+          configDir: configDir || null,
+          env: null,
+          enabled: true,
+        });
+        return filtered;
+      },
+      `Saved ${provider} profile "${label || id}"`,
+    );
+  }
+
+  pickProfileFolder(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const picked = await pickFolder({ prompt: "Select Profile Folder" });
+        if (picked) {
+          const h = home();
+          const compact = h && picked.startsWith(`${h}/`) ? `~${picked.slice(h.length)}` : picked;
+          this.profileDirInput.set_value(compact);
+          if (!(this.profileLabelInput.value() || "").trim()) {
+            const base = compact.replace(/\/+$/, "").split("/").pop() || "";
+            const cleaned = base.replace(/^\.?(claude|codex|grok|antigravity|gemini)[-_]?/i, "");
+            if (cleaned) {
+              this.profileLabelInput.set_value(
+                cleaned.charAt(0).toUpperCase() + cleaned.slice(1),
+              );
+            }
+          }
+          cx.notify();
+        }
+      } catch (err) {
+        this.profileErrorMsg = err?.message || String(err);
+        cx.notify();
+      }
+    });
+  }
+
+  toggleProfileEnabled(cx, index) {
+    this.persistAccountsMutation(
+      cx,
+      (list) => {
+        if (list[index]) {
+          list[index] = { ...list[index], enabled: list[index].enabled === false };
+        }
+        return list;
+      },
+      "Updated profile",
+    );
+  }
+
+  deleteProfileAt(cx, index) {
+    this.persistAccountsMutation(
+      cx,
+      (list) => list.filter((_, i) => i !== index),
+      "Removed profile",
+    );
   }
 
   readSnapshots() {
@@ -412,6 +597,7 @@ export default class AIUsageMonitor extends View {
   }
 
   readHistory() {
+    if (this.checkFixtures) return this.checkFixtures.history;
     return readSharedObject(SHARED_HISTORY_KEY, {});
   }
 
@@ -422,10 +608,13 @@ export default class AIUsageMonitor extends View {
     const now = snapshot.fetchedAt || Date.now();
     const rem = clampFraction(snapshot.lowestRemaining);
     const last = list[list.length - 1];
-    if (!last || Math.abs(last.rem - rem) >= 0.005 || now - last.at >= 2 * 60 * 1000) {
+    // Record on first reading, >=0.5% change, or >=15 min elapsed (keeps 24h timeline smooth).
+    if (!last || Math.abs(last.rem - rem) >= 0.005 || now - last.at >= 15 * 60 * 1000) {
       list.push({ at: now, rem, resetMs: snapshot.nextResetMs || null });
-      const trimmed = list.filter((pt) => now - pt.at <= 6 * 3600 * 1000).slice(-16);
-      setShared(SHARED_HISTORY_KEY, { ...all, [key]: trimmed });
+      const trimmed = list.filter((pt) => now - pt.at <= 26 * 3600 * 1000).slice(-96);
+      const nextMap = { ...all, [key]: trimmed };
+      setShared(SHARED_HISTORY_KEY, nextMap);
+      writeLocalHistory(nextMap);
     }
   }
 
@@ -454,11 +643,14 @@ export default class AIUsageMonitor extends View {
   }
 
   maybeAlertLowQuota(key, prevSnap, nextSnap) {
+    const prefs = this.readPrefs();
+    const threshold = prefs.alertThreshold;
+    if (!threshold || threshold <= 0 || !prefs.alertSound) return;
     if (!prevSnap || !nextSnap) return;
     const prevRem = clampFraction(prevSnap.lowestRemaining);
     const nextRem = clampFraction(nextSnap.lowestRemaining);
-    if (prevRem <= LOW_QUOTA_THRESHOLD || nextRem > LOW_QUOTA_THRESHOLD) return;
-    const alertId = `${key}::${nextSnap.nextResetMs || "none"}`;
+    if (prevRem <= threshold || nextRem > threshold) return;
+    const alertId = `${key}::${threshold}::${nextSnap.nextResetMs || "none"}`;
     const alerted = readSharedObject(SHARED_ALERTS_KEY, {});
     if (alerted[alertId]) return;
     const now = Date.now();
@@ -554,8 +746,20 @@ export default class AIUsageMonitor extends View {
     return resolveProviderEntries(providerId, machinesList, this.readCustomAccounts());
   }
 
+  allLiveItems(machinesList, snapshots) {
+    const items = [];
+    for (const provider of PROVIDERS) {
+      const entries = this.entriesForProvider(provider.id, machinesList);
+      for (const entry of entries) {
+        const snap = snapshots[entry.key];
+        if (snap) items.push({ provider, entry, snap });
+      }
+    }
+    return items;
+  }
+
   // ---------------------------------------------------------------------------
-  // Active Agent & Dynamic Bottom Bar Sizing
+  // Active Agent, Launch & Dynamic Bottom Bar Sizing
   // ---------------------------------------------------------------------------
 
   activeAgentProviderId() {
@@ -588,6 +792,22 @@ export default class AIUsageMonitor extends View {
     return null;
   }
 
+  launchAccount(provider, entry) {
+    const argv = buildLaunchArgv(provider, entry);
+    if (!argv) return;
+    const allSpaces = spaces() || [];
+    const activeSpace = allSpaces.find((s) => s.active);
+    let targetSpace = activeSpace;
+    if (entry.machine !== (activeSpace?.machine ?? null)) {
+      targetSpace =
+        allSpaces.find((s) => (s.machine ?? null) === (entry.machine ?? null)) || activeSpace;
+    }
+    const label = entry.label ? `${provider.shortName} (${entry.label})` : provider.shortName;
+    const args = { name: label, argv };
+    if (targetSpace?.id) args.space = targetSpace.id;
+    run("tab.new", args);
+  }
+
   barProviderGroups(machine, snapshots) {
     const groups = [];
     for (const p of PROVIDERS) {
@@ -606,11 +826,13 @@ export default class AIUsageMonitor extends View {
 
   desiredBarWidth(groups) {
     if (!groups.length) return 0;
+    const threshold = this.readPrefs().alertThreshold;
     const activeId = this.activeAgentProviderId();
     let total = 22;
     for (const g of groups) {
       const allLow =
-        g.summary.maxFrac <= LOW_QUOTA_THRESHOLD &&
+        threshold > 0 &&
+        g.summary.maxFrac <= threshold &&
         g.summary.soonestReset &&
         g.summary.soonestReset > this.now;
       const isMulti = g.live.length > 1;
@@ -619,7 +841,7 @@ export default class AIUsageMonitor extends View {
       if (isActive) total += 10;
     }
     total += (groups.length - 1) * 10;
-    return Math.min(520, Math.max(96, total));
+    return Math.min(560, Math.max(96, total));
   }
 
   syncBarLayout() {
@@ -656,11 +878,16 @@ export default class AIUsageMonitor extends View {
   // Refresh / Fetch Orchestration
   // ---------------------------------------------------------------------------
 
-  selectProvider(id, cx) {
-    if (this.selectedId === id) return;
+  selectTab(id, cx) {
+    if (this.selectedId === id && !this.showSettings) return;
     this.selectedId = id;
+    this.showSettings = false;
     this.updatePrefs({ selectedId: id });
-    this.refreshProvider(id, cx, false);
+    if (id === "all") {
+      this.refreshAll(cx, false);
+    } else {
+      this.refreshProvider(id, cx, false);
+    }
     cx.notify();
   }
 
@@ -683,7 +910,7 @@ export default class AIUsageMonitor extends View {
 
   refreshProvider(id, cx, force = true, machinesList = this.targetMachines()) {
     const provider = getProvider(id);
-    if (!provider.implemented) return;
+    if (!provider || !provider.implemented) return;
     const snaps = this.readSnapshots();
     const entries = this.entriesForProvider(id, machinesList);
     const now = Date.now();
@@ -701,7 +928,7 @@ export default class AIUsageMonitor extends View {
 
   refreshEntry(entry, cx) {
     const provider = getProvider(entry.providerId);
-    if (!provider.implemented || this.loading[entry.key]) return;
+    if (!provider || !provider.implemented || this.loading[entry.key]) return;
 
     this.loading[entry.key] = true;
     this.lastPollAt[entry.key] = Date.now();
@@ -726,7 +953,7 @@ export default class AIUsageMonitor extends View {
       } catch (err) {
         const msg = err?.message || String(err);
         if (
-          /not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in/i.test(
+          /not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in|not enabled|not running|not configured/i.test(
             msg,
           )
         ) {
@@ -768,12 +995,17 @@ export default class AIUsageMonitor extends View {
     run("pane.split", {
       direction: "right",
       mod: "ai-usage-monitor",
-      props: providerId ? { provider: providerId } : undefined,
+      props: providerId && providerId !== "all" ? { provider: providerId } : undefined,
     });
   }
 
   onKeyDown(e, cx) {
     if (e.key === "escape") {
+      if (this.showSettings) {
+        this.showSettings = false;
+        cx.notify();
+        return;
+      }
       if (props()?.overlay) {
         closeOverlay(props().overlay);
         return;
@@ -783,23 +1015,31 @@ export default class AIUsageMonitor extends View {
         return;
       }
     }
+    // Don't hijack typing when Profile Manager inputs are open.
+    if (this.showSettings) return;
+
     if (e.key === "r" && e.modifiers?.shift && !e.modifiers?.cmd && !e.modifiers?.ctrl) {
       this.refreshAccountsConfig(cx, true);
       this.refreshAll(cx, true);
       return;
     }
     if (e.key === "r" && !e.modifiers?.cmd && !e.modifiers?.ctrl) {
-      this.refreshProvider(this.selectedId, cx, true);
+      if (this.selectedId === "all") this.refreshAll(cx, true);
+      else this.refreshProvider(this.selectedId, cx, true);
+      return;
+    }
+    if (e.key === "0") {
+      this.selectTab("all", cx);
       return;
     }
     const idx = Number(e.key) - 1;
     if (Number.isInteger(idx) && idx >= 0 && idx < PROVIDERS.length) {
-      this.selectProvider(PROVIDERS[idx].id, cx);
+      this.selectTab(PROVIDERS[idx].id, cx);
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Compact Bottom Bar Glimpse + Read-Only HoverCard (`props().mode === "bar"`)
+  // Shared Formatting & Sparkline Component
   // ---------------------------------------------------------------------------
 
   compactBucketLine(snap) {
@@ -845,6 +1085,70 @@ export default class AIUsageMonitor extends View {
     }
     return parts.join(" · ");
   }
+
+  renderSparkline(t, idPrefix, history, currentFrac) {
+    const spark = buildSparkline(history, currentFrac, this.now, 24);
+    const barMaxPx = 22;
+
+    return v_flex()
+      .id(`sparkline-${idPrefix}`)
+      .p(8)
+      .gap(5)
+      .rounded(8)
+      .bg(t.background)
+      .border(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .text_size(10)
+          .child(div().font_medium().text_color(t.muted).child("24h Quota Timeline"))
+          .child(
+            div()
+              .text_color(t.dim)
+              .child(
+                spark.hasHistory
+                  ? `${spark.minPct}%–${spark.maxPct}%`
+                  : "Collecting hourly samples",
+              ),
+          ),
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .h(barMaxPx)
+          .gap(2)
+          .items_end()
+          .children(
+            spark.slots.map((slot, i) => {
+              const hPx = slot.hasData
+                ? Math.max(3, Math.round(clampFraction(slot.frac) * barMaxPx))
+                : 2;
+              const col = slot.hasData ? healthColor(t, slot.frac) : t.border;
+              return div()
+                .id(`sp-${idPrefix}-${i}`)
+                .flex_1()
+                .h(hPx)
+                .rounded(2)
+                .bg(col);
+            }),
+          ),
+      )
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .text_size(9.5)
+          .text_color(t.dim)
+          .child("24h ago")
+          .child("now"),
+      );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Compact Bottom Bar Glimpse + Read-Only HoverCard (`props().mode === "bar"`)
+  // ---------------------------------------------------------------------------
 
   renderHoverAccountRow(t, provider, entry, snap, historyMap, { isActive, showProviderName, indent }) {
     const frac = clampFraction(snap.lowestRemaining);
@@ -1061,6 +1365,7 @@ export default class AIUsageMonitor extends View {
         .border_color(t.border);
     }
 
+    const threshold = this.readPrefs().alertThreshold;
     const activeAgentId = this.activeAgentProviderId();
 
     const trigger = h_flex()
@@ -1073,7 +1378,7 @@ export default class AIUsageMonitor extends View {
       .children(
         groups.map((g) => {
           const bestFrac = g.summary.maxFrac;
-          const allLow = bestFrac <= LOW_QUOTA_THRESHOLD;
+          const allLow = threshold > 0 && bestFrac <= threshold;
           const isActive = g.provider.id === activeAgentId;
           const dotColor = healthColor(t, bestFrac);
           const valColor =
@@ -1132,29 +1437,33 @@ export default class AIUsageMonitor extends View {
   // Full Pane / Persistent Cross-Tab Side Panel / Floating Window View
   // ---------------------------------------------------------------------------
 
-  renderHeader(t, provider, machinesList, entries, snapshots) {
+  renderHeader(t, machinesList, snapshots) {
     const stop = (_e, cx) => cx.stop_propagation();
     const isOverlay = Boolean(props()?.overlay);
     const hasRemotes = this.availableMachines().length > 0;
     const autoOn = this.readPrefs().autoRefresh !== false;
-    const isLoading = entries.some((e) => this.loading[e.key]);
-    const anyLoading = PROVIDERS.some((p) =>
-      this.entriesForProvider(p.id, machinesList).some((e) => this.loading[e.key]),
-    );
+    const isAll = this.selectedId === "all";
+    const activeProvider = isAll ? null : getProvider(this.selectedId);
+    const activeEntries = isAll
+      ? PROVIDERS.flatMap((p) => this.entriesForProvider(p.id, machinesList))
+      : this.entriesForProvider(activeProvider.id, machinesList);
+    const isLoading = activeEntries.some((e) => this.loading[e.key]);
 
     let newestAt = 0;
-    for (const e of entries) {
+    for (const e of activeEntries) {
       const snap = snapshots[e.key];
       if (snap?.fetchedAt && snap.fetchedAt > newestAt) newestAt = snap.fetchedAt;
     }
     const statusText = isLoading
-      ? `Syncing ${provider.shortName}…`
+      ? isAll
+        ? "Syncing providers…"
+        : `Syncing ${activeProvider.shortName}…`
       : formatRelativeAge(newestAt, this.now);
 
     return h_flex()
-      .px(14)
-      .py(10)
-      .gap(8)
+      .px(12)
+      .py(9)
+      .gap(6)
       .items_center()
       .bg(t.chrome)
       .border_b(1)
@@ -1177,7 +1486,7 @@ export default class AIUsageMonitor extends View {
               .gap(1)
               .child(
                 div()
-                  .text_size(13.5)
+                  .text_size(13)
                   .font_semibold()
                   .text_color(t.foreground)
                   .truncate()
@@ -1185,7 +1494,7 @@ export default class AIUsageMonitor extends View {
               )
               .child(
                 div()
-                  .text_size(11)
+                  .text_size(10.5)
                   .text_color(t.dim)
                   .truncate()
                   .child(statusText),
@@ -1196,7 +1505,7 @@ export default class AIUsageMonitor extends View {
         el.child(
           div()
             .id("cycle-machine")
-            .px(8)
+            .px(7)
             .h(24)
             .flex()
             .items_center()
@@ -1204,7 +1513,7 @@ export default class AIUsageMonitor extends View {
             .border(1)
             .border_color(this.machineMode() === "all" ? t.accent : t.border)
             .bg(this.machineMode() === "all" ? t.selected : t.surface)
-            .text_size(11)
+            .text_size(10.5)
             .text_color(this.machineMode() === "all" ? t.foreground : t.muted)
             .cursor_pointer()
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1216,7 +1525,7 @@ export default class AIUsageMonitor extends View {
       .child(
         div()
           .id("toggle-auto")
-          .px(8)
+          .px(7)
           .h(24)
           .flex()
           .items_center()
@@ -1224,31 +1533,60 @@ export default class AIUsageMonitor extends View {
           .border(1)
           .border_color(autoOn ? t.accent : t.border)
           .bg(autoOn ? t.selected : t.surface)
-          .text_size(11)
+          .text_size(10.5)
           .text_color(autoOn ? t.foreground : t.dim)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => this.toggleAutoRefresh(cx))
-          .child(autoOn ? "Auto 5m" : "Manual"),
+          .child(autoOn ? "5m" : "Off"),
       )
       .child(
-        h_flex()
-          .id("refresh-btn")
-          .px(8)
+        div()
+          .id("toggle-settings")
+          .px(7)
           .h(24)
-          .gap(5)
+          .flex()
           .items_center()
+          .rounded(6)
+          .border(1)
+          .border_color(this.showSettings ? t.accent : t.border)
+          .bg(this.showSettings ? t.selected : t.surface)
+          .text_size(10.5)
+          .text_color(this.showSettings ? t.foreground : t.muted)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => {
+            this.showSettings = !this.showSettings;
+            this.profileErrorMsg = null;
+            this.profileStatusMsg = null;
+            cx.notify();
+          })
+          .child("Profiles"),
+      )
+      .child(
+        div()
+          .id("refresh-btn")
+          .size(24)
+          .flex()
+          .items_center()
+          .justify_center()
           .rounded(6)
           .border(1)
           .border_color(t.border)
           .bg(t.raised)
-          .text_size(11.5)
-          .text_color(anyLoading ? t.dim : t.foreground)
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_mouse_down("left", stop)
-          .on_click((_e, cx) => this.refreshProvider(provider.id, cx, true))
+          .on_click((_e, cx) => {
+            if (isAll || this.showSettings) {
+              this.refreshAccountsConfig(cx, true);
+              this.refreshAll(cx, true);
+            } else {
+              this.refreshProvider(activeProvider.id, cx, true);
+            }
+          })
           .child(
             isLoading
               ? svg("mods/ai-usage-monitor/icons/refresh.svg")
@@ -1258,15 +1596,14 @@ export default class AIUsageMonitor extends View {
               : svg("mods/ai-usage-monitor/icons/refresh.svg")
                   .size(12)
                   .text_color(t.muted),
-          )
-          .child(isLoading ? "Syncing" : "Refresh"),
+          ),
       )
       .when(isOverlay, (el) =>
         el
           .child(
             div()
               .id("pin-pane")
-              .px(8)
+              .px(7)
               .h(24)
               .flex()
               .items_center()
@@ -1274,7 +1611,7 @@ export default class AIUsageMonitor extends View {
               .border(1)
               .border_color(t.border)
               .bg(t.surface)
-              .text_size(11)
+              .text_size(10.5)
               .text_color(t.muted)
               .cursor_pointer()
               .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -1288,7 +1625,7 @@ export default class AIUsageMonitor extends View {
                   this.openSplitPane(this.selectedId);
                 }
               })
-              .child("Dock Panel"),
+              .child("Dock"),
           )
           .child(
             div()
@@ -1329,17 +1666,47 @@ export default class AIUsageMonitor extends View {
 
   renderProviderTabs(t, machinesList, snapshots) {
     const stop = (_e, cx) => cx.stop_propagation();
+    const allLive = this.allLiveItems(machinesList, snapshots);
+    const allActive = !this.showSettings && this.selectedId === "all";
+
     return h_flex()
       .px(12)
-      .py(8)
-      .gap(6)
+      .py(7)
+      .gap(5)
+      .flex_wrap()
       .items_center()
       .bg(t.surface)
       .border_b(1)
       .border_color(t.border)
+      .child(
+        h_flex()
+          .id("provider-tab-all")
+          .h(26)
+          .px(9)
+          .gap(5)
+          .items_center()
+          .rounded(7)
+          .border(1)
+          .border_color(allActive ? t.accent : t.border)
+          .bg(allActive ? t.selected : t.background)
+          .cursor_pointer()
+          .hover((s) => s.bg(allActive ? t.selected : t.hover))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => this.selectTab("all", cx))
+          .child(
+            div()
+              .text_size(11.5)
+              .font_medium()
+              .text_color(allActive ? t.foreground : t.muted)
+              .child("All"),
+          )
+          .when(allLive.length > 0, (el) =>
+            el.child(div().text_size(10).text_color(t.dim).child(String(allLive.length))),
+          ),
+      )
       .children(
         PROVIDERS.map((p) => {
-          const active = p.id === this.selectedId;
+          const active = !this.showSettings && p.id === this.selectedId;
           const entries = this.entriesForProvider(p.id, machinesList);
           const liveSnaps = entries.map((e) => snapshots[e.key]).filter(Boolean);
           const isLoad = entries.some((e) => this.loading[e.key]);
@@ -1353,9 +1720,9 @@ export default class AIUsageMonitor extends View {
 
           return h_flex()
             .id(`provider-tab-${p.id}`)
-            .h(28)
-            .px(10)
-            .gap(6)
+            .h(26)
+            .px(8)
+            .gap(5)
             .items_center()
             .rounded(7)
             .border(1)
@@ -1364,17 +1731,17 @@ export default class AIUsageMonitor extends View {
             .cursor_pointer()
             .hover((s) => s.bg(active ? t.selected : t.hover))
             .on_mouse_down("left", stop)
-            .on_click((_e, cx) => this.selectProvider(p.id, cx))
-            .child(div().size(6).rounded_full().bg(dotColor))
+            .on_click((_e, cx) => this.selectTab(p.id, cx))
+            .child(div().size(5).rounded_full().bg(dotColor))
             .child(
               div()
-                .text_size(12)
+                .text_size(11.5)
                 .font_medium()
                 .text_color(active ? t.foreground : t.muted)
                 .child(p.shortName),
             )
             .when(Boolean(badgeText), (el) =>
-              el.child(div().text_size(10.5).text_color(t.muted).child(badgeText)),
+              el.child(div().text_size(10).text_color(t.muted).child(badgeText)),
             );
         }),
       );
@@ -1391,19 +1758,753 @@ export default class AIUsageMonitor extends View {
       .bg(t.surface)
       .border(1)
       .border_color(t.border)
-      .child(div().text_size(10.5).font_medium().text_color(t.dim).truncate().child(label))
+      .child(div().text_size(10).font_medium().text_color(t.dim).truncate().child(label))
       .child(
         div()
-          .text_size(18)
+          .text_size(17)
           .font_semibold()
           .text_color(valueColor || t.foreground)
           .truncate()
           .child(value),
       )
       .when(Boolean(sub), (el) =>
-        el.child(div().text_size(10.5).text_color(t.muted).truncate().child(sub)),
+        el.child(div().text_size(10).text_color(t.muted).truncate().child(sub)),
       );
   }
+
+  renderLaunchButton(t, id, provider, entry, label = "Launch") {
+    const stop = (_e, cx) => cx.stop_propagation();
+    if (!provider?.launchCmd) return null;
+    return div()
+      .id(id)
+      .px(7)
+      .h(22)
+      .flex()
+      .items_center()
+      .rounded(5)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.raised)
+      .text_size(10.5)
+      .text_color(t.foreground)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).border_color(t.accent))
+      .on_mouse_down("left", stop)
+      .on_click(() => this.launchAccount(provider, entry))
+      .child(label);
+  }
+
+  renderSwitchBanner(t, suggestion, multiMachine) {
+    if (!suggestion) return null;
+    const { low, alternatives } = suggestion;
+    const lowTitle = `${low.provider.shortName}${
+      low.entry.label ? ` ${low.entry.label}` : multiMachine ? ` (${low.entry.machine || "local"})` : ""
+    }`;
+    const resetPart =
+      low.snap.nextResetMs && low.snap.nextResetMs > this.now
+        ? ` · resets in ${formatDuration(low.snap.nextResetMs - this.now)}`
+        : "";
+    const altDesc = alternatives
+      .map((a) => {
+        const name = `${a.provider.shortName}${
+          a.entry.label ? ` ${a.entry.label}` : multiMachine ? ` (${a.entry.machine || "local"})` : ""
+        }`;
+        return `${name} ${a.snap.summary}`;
+      })
+      .join(" · ");
+
+    return v_flex()
+      .id("switch-suggestion")
+      .p(10)
+      .gap(7)
+      .rounded(9)
+      .bg(t.surface)
+      .border(1)
+      .border_color(t.working)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(t.working)
+              .truncate()
+              .child(`${lowTitle} at ${low.snap.summary}${resetPart}`),
+          )
+          .child(div().text_size(10).text_color(t.dim).child("Switch suggestion")),
+      )
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(div().text_size(11).text_color(t.muted).truncate().child(`Ready: ${altDesc}`))
+          .child(
+            h_flex()
+              .gap(5)
+              .flex_none()
+              .children(
+                alternatives
+                  .map((a) =>
+                    this.renderLaunchButton(
+                      t,
+                      `switch-launch-${a.entry.key}`,
+                      a.provider,
+                      a.entry,
+                      `Open ${a.entry.label || a.provider.shortName}`,
+                    ),
+                  )
+                  .filter(Boolean),
+              ),
+          ),
+      );
+  }
+
+  // ---------------------------------------------------------------------------
+  // "All" Overview Dashboard Tab
+  // ---------------------------------------------------------------------------
+
+  renderOverviewBody(t, machinesList, snapshots) {
+    const stop = (_e, cx) => cx.stop_propagation();
+    const prefs = this.readPrefs();
+    const multiMachine = machinesList.length > 1;
+    const liveItems = this.allLiveItems(machinesList, snapshots);
+    const historyMap = this.readHistory();
+    const healthMap = this.readHealthMap();
+    const suggestion = findSwitchSuggestion(liveItems, prefs.alertThreshold);
+    const sum = liveItems.length > 0 ? summarizeMulti(liveItems.map((x) => x.snap)) : null;
+
+    const lowestVal = sum ? formatPercent(sum.minFrac) : "—";
+    const lowestCol = sum ? healthColor(t, sum.minFrac) : t.dim;
+    const resetVal = sum?.soonestReset
+      ? formatDuration(sum.soonestReset - this.now)
+      : liveItems.length > 0
+        ? "None"
+        : "—";
+    const resetSub = sum?.soonestReset
+      ? `At ${formatResetClock(sum.soonestReset, this.now)}`
+      : liveItems.length > 0
+        ? "All fresh"
+        : "";
+
+    const healthRows = machinesList
+      .map((m) => ({ host: m || "local", line: this.formatHealthLine(healthMap[m || "local"]) }))
+      .filter((x) => Boolean(x.line));
+
+    return v_flex()
+      .gap(11)
+      .when(Boolean(suggestion), (el) =>
+        el.child(this.renderSwitchBanner(t, suggestion, multiMachine)),
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .child(
+            this.renderStatCard(
+              t,
+              "ov-active",
+              "LIVE ACCOUNTS",
+              String(liveItems.length),
+              multiMachine ? `Across ${machinesList.length} hosts` : machinesList[0] || "This computer",
+              t.foreground,
+            ),
+          )
+          .child(
+            this.renderStatCard(
+              t,
+              "ov-lowest",
+              "LOWEST QUOTA",
+              lowestVal,
+              sum ? `Best ${formatPercent(sum.maxFrac)}` : "Waiting for sync",
+              lowestCol,
+            ),
+          )
+          .child(
+            this.renderStatCard(
+              t,
+              "ov-reset",
+              "NEXT RESET",
+              resetVal,
+              resetSub,
+              t.foreground,
+            ),
+          ),
+      )
+      .when(liveItems.length === 0, (el) =>
+        el.child(
+          v_flex()
+            .p(16)
+            .gap(6)
+            .items_center()
+            .rounded(10)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .child(
+              div()
+                .text_size(12.5)
+                .font_medium()
+                .text_color(t.foreground)
+                .child("No active providers detected on this host yet"),
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .child("Switch the header machine selector or click a provider tab to inspect errors."),
+            ),
+        ),
+      )
+      .child(
+        v_flex()
+          .gap(8)
+          .children(
+            liveItems.map(({ provider, entry, snap }) => {
+              const frac = clampFraction(snap.lowestRemaining);
+              const pctNum = Math.round(frac * 100);
+              const barColor = healthColor(t, frac);
+              const entryTitle = formatEntryTitle(entry, snap, multiMachine);
+              const showSubTitle = entryTitle !== "Default";
+              const acctTag = formatAccountTag(snap.account);
+              const credTag = formatCreditsTag(provider.id, snap.credits);
+              const leftMeta = [this.compactBucketLine(snap), credTag].filter(Boolean).join(" · ");
+              const rightMeta = snap.nextResetMs
+                ? `resets ${formatDuration(snap.nextResetMs - this.now)}`
+                : "fresh";
+              const pace = estimateBurnEta(historyMap[entry.key], frac, snap.nextResetMs, this.now);
+              const launchBtn = this.renderLaunchButton(
+                t,
+                `ov-launch-${entry.key}`,
+                provider,
+                entry,
+                "Launch",
+              );
+
+              return v_flex()
+                .id(`ov-card-${entry.key}`)
+                .p(10)
+                .gap(6)
+                .rounded(9)
+                .bg(t.surface)
+                .border(1)
+                .border_color(t.border)
+                .hover((s) => s.border_color(t.accent))
+                .cursor_pointer()
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => this.selectTab(provider.id, cx))
+                .child(
+                  h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .child(
+                      h_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(6)
+                        .items_center()
+                        .child(div().size(7).rounded_full().flex_none().bg(barColor))
+                        .child(
+                          div()
+                            .flex_none()
+                            .text_size(12.5)
+                            .font_semibold()
+                            .text_color(t.foreground)
+                            .child(provider.shortName),
+                        )
+                        .when(showSubTitle, (el) =>
+                          el.child(
+                            div()
+                              .px(5)
+                              .py(1)
+                              .rounded(4)
+                              .bg(t.raised)
+                              .text_size(10)
+                              .text_color(t.muted)
+                              .truncate()
+                              .child(entryTitle),
+                          ),
+                        )
+                        .when(Boolean(acctTag), (el) =>
+                          el.child(div().text_size(10.5).text_color(t.dim).truncate().child(acctTag)),
+                        ),
+                    )
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .flex_none()
+                        .items_center()
+                        .child(
+                          div()
+                            .text_size(13)
+                            .font_semibold()
+                            .text_color(barColor)
+                            .child(snap.summary),
+                        )
+                        .when(Boolean(launchBtn), (el) => el.child(launchBtn)),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .w_full()
+                    .h(5)
+                    .rounded_full()
+                    .bg(t.border)
+                    .overflow_hidden()
+                    .when(pctNum > 0, (el) =>
+                      el.child(div().h_full().w(`${pctNum}%`).rounded_full().bg(barColor)),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .text_size(10.5)
+                    .child(div().text_color(t.muted).truncate().child(leftMeta))
+                    .child(div().flex_none().text_color(t.dim).child(rightMeta)),
+                )
+                .when(Boolean(pace), (el) =>
+                  el.child(
+                    div()
+                      .text_size(10)
+                      .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
+                      .child(pace.label),
+                  ),
+                );
+            }),
+          ),
+      )
+      .when(healthRows.length > 0, (el) =>
+        el.child(
+          v_flex()
+            .p(10)
+            .gap(5)
+            .rounded(8)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .child(div().text_size(10).font_medium().text_color(t.dim).child("HOST HEALTH"))
+            .children(
+              healthRows.map((hr) =>
+                h_flex()
+                  .id(`ov-health-${hr.host}`)
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .text_size(10.5)
+                  .child(div().font_medium().text_color(t.muted).child(hr.host))
+                  .child(div().text_color(t.dim).truncate().child(hr.line)),
+              ),
+            ),
+        ),
+      );
+  }
+
+  // ---------------------------------------------------------------------------
+  // In-Panel Profile Manager & Alert Settings
+  // ---------------------------------------------------------------------------
+
+  renderSettingsBody(t) {
+    const stop = (_e, cx) => cx.stop_propagation();
+    const prefs = this.readPrefs();
+    const { allAccounts, error: configError } = this.readCustomAccountsState();
+    const machineOptions = ["local", ...this.availableMachines(), "*"];
+
+    return v_flex()
+      .gap(12)
+      .child(
+        v_flex()
+          .p(12)
+          .gap(10)
+          .rounded(10)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .child(
+            div()
+              .text_size(12.5)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child("Low-Quota Alerts"),
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(div().text_size(11.5).text_color(t.muted).child("Alert threshold"))
+              .child(
+                h_flex()
+                  .gap(5)
+                  .children(
+                    ALERT_THRESHOLDS.map((val) => {
+                      const active = prefs.alertThreshold === val;
+                      return div()
+                        .id(`thresh-${val}`)
+                        .px(8)
+                        .h(24)
+                        .flex()
+                        .items_center()
+                        .rounded(6)
+                        .border(1)
+                        .border_color(active ? t.accent : t.border)
+                        .bg(active ? t.selected : t.background)
+                        .text_size(11)
+                        .text_color(active ? t.foreground : t.muted)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(active ? t.selected : t.hover))
+                        .on_mouse_down("left", stop)
+                        .on_click((_e, cx) => {
+                          this.updatePrefs({ alertThreshold: val });
+                          cx.notify();
+                        })
+                        .child(val === 0 ? "Off" : `${Math.round(val * 100)}%`);
+                    }),
+                  ),
+              ),
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(div().text_size(11.5).text_color(t.muted).child("One-time alert sound"))
+              .child(
+                div()
+                  .id("toggle-alert-sound")
+                  .px(9)
+                  .h(24)
+                  .flex()
+                  .items_center()
+                  .rounded(6)
+                  .border(1)
+                  .border_color(prefs.alertSound ? t.accent : t.border)
+                  .bg(prefs.alertSound ? t.selected : t.background)
+                  .text_size(11)
+                  .text_color(prefs.alertSound ? t.foreground : t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => {
+                    this.updatePrefs({ alertSound: !prefs.alertSound });
+                    cx.notify();
+                  })
+                  .child(prefs.alertSound ? "Sound On" : "Sound Off"),
+              ),
+          ),
+      )
+      .child(
+        v_flex()
+          .p(12)
+          .gap(10)
+          .rounded(10)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .child(
+                div()
+                  .text_size(12.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child("Add Account Profile"),
+              )
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .child(ACCOUNTS_FILENAME),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(5)
+              .flex_wrap()
+              .children(
+                PROVIDERS.map((p) => {
+                  const sel = this.draftProvider === p.id;
+                  return div()
+                    .id(`draft-prov-${p.id}`)
+                    .px(7)
+                    .h(24)
+                    .flex()
+                    .items_center()
+                    .rounded(6)
+                    .border(1)
+                    .border_color(sel ? t.accent : t.border)
+                    .bg(sel ? t.selected : t.background)
+                    .text_size(11)
+                    .text_color(sel ? t.foreground : t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(sel ? t.selected : t.hover))
+                    .on_mouse_down("left", stop)
+                    .on_click((_e, cx) => {
+                      this.draftProvider = p.id;
+                      cx.notify();
+                    })
+                    .child(p.shortName);
+                }),
+              ),
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(div().text_size(11).text_color(t.muted).child("Target machine"))
+              .child(
+                h_flex()
+                  .gap(5)
+                  .flex_wrap()
+                  .children(
+                    machineOptions.map((m) => {
+                      const sel = this.draftMachine === m;
+                      return div()
+                        .id(`draft-mach-${m}`)
+                        .px(7)
+                        .h(22)
+                        .flex()
+                        .items_center()
+                        .rounded(5)
+                        .border(1)
+                        .border_color(sel ? t.accent : t.border)
+                        .bg(sel ? t.selected : t.background)
+                        .text_size(10.5)
+                        .text_color(sel ? t.foreground : t.muted)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(sel ? t.selected : t.hover))
+                        .on_mouse_down("left", stop)
+                        .on_click((_e, cx) => {
+                          this.draftMachine = m;
+                          cx.notify();
+                        })
+                        .child(m === "*" ? "all hosts" : m);
+                    }),
+                  ),
+              ),
+          )
+          .child(
+            Input.new(this.profileLabelInput)
+              .w_full()
+              .h(30)
+              .px(8)
+              .rounded(6)
+              .bg(t.input)
+              .border(1)
+              .border_color(t.border)
+              .text_size(12)
+              .text_color(t.foreground),
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                Input.new(this.profileDirInput)
+                  .flex_1()
+                  .min_w(0)
+                  .h(30)
+                  .px(8)
+                  .rounded(6)
+                  .bg(t.input)
+                  .border(1)
+                  .border_color(t.border)
+                  .text_size(12)
+                  .text_color(t.foreground),
+              )
+              .child(
+                div()
+                  .id("browse-profile-dir")
+                  .px(9)
+                  .h(30)
+                  .flex()
+                  .items_center()
+                  .rounded(6)
+                  .border(1)
+                  .border_color(t.border)
+                  .bg(t.raised)
+                  .text_size(11)
+                  .text_color(t.foreground)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => this.pickProfileFolder(cx))
+                  .child("Browse…"),
+              ),
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(
+                div()
+                  .text_size(10.5)
+                  .text_color(this.profileErrorMsg ? t.blocked : t.done)
+                  .truncate()
+                  .child(this.profileErrorMsg || this.profileStatusMsg || ""),
+              )
+              .child(
+                div()
+                  .id("save-profile-btn")
+                  .px(12)
+                  .h(28)
+                  .flex()
+                  .items_center()
+                  .rounded(6)
+                  .bg(t.solid)
+                  .text_size(11.5)
+                  .font_semibold()
+                  .text_color(t.solid_foreground)
+                  .cursor_pointer()
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => this.addDraftProfile(cx))
+                  .child(this.savingProfile ? "Saving…" : "Save Profile"),
+              ),
+          ),
+      )
+      .child(
+        v_flex()
+          .p(12)
+          .gap(8)
+          .rounded(10)
+          .bg(t.surface)
+          .border(1)
+          .border_color(configError ? t.blocked : t.border)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .child(
+                div()
+                  .text_size(12.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child(`Configured Profiles (${allAccounts.length})`),
+              )
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .child("~/.config/herdr-app"),
+              ),
+          )
+          .when(Boolean(configError), (el) =>
+            el.child(div().text_size(11).text_color(t.blocked).child(configError)),
+          )
+          .when(allAccounts.length === 0, (el) =>
+            el.child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .child("No extra profiles saved yet. Default machine logins are tracked automatically."),
+            ),
+          )
+          .children(
+            allAccounts.map((acc, idx) => {
+              const prov = getProvider(acc.provider);
+              const enabled = acc.enabled !== false;
+              return h_flex()
+                .id(`cfg-prof-${idx}-${acc.id}`)
+                .p(8)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .rounded(7)
+                .bg(t.background)
+                .border(1)
+                .border_color(t.border)
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(2)
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .items_center()
+                        .child(
+                          div()
+                            .text_size(11.5)
+                            .font_semibold()
+                            .text_color(enabled ? t.foreground : t.dim)
+                            .child(`${prov.shortName} · ${acc.label || acc.id}`),
+                        )
+                        .child(
+                          div()
+                            .text_size(10)
+                            .text_color(t.dim)
+                            .child(acc.machine === "*" ? "all hosts" : acc.machine || "local"),
+                        ),
+                    )
+                    .when(Boolean(acc.configDir), (el) =>
+                      el.child(
+                        div()
+                          .text_size(10)
+                          .text_color(t.dim)
+                          .truncate()
+                          .child(acc.configDir),
+                      ),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .gap(5)
+                    .flex_none()
+                    .items_center()
+                    .child(
+                      div()
+                        .id(`toggle-prof-${idx}`)
+                        .px(7)
+                        .h(22)
+                        .flex()
+                        .items_center()
+                        .rounded(5)
+                        .border(1)
+                        .border_color(enabled ? t.accent : t.border)
+                        .bg(enabled ? t.selected : t.surface)
+                        .text_size(10)
+                        .text_color(enabled ? t.foreground : t.dim)
+                        .cursor_pointer()
+                        .on_mouse_down("left", stop)
+                        .on_click((_e, cx) => this.toggleProfileEnabled(cx, idx))
+                        .child(enabled ? "On" : "Off"),
+                    )
+                    .child(
+                      div()
+                        .id(`del-prof-${idx}`)
+                        .size(22)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(5)
+                        .border(1)
+                        .border_color(t.border)
+                        .bg(t.raised)
+                        .text_size(11)
+                        .text_color(t.dim)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover).text_color(t.blocked))
+                        .on_mouse_down("left", stop)
+                        .on_click((_e, cx) => this.deleteProfileAt(cx, idx))
+                        .child("×"),
+                    ),
+                );
+            }),
+          ),
+      );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Individual Provider Views (Single-Account & Stacked Multi-Account)
+  // ---------------------------------------------------------------------------
 
   renderBucket(t, scopeId, bucket) {
     const frac = clampFraction(bucket.remainingFraction);
@@ -1412,9 +2513,11 @@ export default class AIUsageMonitor extends View {
     const barColor = healthColor(t, frac);
     const resetText = bucket.resetMs
       ? `Resets in ${formatDuration(bucket.resetMs - this.now)} (${formatResetClock(bucket.resetMs, this.now)})`
-      : frac >= 0.999
-        ? "Full — rolling window starts on first use"
-        : "Reset time pending";
+      : bucket.description
+        ? bucket.description
+        : frac >= 0.999
+          ? "Full — rolling window starts on first use"
+          : "Reset time pending";
 
     return v_flex()
       .id(`bucket-${scopeId}-${bucket.id}`)
@@ -1525,6 +2628,13 @@ export default class AIUsageMonitor extends View {
     const pace = snap
       ? estimateBurnEta(historyMap[entry.key], frac, snap.nextResetMs, this.now)
       : null;
+    const launchBtn = this.renderLaunchButton(
+      t,
+      `launch-entry-${entry.key}`,
+      provider,
+      entry,
+      "Launch",
+    );
 
     return v_flex()
       .id(`account-card-${entry.key}`)
@@ -1575,6 +2685,7 @@ export default class AIUsageMonitor extends View {
                   .text_color(snap ? barColor : t.dim)
                   .child(snap ? snap.summary : isLoad ? "…" : "—"),
               )
+              .when(Boolean(launchBtn && snap), (el) => el.child(launchBtn))
               .child(
                 div()
                   .id(`refresh-entry-${entry.key}`)
@@ -1646,73 +2757,26 @@ export default class AIUsageMonitor extends View {
                 .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
                 .child(pace.label),
             ),
-          ),
-      );
-  }
-
-  renderAccountsConfigHint(t, configError) {
-    const stop = (_e, cx) => cx.stop_propagation();
-    return v_flex()
-      .p(10)
-      .gap(6)
-      .rounded(8)
-      .bg(t.surface)
-      .border(1)
-      .border_color(configError ? t.blocked : t.border)
-      .child(
-        h_flex()
-          .id("toggle-accounts-help")
-          .items_center()
-          .justify_between()
-          .cursor_pointer()
-          .on_mouse_down("left", stop)
-          .on_click((_e, cx) => {
-            this.showAccountsHelp = !this.showAccountsHelp;
-            cx.notify();
-          })
-          .child(
-            div()
-              .text_size(11.5)
-              .font_medium()
-              .text_color(configError ? t.blocked : t.muted)
-              .child(configError ? `Error in ${ACCOUNTS_FILENAME}` : "Multi-account profiles"),
           )
-          .child(
-            div()
-              .text_size(11)
-              .text_color(t.dim)
-              .child(this.showAccountsHelp ? "Hide" : "Setup"),
-          ),
-      )
-      .when(Boolean(configError), (el) =>
-        el.child(div().text_size(10.5).text_color(t.blocked).child(configError)),
-      )
-      .when(this.showAccountsHelp, (el) =>
-        el.child(
-          div()
-            .text_size(10.5)
-            .text_color(t.dim)
-            .child(
-              `Add extra profiles in ~/.config/herdr-app/${ACCOUNTS_FILENAME} with provider, label, machine, and configDir (CLAUDE_CONFIG_DIR / CODEX_HOME / profile HOME), or switch the header pill to "all" to compare machines side by side.`,
-            ),
-        ),
+          .child(this.renderSparkline(t, entry.key, historyMap[entry.key], frac)),
       );
   }
 
-  renderBody(t, provider, machinesList, entries, snapshots, errors) {
+  renderProviderBody(t, provider, machinesList, entries, snapshots, errors) {
     const stop = (_e, cx) => cx.stop_propagation();
-    const { error: accountsConfigError } = this.readCustomAccountsState();
+    const prefs = this.readPrefs();
     const multiMachine = machinesList.length > 1;
     const historyMap = this.readHistory();
+    const suggestion = findSwitchSuggestion(
+      this.allLiveItems(machinesList, snapshots),
+      prefs.alertThreshold,
+    );
 
-    // Multi-account stacked view (2+ entries: multiple profiles or all-machines mode)
     if (entries.length > 1) {
       const liveEntries = entries.filter((e) => Boolean(snapshots[e.key]));
       const visibleEntries = entries.filter((e) => {
         if (snapshots[e.key] || this.loading[e.key]) return true;
-        // Always show explicitly configured profiles even on error so typos/expired logins are visible.
         if (!e.isDefault) return true;
-        // In all-machines mode, hide unconfigured default machines that lack this CLI when at least one exists.
         return liveEntries.length === 0;
       });
 
@@ -1733,6 +2797,9 @@ export default class AIUsageMonitor extends View {
 
       return v_flex()
         .gap(12)
+        .when(Boolean(suggestion && suggestion.low.provider.id === provider.id), (el) =>
+          el.child(this.renderSwitchBanner(t, suggestion, multiMachine)),
+        )
         .child(
           h_flex()
             .gap(8)
@@ -1784,11 +2851,10 @@ export default class AIUsageMonitor extends View {
                 ),
               ),
             ),
-        )
-        .child(this.renderAccountsConfigHint(t, accountsConfigError));
+        );
     }
 
-    // Single-account view (clean, zero extra nesting)
+    // Single-account view
     const entry = entries[0];
     const machine = entry.machine;
     const snapshot = snapshots[entry.key] || null;
@@ -1813,9 +2879,19 @@ export default class AIUsageMonitor extends View {
         ? "All windows fresh"
         : "";
     const accountText = formatAccountSummary(snapshot?.account);
+    const launchBtn = this.renderLaunchButton(
+      t,
+      `launch-single-${entry.key}`,
+      provider,
+      entry,
+      `Launch ${provider.shortName}`,
+    );
 
     return v_flex()
       .gap(12)
+      .when(Boolean(suggestion && suggestion.low.entry.key === entry.key), (el) =>
+        el.child(this.renderSwitchBanner(t, suggestion, multiMachine)),
+      )
       .when(Boolean(error), (el) =>
         el.child(
           h_flex()
@@ -1887,33 +2963,28 @@ export default class AIUsageMonitor extends View {
       )
       .when(Boolean(snapshot), (el) =>
         el
-          .when(Boolean(accountText || entry.label), (el2) =>
-            el2.child(
-              h_flex()
-                .px(10)
-                .py(6)
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .rounded(7)
-                .bg(t.surface)
-                .border(1)
-                .border_color(t.border)
-                .text_size(11)
-                .child(
-                  div()
-                    .text_color(t.muted)
-                    .truncate()
-                    .child([entry.label, accountText].filter(Boolean).join(" · ")),
-                )
-                .child(
-                  div()
-                    .flex_none()
-                    .text_size(10.5)
-                    .text_color(t.dim)
-                    .child(machine || "This computer"),
-                ),
-            ),
+          .child(
+            h_flex()
+              .px(10)
+              .py(6)
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .rounded(7)
+              .bg(t.surface)
+              .border(1)
+              .border_color(t.border)
+              .text_size(11)
+              .child(
+                div()
+                  .text_color(t.muted)
+                  .truncate()
+                  .child(
+                    [entry.label, accountText].filter(Boolean).join(" · ") ||
+                      `${provider.name} · ${machine || "This computer"}`,
+                  ),
+              )
+              .when(Boolean(launchBtn), (el2) => el2.child(launchBtn)),
           )
           .child(
             h_flex()
@@ -1954,6 +3025,7 @@ export default class AIUsageMonitor extends View {
               .gap(10)
               .children(snapshot.groups.map((g) => this.renderGroupCard(t, entry.key, g))),
           )
+          .child(this.renderSparkline(t, entry.key, historyMap[entry.key], snapshot.lowestRemaining))
           .when(Boolean(snapshot.note), (el2) =>
             el2.child(
               v_flex()
@@ -1993,8 +3065,7 @@ export default class AIUsageMonitor extends View {
                 ),
             ),
           ),
-      )
-      .child(this.renderAccountsConfigHint(t, accountsConfigError));
+      );
   }
 
   render(cx) {
@@ -2007,9 +3078,22 @@ export default class AIUsageMonitor extends View {
     }
 
     const machinesList = this.targetMachines();
-    const provider = getProvider(this.selectedId);
-    const entries = this.entriesForProvider(provider.id, machinesList);
+    const isAll = this.selectedId === "all";
+    const provider = isAll ? null : getProvider(this.selectedId);
+    const entries = isAll ? [] : this.entriesForProvider(provider.id, machinesList);
     const isPanel = this.isPanelMode();
+
+    const bodyEl = this.showSettings
+      ? this.renderSettingsBody(t)
+      : isAll
+        ? this.renderOverviewBody(t, machinesList, snapshots)
+        : this.renderProviderBody(t, provider, machinesList, entries, snapshots, errors);
+
+    const footerLeft = this.showSettings
+      ? `Saves to ~/.config/herdr-app/${ACCOUNTS_FILENAME}`
+      : isAll
+        ? "All providers overview"
+        : provider.commandHint || "";
 
     return v_flex()
       .id("ai-usage-monitor-root")
@@ -2021,7 +3105,7 @@ export default class AIUsageMonitor extends View {
       .when(isPanel, (el) => el.rounded(10).overflow_hidden().border_1().border_color(t.border))
       .bg(t.background)
       .text_color(t.foreground)
-      .child(this.renderHeader(t, provider, machinesList, entries, snapshots))
+      .child(this.renderHeader(t, machinesList, snapshots))
       .child(this.renderProviderTabs(t, machinesList, snapshots))
       .child(
         v_flex()
@@ -2030,7 +3114,7 @@ export default class AIUsageMonitor extends View {
           .min_h(0)
           .overflow_y_scrollbar()
           .p(12)
-          .child(this.renderBody(t, provider, machinesList, entries, snapshots, errors)),
+          .child(bodyEl),
       )
       .child(
         h_flex()
@@ -2043,8 +3127,8 @@ export default class AIUsageMonitor extends View {
           .border_color(t.border)
           .text_size(10.5)
           .text_color(t.dim)
-          .child(provider.commandHint || "")
-          .child("r refresh · R sync all · 1-4 switch"),
+          .child(div().truncate().child(footerLeft))
+          .child(div().flex_none().child("0 all · 1-7 tabs · r refresh")),
       );
   }
 }

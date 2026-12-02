@@ -233,6 +233,7 @@ export const codexProvider = {
   subtitle: "OpenAI Codex CLI",
   implemented: true,
   commandHint: "codex app-server account/rateLimits/read",
+  launchCmd: ["codex"],
   async fetch({ exec, machine, profile }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.CODEX_HOME) {

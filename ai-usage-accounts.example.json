@@ -33,6 +33,13 @@
       "label": "Alt",
       "machine": "local",
       "configDir": "~/profiles/grok-alt"
+    },
+    {
+      "id": "default",
+      "provider": "openrouter",
+      "label": "API",
+      "machine": "local",
+      "configDir": "~/.openrouter"
     }
   ]
 }

@@ -142,7 +142,103 @@ export function formatCreditsTag(providerId, credits) {
   if (providerId === "claude" && credits.sub && /on/i.test(credits.sub)) {
     return credits.sub;
   }
+  if (providerId === "copilot" && credits.display && credits.display.includes("/")) {
+    return `${credits.display} prem`;
+  }
+  if (providerId === "openrouter" && credits.display && credits.display !== "—") {
+    return credits.display;
+  }
+  if (providerId === "ollama" && credits.display && credits.display !== "0 GB") {
+    return `${credits.display} VRAM`;
+  }
   return "";
+}
+
+export function buildSparkline(history, currentFrac, now = Date.now(), slotCount = 24) {
+  const windowMs = slotCount * 3600 * 1000;
+  const startMs = now - windowMs;
+  const slotMs = windowMs / slotCount;
+  const raw = Array.isArray(history) ? history : [];
+  const points = raw
+    .filter((pt) => pt && typeof pt.at === "number" && typeof pt.rem === "number" && pt.at <= now)
+    .sort((a, b) => a.at - b.at);
+
+  const buckets = Array.from({ length: slotCount }, () => null);
+  let carry = null;
+  for (const pt of points) {
+    if (pt.at < startMs) {
+      carry = clampFraction(pt.rem);
+      continue;
+    }
+    const idx = Math.min(slotCount - 1, Math.max(0, Math.floor((pt.at - startMs) / slotMs)));
+    buckets[idx] = clampFraction(pt.rem);
+  }
+
+  // Fill latest slot with current live reading.
+  if (typeof currentFrac === "number" && Number.isFinite(currentFrac)) {
+    buckets[slotCount - 1] = clampFraction(currentFrac);
+  }
+
+  let hasDataCount = 0;
+  let lastKnown = carry;
+  let minFrac = 1;
+  let maxFrac = 0;
+  const slots = buckets.map((val) => {
+    if (val !== null) {
+      lastKnown = val;
+      hasDataCount++;
+    }
+    const effective = val !== null ? val : lastKnown;
+    if (effective !== null) {
+      if (effective < minFrac) minFrac = effective;
+      if (effective > maxFrac) maxFrac = effective;
+    }
+    return {
+      frac: effective,
+      hasData: effective !== null,
+      pct: effective !== null ? Math.round(effective * 100) : 0,
+    };
+  });
+
+  return {
+    slots,
+    hasHistory: hasDataCount >= 2,
+    sampleCount: points.length,
+    minPct: Math.round(minFrac * 100),
+    maxPct: Math.round(maxFrac * 100),
+  };
+}
+
+export function findSwitchSuggestion(liveItems, threshold = 0.2) {
+  if (!Array.isArray(liveItems) || liveItems.length < 2 || !threshold || threshold <= 0) {
+    return null;
+  }
+  const lowItems = liveItems
+    .filter((x) => x.snap && clampFraction(x.snap.lowestRemaining) <= threshold)
+    .sort((a, b) => clampFraction(a.snap.lowestRemaining) - clampFraction(b.snap.lowestRemaining));
+
+  if (lowItems.length === 0) return null;
+  const low = lowItems[0];
+
+  const alternatives = liveItems
+    .filter(
+      (x) =>
+        x.entry.key !== low.entry.key &&
+        x.snap &&
+        clampFraction(x.snap.lowestRemaining) >= 0.5 &&
+        !x.provider.optional,
+    )
+    .sort((a, b) => {
+      // Prioritize another healthy account of the same provider first, then highest quota.
+      const sameA = a.provider.id === low.provider.id ? 1 : 0;
+      const sameB = b.provider.id === low.provider.id ? 1 : 0;
+      if (sameA !== sameB) return sameB - sameA;
+      return clampFraction(b.snap.lowestRemaining) - clampFraction(a.snap.lowestRemaining);
+    })
+    .slice(0, 2);
+
+  if (alternatives.length === 0) return null;
+  return { low, alternatives };
 }
 
 export function estimateBurnEta(history, currentRemaining, nextResetMs, now = Date.now()) {
