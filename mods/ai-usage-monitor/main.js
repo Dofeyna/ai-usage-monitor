@@ -62,6 +62,7 @@ const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
 const AUTO_POLL_MS = 5 * 60 * 1000;
 const CLOCK_TICK_MS = 60 * 1000;
 const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
+const DEFAULT_ENABLED_PROVIDERS = PROVIDERS.filter((p) => !p.optional).map((p) => p.id);
 
 function findLayoutNode(node, id) {
   if (!node || typeof node !== "object") return null;
@@ -313,6 +314,7 @@ export default class AIUsageMonitor extends View {
     this.localMachineOverride = p?.machine ?? null;
     this.showInfo = false;
     this.showSettings = false;
+    this.showProviderPicker = false;
     this.draftProvider = "claude";
     this.draftMachine = "local";
     this.profileStatusMsg = null;
@@ -399,13 +401,50 @@ export default class AIUsageMonitor extends View {
       typeof raw.alertThreshold === "number" && ALERT_THRESHOLDS.includes(raw.alertThreshold)
         ? raw.alertThreshold
         : 0.2;
+    const validIds = new Set(PROVIDERS.map((p) => p.id));
+    const enabledProviders = Array.isArray(raw.enabledProviders)
+      ? raw.enabledProviders.filter((id) => validIds.has(id))
+      : DEFAULT_ENABLED_PROVIDERS;
     return {
       selectedId: raw.selectedId || "all",
       machineMode: raw.machineMode || "auto",
       autoRefresh: raw.autoRefresh !== false,
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
+      enabledProviders,
     };
+  }
+
+  visibleProviders() {
+    const enabled = new Set(this.readPrefs().enabledProviders);
+    // Any provider with an explicit enabled custom profile is always visible.
+    for (const acc of this.readCustomAccounts()) {
+      if (acc.enabled !== false) enabled.add(acc.provider);
+    }
+    return PROVIDERS.filter((p) => enabled.has(p.id));
+  }
+
+  toggleProviderVisibility(id, cx) {
+    const prefs = this.readPrefs();
+    const set = new Set(prefs.enabledProviders);
+    const turningOn = !set.has(id);
+    if (turningOn) {
+      set.add(id);
+    } else {
+      set.delete(id);
+    }
+    const nextList = PROVIDERS.map((p) => p.id).filter((pid) => set.has(pid));
+    const patch = { enabledProviders: nextList };
+    if (!turningOn && this.selectedId === id) {
+      this.selectedId = "all";
+      patch.selectedId = "all";
+    }
+    this.updatePrefs(patch);
+    if (turningOn) {
+      this.refreshProvider(id, cx, false);
+    }
+    this.syncBarLayout();
+    cx.notify();
   }
 
   updatePrefs(patch) {
@@ -509,6 +548,15 @@ export default class AIUsageMonitor extends View {
 
     this.profileLabelInput.set_value("");
     this.profileDirInput.set_value("");
+
+    // Ensure the provider is enabled in the visible tab list when adding a profile for it.
+    const enabled = new Set(this.readPrefs().enabledProviders);
+    if (!enabled.has(provider)) {
+      enabled.add(provider);
+      this.updatePrefs({
+        enabledProviders: PROVIDERS.map((p) => p.id).filter((pid) => enabled.has(pid)),
+      });
+    }
 
     this.persistAccountsMutation(
       cx,
@@ -748,7 +796,7 @@ export default class AIUsageMonitor extends View {
 
   allLiveItems(machinesList, snapshots) {
     const items = [];
-    for (const provider of PROVIDERS) {
+    for (const provider of this.visibleProviders()) {
       const entries = this.entriesForProvider(provider.id, machinesList);
       for (const entry of entries) {
         const snap = snapshots[entry.key];
@@ -810,7 +858,7 @@ export default class AIUsageMonitor extends View {
 
   barProviderGroups(machine, snapshots) {
     const groups = [];
-    for (const p of PROVIDERS) {
+    for (const p of this.visibleProviders()) {
       const entries = this.entriesForProvider(p.id, [machine]);
       const live = [];
       for (const entry of entries) {
@@ -899,7 +947,7 @@ export default class AIUsageMonitor extends View {
 
   refreshAll(cx, force = false) {
     const machinesList = this.targetMachines();
-    for (const p of PROVIDERS) {
+    for (const p of this.visibleProviders()) {
       if (!p.implemented) continue;
       this.refreshProvider(p.id, cx, force, machinesList);
     }
@@ -1001,6 +1049,11 @@ export default class AIUsageMonitor extends View {
 
   onKeyDown(e, cx) {
     if (e.key === "escape") {
+      if (this.showProviderPicker) {
+        this.showProviderPicker = false;
+        cx.notify();
+        return;
+      }
       if (this.showSettings) {
         this.showSettings = false;
         cx.notify();
@@ -1032,9 +1085,10 @@ export default class AIUsageMonitor extends View {
       this.selectTab("all", cx);
       return;
     }
+    const visible = this.visibleProviders();
     const idx = Number(e.key) - 1;
-    if (Number.isInteger(idx) && idx >= 0 && idx < PROVIDERS.length) {
-      this.selectTab(PROVIDERS[idx].id, cx);
+    if (Number.isInteger(idx) && idx >= 0 && idx < visible.length) {
+      this.selectTab(visible[idx].id, cx);
     }
   }
 
@@ -1445,7 +1499,7 @@ export default class AIUsageMonitor extends View {
     const isAll = this.selectedId === "all";
     const activeProvider = isAll ? null : getProvider(this.selectedId);
     const activeEntries = isAll
-      ? PROVIDERS.flatMap((p) => this.entriesForProvider(p.id, machinesList))
+      ? this.visibleProviders().flatMap((p) => this.entriesForProvider(p.id, machinesList))
       : this.entriesForProvider(activeProvider.id, machinesList);
     const isLoading = activeEntries.some((e) => this.loading[e.key]);
 
@@ -1666,6 +1720,7 @@ export default class AIUsageMonitor extends View {
 
   renderProviderTabs(t, machinesList, snapshots) {
     const stop = (_e, cx) => cx.stop_propagation();
+    const visible = this.visibleProviders();
     const allLive = this.allLiveItems(machinesList, snapshots);
     const allActive = !this.showSettings && this.selectedId === "all";
 
@@ -1705,7 +1760,7 @@ export default class AIUsageMonitor extends View {
           ),
       )
       .children(
-        PROVIDERS.map((p) => {
+        visible.map((p) => {
           const active = !this.showSettings && p.id === this.selectedId;
           const entries = this.entriesForProvider(p.id, machinesList);
           const liveSnaps = entries.map((e) => snapshots[e.key]).filter(Boolean);
@@ -1744,6 +1799,113 @@ export default class AIUsageMonitor extends View {
               el.child(div().text_size(10).text_color(t.muted).child(badgeText)),
             );
         }),
+      )
+      .child(
+        div()
+          .id("provider-picker-toggle")
+          .size(26)
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(7)
+          .border(1)
+          .border_color(this.showProviderPicker ? t.accent : t.border)
+          .bg(this.showProviderPicker ? t.selected : t.background)
+          .text_size(13)
+          .font_medium()
+          .text_color(this.showProviderPicker ? t.foreground : t.muted)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => {
+            this.showProviderPicker = !this.showProviderPicker;
+            cx.notify();
+          })
+          .child("+"),
+      );
+  }
+
+  renderProviderPicker(t) {
+    const stop = (_e, cx) => cx.stop_propagation();
+    const visibleIds = new Set(this.visibleProviders().map((p) => p.id));
+    const lockedByProfile = new Set(
+      this.readCustomAccounts()
+        .filter((a) => a.enabled !== false)
+        .map((a) => a.provider),
+    );
+
+    return v_flex()
+      .id("provider-picker-bar")
+      .px(12)
+      .py(8)
+      .gap(6)
+      .bg(t.chrome)
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .text_size(10.5)
+              .font_medium()
+              .text_color(t.muted)
+              .child("Show / hide providers"),
+          )
+          .child(
+            div()
+              .id("provider-picker-done")
+              .px(7)
+              .py(2)
+              .rounded(5)
+              .bg(t.raised)
+              .border(1)
+              .border_color(t.border)
+              .text_size(10)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => {
+                this.showProviderPicker = false;
+                cx.notify();
+              })
+              .child("Done"),
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(5)
+          .flex_wrap()
+          .children(
+            PROVIDERS.map((p) => {
+              const on = visibleIds.has(p.id);
+              const hasProfile = lockedByProfile.has(p.id);
+              return h_flex()
+                .id(`pick-prov-${p.id}`)
+                .h(24)
+                .px(8)
+                .gap(4)
+                .items_center()
+                .rounded(6)
+                .border(1)
+                .border_color(on ? t.accent : t.border)
+                .bg(on ? t.selected : t.surface)
+                .text_size(11)
+                .text_color(on ? t.foreground : t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => this.toggleProviderVisibility(p.id, cx))
+                .child(on ? "✓" : "+")
+                .child(p.shortName)
+                .when(hasProfile && on, (el) =>
+                  el.child(div().text_size(9.5).text_color(t.dim).child("(profile)")),
+                );
+            }),
+          ),
       );
   }
 
@@ -2111,11 +2273,67 @@ export default class AIUsageMonitor extends View {
   renderSettingsBody(t) {
     const stop = (_e, cx) => cx.stop_propagation();
     const prefs = this.readPrefs();
+    const visibleIds = new Set(this.visibleProviders().map((p) => p.id));
     const { allAccounts, error: configError } = this.readCustomAccountsState();
     const machineOptions = ["local", ...this.availableMachines(), "*"];
 
     return v_flex()
       .gap(12)
+      .child(
+        v_flex()
+          .p(12)
+          .gap(8)
+          .rounded(10)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .child(
+                div()
+                  .text_size(12.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child("Visible Providers"),
+              )
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .child("Also available via + in tab bar"),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(5)
+              .flex_wrap()
+              .children(
+                PROVIDERS.map((p) => {
+                  const on = visibleIds.has(p.id);
+                  return h_flex()
+                    .id(`settings-prov-${p.id}`)
+                    .h(24)
+                    .px(8)
+                    .gap(4)
+                    .items_center()
+                    .rounded(6)
+                    .border(1)
+                    .border_color(on ? t.accent : t.border)
+                    .bg(on ? t.selected : t.background)
+                    .text_size(11)
+                    .text_color(on ? t.foreground : t.dim)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
+                    .on_mouse_down("left", stop)
+                    .on_click((_e, cx) => this.toggleProviderVisibility(p.id, cx))
+                    .child(on ? "✓" : "+")
+                    .child(p.shortName);
+                }),
+              ),
+          ),
+      )
       .child(
         v_flex()
           .p(12)
@@ -3095,6 +3313,8 @@ export default class AIUsageMonitor extends View {
         ? "All providers overview"
         : provider.commandHint || "";
 
+    const visibleCount = this.visibleProviders().length;
+
     return v_flex()
       .id("ai-usage-monitor-root")
       .track_focus(this.handle)
@@ -3107,6 +3327,7 @@ export default class AIUsageMonitor extends View {
       .text_color(t.foreground)
       .child(this.renderHeader(t, machinesList, snapshots))
       .child(this.renderProviderTabs(t, machinesList, snapshots))
+      .when(this.showProviderPicker, (el) => el.child(this.renderProviderPicker(t)))
       .child(
         v_flex()
           .id("ai-usage-scroll")
@@ -3128,7 +3349,11 @@ export default class AIUsageMonitor extends View {
           .text_size(10.5)
           .text_color(t.dim)
           .child(div().truncate().child(footerLeft))
-          .child(div().flex_none().child("0 all · 1-7 tabs · r refresh")),
+          .child(
+            div()
+              .flex_none()
+              .child(visibleCount > 0 ? `0 all · 1-${visibleCount} tabs · r refresh` : "0 all · r refresh"),
+          ),
       );
   }
 }

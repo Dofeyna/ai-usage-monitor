@@ -19,7 +19,7 @@ Docked beside `workspace-status` in the `main-usage` layout (`28px` tall, `chrom
 ### 2. Persistent Cross-Tab Side Panel (`props: { mode: "panel" }`) & Full Pane / Floating Window
 Inside the full-height container (`background` fill, `foreground` text; `rounded(10)` + 1px `border` when docked as `ai-usage-panel`):
 - **Header bar** (`chrome` fill, 1px bottom `border`): gauge icon, title **"AI Usage Monitor"**, relative sync age, machine scope pill (`auto · <host>` / `all (N)` / `local` / remotes), `5m` / `Off` auto-refresh toggle, **Profiles** settings toggle, spinning refresh button, and `Dock` / `×` controls for overlay/panel modes.
-- **Wrapping tab strip** (`surface` fill): **`All`** overview tab (with live account count) plus all 7 providers (`Antigravity`, `Claude`, `Grok`, `Codex`, `Copilot`, `OpenRouter`, `Ollama`), each showing a health dot (`done` / `working` / `blocked` / `dim`) and compact summary (`97%`, `14–97%`, or `97%×2`).
+- **Customizable tab strip** (`surface` fill): **`All`** overview tab (with live account count), your enabled providers (defaults to the 4 core subscriptions: `Antigravity`, `Claude`, `Grok`, `Codex`), and a **`+`** button that opens an inline **Show / hide providers** bar so you can opt into `Copilot`, `OpenRouter`, and `Ollama` or hide any provider you don't use. Each visible tab shows a health dot (`done` / `working` / `blocked` / `dim`) and compact summary (`97%`, `14–97%`, or `97%×2`).
 - **`All` Overview body**:
   - **Switch Suggestion Banner** (when any account is at or below the alert threshold and a healthy `≥ 50%` alternative exists) with one-click **Open** launch buttons.
   - 3-card summary strip (`LIVE ACCOUNTS`, `LOWEST QUOTA`, `NEXT RESET`).

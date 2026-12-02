@@ -10,12 +10,13 @@ A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and b
 - **Grok (`GRK`)** — `grok usage --json` and `grok whoami --format json`.
 - **Codex (`CDX`)** — Official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) for 5-hour/weekly windows, plan, and free reset credits.
 
-### Auto-Detected Extra Providers
+### Optional Providers (Opt-in via `+`)
+Hidden by default so unused providers never clutter your tabs or run background checks — click **`+`** in the tab bar (or **Profiles** in the header) anytime to add or hide any provider:
 - **GitHub Copilot (`COP`)** — Read-only `/copilot_internal/user` quota snapshots (premium interactions, chat, completions, monthly reset) via `~/.config/github-copilot/` or `gh auth token`.
 - **OpenRouter (`OR`)** — Read-only `/api/v1/credits` and `/api/v1/auth/key` prepaid balance via `OPENROUTER_API_KEY` or `~/.openrouter/api_key`.
 - **Ollama (`OLM`)** — Queries local `http://127.0.0.1:11434` (`/api/ps` & `/api/tags`) to display loaded models, VRAM usage, and system RAM headroom.
 
-> Providers that are not installed or not configured on the active space's machine are automatically hidden from the bottom bar and hover card.
+> You can show or hide **any** provider (including the core 4) via the **`+`** button in the tab bar, and providers not installed on the active space's machine are automatically hidden from the bottom bar and hover card.
 
 ## Features
 
@@ -27,7 +28,8 @@ A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and b
   - **Read-only HoverCard** — shows all available providers & accounts stacked with 5h/7d windows, plan/account tags, credits, burn-rate pace, reset countdowns, and a host health footer (`CPU % · RAM % · Tailscale IP`).
 - **Persistent Cross-Tab Side Panel (`Cmd+Shift+U`)** — Docked inside the `main-usage` layout beside your tabs so it stays open across every tab and space until you close it.
 - **Multi-Account & Multi-Machine Support** — Compare all connected Herdr machines (`all` mode in the header) and/or configure multiple local profiles (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`, `COPILOT_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `OLLAMA_HOST`).
-- **In-Panel Profile Manager & Alert Settings** — Click **Profiles** in the header to configure alert thresholds, toggle alert sounds, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
+- **Customizable Provider List (`+`)** — Only the 4 core subscriptions are shown by default; click **`+`** at the end of the tab strip to enable Copilot, OpenRouter, or Ollama (or hide any provider you don't use).
+- **In-Panel Profile Manager & Alert Settings** — Click **Profiles** in the header to toggle visible providers, configure alert thresholds, toggle alert sounds, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
 - **One-Click Account Launch** — Click **Launch** on any account card (or switch suggestion) to open a new Herdr tab running that agent with its profile environment already exported.
 - **24-Hour Quota Timeline Sparkline** — Persists rolling snapshots across restarts in `localStorage` and renders a native 24-bar hourly timeline inside every provider and account card.
 
