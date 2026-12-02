@@ -1,30 +1,50 @@
-# AI Usage Monitor (Herdr Mod)
+# AI Usage Monitor
 
-A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and bottom status-bar glimpse mod for monitoring AI subscription quotas, API balances, local model VRAM, local token ROI & cache efficiency, upstream provider incidents, reset timers, burn pace, and host health — with **zero tokens burned**.
+See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity, Copilot, Cursor and 9 more — in a quiet [Herdr](https://herdr.dev) bottom bar and a side panel that stays across tabs. It reads usage the way the tools themselves do, so checking **burns zero tokens**.
 
-## Supported Providers
+![AI Usage Monitor](preview.png)
 
-### Core AI Coding Subscriptions (enabled by default)
-- **Antigravity (`AGY`)** — `agy -p "/usage" --output-format json` and `"/credits"` (5-hour/weekly quotas + AI Credits).
-- **Claude Code (`CLD`)** — Read-only Claude.ai OAuth usage query (`/api/oauth/usage`) using the freshest token in macOS Keychain (including SHA-256 hashed Keychain services for custom `CLAUDE_CONFIG_DIR`) or `~/.claude/.credentials.json`, never touching refresh tokens.
-- **Grok (`GRK`)** — `grok usage --json` and `grok whoami --format json`.
-- **Codex (`CDX`)** — Official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) for 5-hour/weekly windows, plan, and free reset credits.
+## Why
 
-### Optional Providers (Opt-in via `+`)
-Hidden by default so unused providers never clutter your tabs or run background checks — click **`+`** in the tab bar (or **Profiles** in the header) anytime to add or hide any of the **15 supported providers**:
-- **GitHub Copilot (`COP`)** — Read-only `/copilot_internal/user` quota snapshots (premium interactions, chat, completions, monthly reset) via `~/.config/github-copilot/` or `gh auth token`.
-- **Cursor (`CUR`)** — Read-only `/api/usage` monthly fast-request quota using your local Cursor desktop login (`state.vscdb`).
-- **OpenRouter (`OR`)** — Read-only `/api/v1/credits` and `/api/v1/auth/key` prepaid balance via `OPENROUTER_API_KEY` or `~/.openrouter/api_key`.
-- **DeepSeek (`DSK`)** — Official `/user/balance` prepaid wallet balance via `DEEPSEEK_API_KEY` or `~/.deepseek/api_key`.
-- **Kimi / Moonshot (`KMI`)** — Official `/v1/users/me/balance` prepaid wallet balance (`.ai` or `.cn`) via `MOONSHOT_API_KEY` or `~/.moonshot/api_key`.
-- **Z.ai / GLM (`ZAI`)** — Official `/api/monitor/usage/quota/limit` GLM Coding Plan quota windows via `ZAI_API_KEY` / `ZHIPU_API_KEY` or `~/.zai/api_key`.
-- **MiniMax (`MMX`)** — Official `/v1/api/openplatform/coding_plan/remains` Coding Plan allowances via `MINIMAX_API_KEY` or `~/.minimax/api_key`.
-- **Vercel AI Gateway (`VCL`)** — Official `/v1/credits` unified gateway balance via `AI_GATEWAY_API_KEY` or `~/.vercel-ai/api_key`.
-- **OpenAI API (`OAI`)** — Official `/v1/organization/costs` month-to-date USD spend via `OPENAI_ADMIN_KEY` (or `~/.openai/admin_key`, with optional `OPENAI_MONTHLY_BUDGET` cap).
-- **Ollama (`OLM`)** — Queries local `http://127.0.0.1:11434` (`/api/ps` & `/api/tags`) to display loaded models, VRAM usage, and system RAM headroom.
-- **LM Studio (`LMS`)** — Queries local `http://127.0.0.1:1234` (`/api/v0/models`) to report loaded local models, quantization, and context lengths.
+- **One glance, every account.** `● CLD 42–97%  ● CDX 99%  ● GRK 98%` in the bottom bar; hover for 5-hour and weekly windows, reset times and plan details. Multiple accounts and Herdr machines included.
+- **Warned before you hit the wall.** A notification when an account runs low (click it to start your healthiest other account in a new tab), a forecast when your pace will empty a quota before it resets, a Dock badge, and outage alerts from provider status pages.
+- **Made for parallel agents.** Shows how many Herdr agents are burning each quota right now, and highlights the provider in your focused pane.
+- **Know what your plan is worth.** Token totals, cache hit rate and API-equivalent cost from local logs, per repo and per model; what your local models (Ollama, LM Studio) saved you versus cloud prices.
+- **Private by design.** No telemetry, no third-party servers; credentials stay on their machine. See [Permissions & Privacy](#permissions--privacy).
 
-> You can show or hide **any** provider (including the core 4) via the **`+`** button in the tab bar, and providers not installed on the active space's machine are automatically hidden from the bottom bar and hover card.
+## Quick start
+
+1. Add **AI Usage Monitor** from [herdr.dev/mods](https://herdr.dev/mods) (or ask your Herdr agent to add `herdr.dev/mods/Dofeyna/ai-usage-monitor`).
+2. Press **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) to open the floating **AI Usage** window.
+3. Click **Set up** in the hint at the top. The mod copies your current layout to a personal `main-usage` layout with the bottom bar and side panel, and switches to it; your own layout is untouched. From then on the same shortcut toggles the side panel.
+
+`Ctrl+Shift+L` cycles layouts. **Settings → Switch back** returns to your previous layout, and **Delete main-usage** (shown from any other layout) removes it.
+
+> Linux: the shipped `keys.json` binds `cmd-shift-u`; bind `ctrl-shift-u` the same way (both the `global` and `layout:main-usage` entries).
+
+## Providers
+
+The first four are on by default; turn any provider on or off with **`+`** in the tab strip. Optional ones run no checks until enabled, and providers that aren't installed on a machine stay hidden.
+
+| Provider | Shows | Reads usage via |
+|---|---|---|
+| **Antigravity** `AGY` | 5h / weekly quotas, AI credits | `agy -p "/usage"`, `"/credits"` |
+| **Claude Code** `CLD` | 5h session, 7d weekly, per-model limits | Claude.ai OAuth usage endpoint (Keychain or `~/.claude/.credentials.json`) |
+| **Grok** `GRK` | Usage windows, plan | `grok usage --json`, `grok whoami` |
+| **Codex** `CDX` | 5h / weekly windows, plan, reset credits | `codex app-server` (`account/rateLimits/read`) |
+| GitHub Copilot `COP` | Premium requests, chat, completions | Copilot token or `gh auth token` |
+| Cursor `CUR` | Monthly fast requests | Cursor desktop login (`state.vscdb`) |
+| OpenRouter `OR` | Prepaid balance | `OPENROUTER_API_KEY` |
+| DeepSeek `DSK` | Wallet balance | `DEEPSEEK_API_KEY` |
+| Kimi / Moonshot `KMI` | Wallet balance (`.ai` / `.cn`) | `MOONSHOT_API_KEY` |
+| Z.ai / GLM `ZAI` | GLM Coding Plan windows | `ZAI_API_KEY` / `ZHIPU_API_KEY` |
+| MiniMax `MMX` | Coding Plan allowances | `MINIMAX_API_KEY` |
+| Vercel AI Gateway `VCL` | Gateway credits | `AI_GATEWAY_API_KEY` |
+| OpenAI API `OAI` | Month-to-date spend (optional budget) | `OPENAI_ADMIN_KEY` |
+| Ollama `OLM` | Loaded models, VRAM, RAM headroom | `127.0.0.1:11434` |
+| LM Studio `LMS` | Loaded models, quantization, context | `127.0.0.1:1234` |
+
+Each API key can also live in a file (e.g. `~/.openrouter/api_key`); see Permissions & Privacy for every path.
 
 ## Permissions & Privacy
 
@@ -64,77 +84,28 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 
 ## Features
 
-- **"All" Overview Dashboard (`0`)** — Single-screen view of every live provider and account with progress bars, next reset timers, burn-rate ETAs, live upstream incident alerts, parallel-agent counts, local ROI analytics, host health, and low-quota switch suggestions.
-- **Quiet Bottom Bar + Read-Only HoverCard** — Compact inline indicators (`● AGY 95%  ● CLD 42–97%  ● GRK 98%  ● CDX 99%`) docked beside Herdr's `workspace-status` bar:
-  - **3 Bar Density Modes** — Switch between `Minimal` (single active/lowest pill), `Compact` (all active providers), and `Detailed` (inline reset timers) in **Profiles**.
-  - **Bottom-Bar Window Selector (`Lowest` / `5h` / `7d`)** — Choose whether the bottom bar tracks each provider's lowest window, only 5-hour session limits, or only 7-day weekly caps.
-  - Auto-resizes to fit available providers and **auto-hides** on spaces with no detected models so `⌘K commands` stays flush on the right.
-  - **Active-agent highlight** — highlights whichever provider is running in your focused Herdr pane.
-  - **Low-quota & Reset-Ready Alerts** — shows an inline reset countdown when crossing below your threshold (`Off` / `10%` / `20%` / `30%`), with an optional one-time sound and a clickable notification: **click to start your healthiest other account in a new tab** (or open the panel). When a depleted quota resets to `≥ 90%`, a `"done"` chime and a notification offer to start that account again.
-  - **"Runs out before reset" forecast** — when your burn rate will empty a provider before its window resets, the bar shows `· out ~40m` in red and cards say `Empty in ~40m, resets in 2h`. Shown only when every account of that provider is on track to run dry.
-  - **Dock icon badge (macOS)** — the lowest bar percentage on Herdr's Dock icon (`When low` by default, or `Always` / `Off`), or `!` during a major provider outage.
-  - **Outage notifications** — one notification per major/critical incident on an enabled provider's status page.
-  - **Read-only HoverCard** — shows all available providers & accounts stacked with 5h/7d windows, plan/account tags, credits, running-agent count, incident & 429 backoff badges, burn-rate pace, reset countdowns, and a host health footer (`CPU % · RAM % · Tailscale IP`).
-- **Smart `429` Backoff & `Retry-After` Respect** — Honors HTTP `Retry-After` headers and exponential backoff (`5m → 10m → 20m → 30m`) per `(machine, provider, profile)` when an upstream usage endpoint rate-limits polling. Keeps the last good snapshot visible with a calm countdown badge and a manual **Retry now** action instead of flashing red errors.
-- **Live Provider Outage / Incident Detection** — Passively polls official Statuspage JSON feeds (`status.anthropic.com`, `status.openai.com`, `www.githubstatus.com`, `status.cursor.com`) for enabled providers and surfaces `Degraded` / `Outage` alerts in Overview, provider tabs, bottom bar dots, and HoverCard.
-- **Parallel-Agent Burn Indicator** — Reads Herdr's live `agents()` state to display an `N running` badge on providers currently running active worker tabs so you know immediately when parallel sessions share one quota pool.
-- **Local Token Analytics, Active-Repo Cost, Model Breakdown & Monthly Plan ROI** — Parses local **Claude Code**, **Codex**, and **Antigravity** numeric token logs on-device (never reads prompt text) to display:
-  - Today, 7-day, and Month-to-Date (MTD) token volume, context cache hit %, and API-equivalent USD value.
-  - Optional **Monthly plan / ROI target** (`Off` / `$20` / `$100` / `$200`) in **Profiles** with a live ROI multiplier (`1.6× value`) and progress bar.
-  - **Active-space repo highlight** matching the current Herdr space folder (`This repo (<name>) today: $X.XX · N tok`).
-  - **Top Models (7d)** and **Top Repos (7d)** breakdowns.
-- **Local LLM Token Consumption & Cloud Savings Comparison** — Tracks numeric input/output token counts from **LM Studio** (conversations & server logs), **Ollama** (`~/.ollama/logs/server*.log`), and local/open-weight models routed through **Claude Code / Codex / OpenCode** (never reads prompts), showing:
-  - Today, 7-day, and MTD tokens consumed (`in / out`) and estimated USD saved.
-  - **Per-local-model savings** (`qwen2.5-coder:32b`, `deepseek-r1:32b`, `llama`, `gemma`, etc.) auto-matched to its closest cloud tier (`Opus` / `Sonnet` / `GPT-5` / `Gemini` / `Mini`) or locked to your preferred baseline in **Profiles** (`Auto` / `Sonnet` / `Opus` / `GPT-5` / `Gemini`).
-  - **4-Way Cloud Comparison Strip** showing what your 7d local tokens would have cost on **Claude Opus**, **Claude Sonnet**, **GPT-5 / Codex**, and **Gemini Pro** (click any chip to compare against that cloud model).
-  - Surfaces automatically in `All` Overview (hidden when 0 local LLM tokens exist) and inside the **Ollama** and **LM Studio** provider tabs, plus included in **JSON / CSV** exports and **Copy** summary.
-- **One-Click JSON / CSV Export & Copy Summary** — Click **JSON** or **CSV** in the Local ROI card to export a privacy-safe report to `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`, or click **Copy** in the header for a clean plain-text status summary.
-- **Persistent Cross-Tab Side Panel (`Cmd+Shift+U`)** — Docked inside the `main-usage` layout beside your tabs so it stays open across every tab and space until you close it.
-- **Customizable Provider List (`+`) & Refresh Interval** — Click **`+`** at the end of the tab strip to enable any of the 15 providers (or hide any you don't use), and click the header interval pill to cycle `1m` / `5m` / `15m` / `Off`.
-- **Multi-Account & Multi-Machine Support** — Compare all connected Herdr machines (`all` mode in the header) and/or configure multiple local profiles (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST`, `LMSTUDIO_HOST`).
-- **In-Panel Profile Manager & Settings** — Click **Profiles** in the header to toggle visible providers, choose bottom-bar style & window lane, configure alert thresholds, sound, notifications and the Dock badge, monthly plan ROI targets, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
-- **One-Click Account Launch** — Click **Launch** on any account card (or switch suggestion) to open a new Herdr tab running that agent with its profile environment already exported.
-- **24-Hour Quota Timeline Sparkline, Daily Burn & Window Pacing Markers** — Persists rolling snapshots across restarts in `localStorage`, renders a 24-bar hourly timeline plus `Today -X%` burn total, and draws an expected-remaining pace tick on every rolling window bar (`5h`, `24h`, `7d`, `30d`).
+**Bottom bar & hover card**
+- Auto-sizing pills beside Herdr's status bar; hides itself on spaces with no detected providers.
+- Density `Minimal` / `Compact` / `Detailed` and window lane `Lowest` / `5h` / `7d`.
+- Hover card: every account with 5h/7d windows, plan, credits, running agents, incident and backoff badges, burn pace, reset countdowns, and host health (`CPU · RAM · Tailscale IP`).
 
-## Installation (on the machine running Herdr.app)
+**Alerts**
+- Low-quota threshold `Off` / `10%` / `20%` / `30%` with an inline reset countdown, optional sound, and a clickable notification that starts your healthiest other account. A reset-ready chime and notification when a depleted quota is back.
+- **Forecast:** `· out ~40m` in the bar and `Empty in ~40m, resets in 2h` on cards when every account of a provider will run dry before its reset.
+- **Dock badge** (macOS): lowest percentage when low (or always), `!` during a major outage.
+- **Outages:** status pages for Anthropic, OpenAI, GitHub and Cursor; one notification per major incident.
+- **Calm rate limits:** honours `Retry-After` and backs off `5m → 10m → 20m → 30m`, keeping the last reading visible with **Retry now**.
 
-### From herdr.dev/mods
+**Side panel & window**
+- **All** overview: every live account with progress, reset timers, burn ETAs, `N running` agent badges, and switch suggestions with one-click **Launch**.
+- Provider tabs with per-window bars, pace markers, and a 24-hour quota timeline with today's burn.
+- **Local tokens & ROI** (Claude Code, Codex, Antigravity logs): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, this repo's cost, top models and repos, and ROI against a `$20` / `$100` / `$200` plan.
+- **Local LLM savings** (Ollama, LM Studio, OpenCode, local models in Claude Code / Codex): tokens per local model and what they'd have cost on Opus, Sonnet, GPT-5 or Gemini.
+- **JSON / CSV export** to `~/Downloads` and a plain-text **Copy** summary.
 
-Add it from [herdr.dev/mods](https://herdr.dev/mods) (or ask your Herdr agent to add `herdr.dev/mods/Dofeyna/ai-usage-monitor`). Then:
-
-1. Press **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) to open the floating **AI Usage** window.
-2. Click **Set up** in the hint at the top (or **Settings → Bottom Bar & Side Panel → Set up bar & side panel**). The mod copies your current layout (or Herdr's `main`) to a personal `main-usage` layout with the bottom usage bar and the cross-tab side panel, and switches to it. Your own layout is not changed.
-3. In `main-usage`, the same shortcut toggles the side panel. `Ctrl+Shift+L` cycles layouts; **Settings → Switch back** returns to your previous one, and **Delete main-usage** (shown from any other layout) removes it.
-
-> Linux: the shipped `keys.json` binds `cmd-shift-u`; bind `ctrl-shift-u` the same way (both the `global` and `layout:main-usage` entries).
-
-### From a clone (with the install script)
-
-```sh
-git clone https://github.com/Dofeyna/ai-usage-monitor.git ~/Development/ai-usage-monitor
-~/Development/ai-usage-monitor/scripts/install.sh --with-keybind --with-bar
-```
-
-Flags for `scripts/install.sh`:
-- `--with-keybind` — Binds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) in `~/.config/herdr-app/keys.json`: globally to the floating window (`mod.open`), and in a `layout:main-usage` section to toggle the persistent cross-tab `ai-usage-panel`. Never replaces a binding that isn't this mod's.
-- `--with-bar` — Clones Herdr's default `main` layout to a personal `main-usage` layout (leaving Herdr's shipped `main` untouched), adds the auto-sizing bottom bar (`ai-usage-bar`) and persistent right side panel (`ai-usage-panel`), and switches to `main-usage`. (Press `Ctrl+Shift+L` anytime to switch layouts.)
-
-Already cloned? Pull updates and apply layout changes:
-```sh
-cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-keybind --with-bar
-```
-
-### Uninstall
-
-```sh
-~/Development/ai-usage-monitor/scripts/uninstall.sh --all
-```
-
-Flags for `scripts/uninstall.sh`:
-- *(no flags)* — Unlinks `~/.config/herdr-app/mods/ai-usage-monitor` (preserves your keybinds, layouts, and `ai-usage-accounts.json`).
-- `--remove-keybind` — Also removes this mod's bindings (`global` and `layout:*` sections) from `~/.config/herdr-app/keys.json`.
-- `--remove-layout` — Also removes `~/.config/herdr-app/layouts/main-usage.json` and resets `settings.json` back to `main` if active.
-- `--all` — Runs all of the above (keeps `~/.config/herdr-app/ai-usage-accounts.json` intact in case you reinstall later).
+**Accounts, machines & settings**
+- Multiple profiles per provider (work / personal) and every connected Herdr machine, managed in **Settings** with a folder picker.
+- Refresh every `1m` / `5m` / `15m` / `Off`; notifications, sound, badge, bar style and ROI target in **Settings**.
 
 ## Usage in Herdr
 
@@ -165,6 +136,35 @@ Flags for `scripts/uninstall.sh`:
 
 - `machine`: `"local"` (or omit), a remote Herdr machine name, or `"*"` for every machine.
 - `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST` / `LMSTUDIO_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok). Arbitrary `"env": { ... }` overrides are also supported.
+
+## Install from a clone (optional)
+
+The herdr.dev route above needs no scripts. To track this repo with `git pull` instead:
+
+```sh
+git clone https://github.com/Dofeyna/ai-usage-monitor.git ~/Development/ai-usage-monitor
+~/Development/ai-usage-monitor/scripts/install.sh --with-keybind --with-bar
+```
+Flags for `scripts/install.sh`:
+- `--with-keybind` — Binds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) in `~/.config/herdr-app/keys.json`: globally to the floating window (`mod.open`), and in a `layout:main-usage` section to toggle the persistent cross-tab `ai-usage-panel`. Never replaces a binding that isn't this mod's.
+- `--with-bar` — Clones Herdr's default `main` layout to a personal `main-usage` layout (leaving Herdr's shipped `main` untouched), adds the auto-sizing bottom bar (`ai-usage-bar`) and persistent right side panel (`ai-usage-panel`), and switches to `main-usage`. (Press `Ctrl+Shift+L` anytime to switch layouts.)
+
+Already cloned? Pull updates and apply layout changes:
+```sh
+cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-keybind --with-bar
+```
+
+### Uninstall
+
+```sh
+~/Development/ai-usage-monitor/scripts/uninstall.sh --all
+```
+
+Flags for `scripts/uninstall.sh`:
+- *(no flags)* — Unlinks `~/.config/herdr-app/mods/ai-usage-monitor` (preserves your keybinds, layouts, and `ai-usage-accounts.json`).
+- `--remove-keybind` — Also removes this mod's bindings (`global` and `layout:*` sections) from `~/.config/herdr-app/keys.json`.
+- `--remove-layout` — Also removes `~/.config/herdr-app/layouts/main-usage.json` and resets `settings.json` back to `main` if active.
+- `--all` — Runs all of the above (keeps `~/.config/herdr-app/ai-usage-accounts.json` intact in case you reinstall later).
 
 ## Repository Layout (`herdr.dev/mods` compatible)
 
