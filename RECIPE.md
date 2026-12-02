@@ -26,9 +26,10 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - **Cursor:** the access token in Cursor's local `state.vscdb`.
 - **API keys** from environment variables or key files: `OPENROUTER_API_KEY` (`~/.openrouter/api_key`), `DEEPSEEK_API_KEY` (`~/.deepseek/api_key`), `MOONSHOT_API_KEY` / `KIMI_API_KEY` (`~/.moonshot/api_key`), `ZAI_API_KEY` / `ZHIPU_API_KEY` (`~/.zai/api_key`), `MINIMAX_API_KEY` (`~/.minimax/api_key`), `AI_GATEWAY_API_KEY` (`~/.vercel-ai/api_key`), `OPENAI_ADMIN_KEY` (`~/.openai/admin_key`).
 
-**Local logs it reads (for token and cost stats)**
+**Local logs it reads (for token and cost stats, off until you turn them on)**
 - Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, LM Studio `conversations/` and `server-logs/`, Ollama `~/.ollama/logs/server*.log`, and OpenCode `~/.local/share/opencode/storage/message/`.
 - These files contain your conversations. They are parsed on the machine they're on, and only token counts, model names, timestamps and project folder names are kept. Message text is never stored, shown, exported or sent anywhere.
+- Nothing here is read until you choose **Turn on for this computer** or **All machines** (on the overview card, or **Settings → Privacy → Token stats from agent logs**). Turning it off forgets the stats it kept.
 
 **Network requests**
 - Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider.
@@ -38,8 +39,10 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 **Files it writes**
 - `~/.config/herdr-app/ai-usage-accounts.json`: your profiles, when you save them in **Settings**.
 - `~/.config/herdr-app/layouts/main-usage.json`: when you click **Set up bar & side panel**. **Delete main-usage** removes it.
-- `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`: when you click **JSON** or **CSV**. Reports hold profile labels, plans, machine names, quota percentages and token totals. They contain no tokens, keys, emails or message text.
-- Herdr's own shared state and `localStorage`: cached usage readings, 24-hour history and your preferences.
+- `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`: when you click **JSON** or **CSV**, readable only by you (`0600`). Reports hold plans, quota percentages and token totals; machine, profile and project names are replaced with `machine-1`, `profile-1`, `project-1` unless you turn on **Settings → Privacy → Exports include real names**. They contain no tokens, keys, emails or message text, and CSV cells that a spreadsheet would run as formulas are defused.
+- Herdr's own shared state and `localStorage`: cached usage readings, 24-hour history (older points are dropped at startup) and your preferences. **Settings → Privacy → Clear cached data** forgets all of it except your preferences and profiles.
+
+Account emails are never shown unless you turn on **Settings → Privacy → Show account emails**; accounts show their profile label or plan instead.
 
 ## What you see
 

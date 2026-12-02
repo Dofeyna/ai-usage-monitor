@@ -155,6 +155,121 @@ function settingsButton(id, label, t, { primary = false, disabled = false, onCli
     .child(label);
 }
 
+/** A labelled row of mutually exclusive choices. */
+function choiceRow(t, label, idPrefix, options, current, onPick, hint = null) {
+  const stop = (_e, cx) => cx.stop_propagation();
+  return v_flex()
+    .gap(4)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .gap(8)
+        .child(div().text_size(11.5).text_color(t.muted).child(label))
+        .child(
+          h_flex()
+            .gap(5)
+            .children(
+              options.map((o) => {
+                const active = current === o.id;
+                return div()
+                  .id(`${idPrefix}-${o.id}`)
+                  .px(8)
+                  .h(24)
+                  .flex()
+                  .items_center()
+                  .rounded(6)
+                  .border(1)
+                  .border_color(active ? t.accent : t.border)
+                  .bg(active ? t.selected : t.background)
+                  .text_size(11)
+                  .text_color(active ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(active ? t.selected : t.hover))
+                  .on_mouse_down("left", stop)
+                  .on_click((_e, cx) => onPick(o.id, cx))
+                  .child(o.label);
+              }),
+            ),
+        ),
+    )
+    .when(Boolean(hint), (el) => el.child(div().text_size(10).text_color(t.dim).child(hint)));
+}
+
+/** Privacy: what the mod shows, reads and exports, and clearing what it keeps. */
+export function renderPrivacyCard(view, t) {
+  const prefs = view.readPrefs();
+  const onOff = [
+    { id: "off", label: "Off" },
+    { id: "on", label: "On" },
+  ];
+  return v_flex()
+    .id("privacy-card")
+    .p(12)
+    .gap(10)
+    .rounded(10)
+    .bg(t.surface)
+    .border(1)
+    .border_color(t.border)
+    .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Privacy"))
+    .child(
+      choiceRow(
+        t,
+        "Show account emails",
+        "privacy-emails",
+        onOff,
+        prefs.showEmails ? "on" : "off",
+        (id, cx) => {
+          view.updatePrefs({ showEmails: id === "on" });
+          cx.notify();
+        },
+        "Off: accounts show their profile label or plan, never your email.",
+      ),
+    )
+    .child(
+      choiceRow(
+        t,
+        "Token stats from agent logs",
+        "privacy-logs",
+        [
+          { id: "off", label: "Off" },
+          { id: "local", label: "This computer" },
+          { id: "all", label: "All machines" },
+        ],
+        prefs.localLogs,
+        (id, cx) => view.setLocalLogs(id, cx),
+        "Reads conversation logs to count tokens; only counts, model and project folder names are kept.",
+      ),
+    )
+    .child(
+      choiceRow(
+        t,
+        "Exports include real names",
+        "privacy-export",
+        onOff,
+        prefs.exportDetails ? "on" : "off",
+        (id, cx) => {
+          view.updatePrefs({ exportDetails: id === "on" });
+          cx.notify();
+        },
+        "Off: machine, profile and project names become machine-1, profile-1, project-1.",
+      ),
+    )
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .gap(8)
+        .child(
+          div()
+            .text_size(10)
+            .text_color(t.dim)
+            .child(view.privacyMsg || "Usage readings, 24h history, token stats and alert records."),
+        )
+        .child(settingsButton("privacy-clear", "Clear cached data", t, { onClick: (cx) => view.clearCachedData(cx) })),
+    );
+}
+
 /** Bottom bar & side panel: set up main-usage from inside Herdr (no install.sh needed). */
 export function renderLayoutSetupCard(view, t) {
   const st = view.usageLayoutStatus();
@@ -259,6 +374,7 @@ export function renderSettingsView(view, t) {
   return v_flex()
     .gap(12)
     .child(renderLayoutSetupCard(view, t))
+    .child(renderPrivacyCard(view, t))
     .child(
       v_flex()
         .p(12)

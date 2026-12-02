@@ -6,7 +6,9 @@ import { writeTextFile } from "herdr";
 import * as L from "./layoutSetup.js";
 import { planDetection, providersFromAgents, DETECT_SIGNALS } from "./providers/detect.js";
 import { PROVIDERS } from "./providers/index.js";
-import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds } from "./format.js";
+import { formatEntryTitle } from "./providers/accounts.js";
+import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
+import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
 const CANARY = "__CANARY__" === "1";
@@ -121,6 +123,41 @@ SUITES.reorder = (assert) => {
   assert(reorderIds(ids, "claude", "claude").join() === ids.join(), "drop on itself -> unchanged");
   assert(reorderIds(ids, "nope", "claude").join() === ids.join(), "unknown id -> unchanged");
   assert(ids.join() === "antigravity,claude,grok,codex", "input not mutated");
+};
+
+SUITES.privacy = (assert) => {
+  const acct = { email: "jane.doe@example.com", plan: "Max 5x" };
+  const entry = { id: "default", label: null, machine: null, isDefault: true };
+  setShowEmails(false);
+  assert(formatAccountTag(acct) === "Max 5x", "emails hidden: tag is the plan only");
+  assert(formatAccountSummary(acct) === "Max 5x", "emails hidden: summary is the plan only");
+  assert(formatEntryTitle(entry, { account: acct }, false) === "Default", "emails hidden: title falls back to Default");
+  assert(formatEntryTitle({ ...entry, label: "Work" }, { account: acct }, false) === "Work", "profile label still shown");
+  setShowEmails(true);
+  assert(formatAccountTag(acct) === "Max 5x · jane.doe", "emails on: tag shows the handle");
+  assert(formatEntryTitle(entry, { account: acct }, false) === "jane.doe", "emails on: title shows the handle");
+  setShowEmails(false);
+
+  const now = 100 * 3600e3;
+  const pruned = pruneHistoryMap({ a: [{ at: now - 30 * 3600e3, rem: 1 }, { at: now - 3600e3, rem: 0.5 }], b: [{ at: now - 40 * 3600e3, rem: 1 }] }, now);
+  assert(pruned.a.length === 1 && !("b" in pruned), "history: old points and emptied accounts dropped");
+
+  assert(csvCell("=HYPERLINK(1)") === "'=HYPERLINK(1)" && csvCell("@cmd") === "'@cmd" && csvCell("+1+1") === "'+1+1", "csv: formulas defused");
+  assert(csvCell("-12.5") === "-12.5" && csvCell("42%") === "42%", "csv: plain numbers untouched");
+  assert(csvCell('a,"b"') === '"a,""b"""', "csv: quoting kept");
+
+  const n = makeNamer(true);
+  assert(n("machine", "devbox") === "machine-1" && n("machine", "laptop") === "machine-2" && n("machine", "devbox") === "machine-1", "namer: stable numbering");
+  assert(n("machine", "local") === "local" && makeNamer(false)("machine", "devbox") === "devbox", "namer: local kept, off keeps names");
+
+  const provider = { id: "claude", name: "Claude Code" };
+  const items = [{ provider, entry: { id: "work", label: "Jane work", machine: "janes-mac", isDefault: false }, snap: { lowestRemaining: 0.5, account: acct, groups: [] } }];
+  const tokens = { today: {}, week: {}, month: {}, topModels: [], topProjects: [{ name: "secret-repo", costUsd: 1, tokens: 5 }] };
+  const csv = buildCsvReport({ liveItems: items, localTokens: tokens, now });
+  assert(!/janes-mac|Jane work|secret-repo|jane\.doe|example\.com/.test(csv), "csv export: no names or emails by default");
+  const json = buildJsonReport({ liveItems: items, localTokens: tokens, now });
+  assert(!/janes-mac|Jane work|secret-repo|jane\.doe|example\.com/.test(json), "json export: no names or emails by default");
+  assert(/janes-mac/.test(buildCsvReport({ liveItems: items, now, redact: false })), "export with real names when turned on");
 };
 
 export default class UnitTests extends View {

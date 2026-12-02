@@ -533,6 +533,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
           }),
         ),
     )
+    .when(Boolean(view.renderLocalLogsConsent(t)), (el) => el.child(view.renderLocalLogsConsent(t)))
     .when(Boolean(localTokens && localTokens.week.tokens > 0), (el) =>
       el.child(renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs)),
     )

@@ -1,10 +1,29 @@
-// Privacy-safe JSON and CSV report builders for local export to ~/Downloads.
+// JSON and CSV report builders for local export to ~/Downloads.
+// By default machine, profile and project names are replaced with numbered
+// placeholders (Settings -> Privacy turns real names on). No report holds
+// tokens, keys, emails or message text.
 import { clampFraction, formatDuration, formatPercent } from "../format.js";
 
-function csvCell(val) {
-  const s = val === null || val === undefined ? "" : String(val);
+/** CSV cell, quoted as needed; a leading = + - @ tab or CR is defused so spreadsheets don't run it. */
+export function csvCell(val) {
+  let s = val === null || val === undefined ? "" : String(val);
+  if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?%?$/.test(s)) s = `'${s}`;
   if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
+}
+
+/** Stable placeholders ("machine-1", "profile-2", ...) for names, unless `redact` is off. */
+export function makeNamer(redact) {
+  const seen = new Map();
+  return (kind, value) => {
+    if (!redact || value === null || value === undefined || value === "" || value === "local") return value;
+    const k = `${kind}\u0000${value}`;
+    if (!seen.has(k)) {
+      const n = [...seen.keys()].filter((x) => x.startsWith(`${kind}\u0000`)).length + 1;
+      seen.set(k, `${kind}-${n}`);
+    }
+    return seen.get(k);
+  };
 }
 
 export function buildJsonReport({
@@ -13,14 +32,17 @@ export function buildJsonReport({
   localLlmSavings,
   incidents,
   now = Date.now(),
+  redact = true,
 }) {
+  const name = makeNamer(redact);
   const doc = {
+    namesRedacted: redact,
     generatedAt: new Date(now).toISOString(),
     providers: (liveItems || []).map(({ provider, entry, snap }) => ({
       provider: provider.id,
       name: provider.name,
-      profile: entry.label || entry.id,
-      machine: entry.machine || "local",
+      profile: entry.isDefault ? "default" : name("profile", entry.label || entry.id),
+      machine: name("machine", entry.machine || "local"),
       plan: snap.account?.plan || null,
       lowestRemainingPct: Math.round(clampFraction(snap.lowestRemaining) * 100),
       summary: snap.summary,
@@ -42,7 +64,7 @@ export function buildJsonReport({
           week: localTokens.week,
           month: localTokens.month,
           topModels: localTokens.topModels || [],
-          topProjects: localTokens.topProjects || [],
+          topProjects: (localTokens.topProjects || []).map((p) => ({ ...p, name: name("project", p.name) })),
         }
       : null,
     localLlmSavings: localLlmSavings
@@ -69,7 +91,8 @@ export function buildJsonReport({
   return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
-export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = Date.now() }) {
+export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = Date.now(), redact = true }) {
+  const name = makeNamer(redact);
   const rows = [
     ["section", "provider", "profile", "machine", "metric", "value", "reset_in", "notes"],
   ];
@@ -79,11 +102,13 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
       snap.nextResetMs && snap.nextResetMs > now
         ? formatDuration(snap.nextResetMs - now)
         : "";
+    const profile = entry.isDefault ? "default" : name("profile", entry.label || entry.id);
+    const machine = name("machine", entry.machine || "local");
     rows.push([
       "quota",
       provider.name,
-      entry.label || entry.id,
-      entry.machine || "local",
+      profile,
+      machine,
       "lowest_remaining",
       formatPercent(snap.lowestRemaining),
       resetIn,
@@ -95,8 +120,8 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
         rows.push([
           "bucket",
           provider.name,
-          entry.label || entry.id,
-          entry.machine || "local",
+          profile,
+          machine,
           `${g.name} / ${b.window}`,
           formatPercent(b.remainingFraction),
           bReset,
@@ -141,7 +166,7 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
       rows.push(["model_7d", m.provider, "", "", m.model, m.costUsd.toFixed(2), "", `${m.tokens} tokens`]);
     }
     for (const p of localTokens.topProjects || []) {
-      rows.push(["project_7d", "", "", "", p.name, p.costUsd.toFixed(2), "", `${p.tokens} tokens`]);
+      rows.push(["project_7d", "", "", "", name("project", p.name), p.costUsd.toFixed(2), "", `${p.tokens} tokens`]);
     }
   }
 
@@ -196,7 +221,8 @@ export async function exportReportFile(exec, homeDir, format, content, now = Dat
     "/bin/sh",
     [
       "-lc",
-      'mkdir -p "$HOME/Downloads" && printf "%s" "$2" > "$HOME/Downloads/$1"',
+      // Readable only by you (0600), even if the file already existed.
+      'umask 077 && mkdir -p "$HOME/Downloads" && printf "%s" "$2" > "$HOME/Downloads/$1" && chmod 600 "$HOME/Downloads/$1"',
       "--",
       filename,
       content,

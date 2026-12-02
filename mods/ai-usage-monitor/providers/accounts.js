@@ -1,3 +1,4 @@
+import { emailHandle } from "../format.js";
 // Multi-account profile discovery, persistence, and launch command helpers.
 // User config lives at ~/.config/herdr-app/ai-usage-accounts.json (outside this repo).
 
@@ -192,8 +193,8 @@ export function formatEntryTitle(entry, snap, multiMachine) {
   const parts = [];
   if (entry.label) {
     parts.push(entry.label);
-  } else if (snap?.account?.email) {
-    parts.push(snap.account.email.split("@")[0]);
+  } else if (emailHandle(snap?.account?.email)) {
+    parts.push(emailHandle(snap.account.email));
   } else if (snap?.account?.label) {
     parts.push(snap.account.label);
   } else if (multiMachine) {

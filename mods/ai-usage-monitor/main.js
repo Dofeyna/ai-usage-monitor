@@ -64,6 +64,8 @@ import {
   isMajorIncident,
   quotaAlertTag,
   reorderIds,
+  setShowEmails,
+  pruneHistoryMap,
 } from "./format.js";
 import * as fs from "fs/promises";
 import {
@@ -108,6 +110,9 @@ const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
 const SHARED_COMMAND_CLAIM_KEY = "ai-usage-monitor.command-claim.v1";
 const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v2";
 const DETECT_HANDLED_KEY = "ai-usage-monitor:detect:handled";
+const LOGS_CONSENT_DISMISSED_KEY = "ai-usage-monitor:local-logs:asked";
+// Token & cost stats read agent conversation logs: off until the person turns it on.
+export const LOCAL_LOG_MODES = ["off", "local", "all"];
 const COMMAND_CLAIM_WINDOW_MS = 2000;
 // Live token stats: rescan local logs this long after the last write burst.
 const LOG_WATCH_SETTLE_MS = 10000;
@@ -461,6 +466,7 @@ export default class AIUsageMonitor extends View {
     this.showProviderPicker = false;
     this.lastBadge = undefined;
     this.providerDrag = null;
+    this.privacyMsg = null;
     this.draftProvider = "claude";
     this.draftMachine = "local";
     this.profileStatusMsg = null;
@@ -494,14 +500,12 @@ export default class AIUsageMonitor extends View {
       return;
     }
 
-    // Hydrate shared history from persisted 24h localStorage on first startup.
-    const existingSharedHist = readSharedObject(SHARED_HISTORY_KEY, {});
-    if (Object.keys(existingSharedHist).length === 0) {
-      const persisted = readLocalHistory();
-      if (Object.keys(persisted).length > 0) {
-        setShared(SHARED_HISTORY_KEY, persisted);
-      }
-    }
+    // Hydrate shared history from persisted 24h localStorage on first startup,
+    // dropping anything past the rolling window from both.
+    const persisted = pruneHistoryMap(readLocalHistory());
+    writeLocalHistory(persisted);
+    const existingSharedHist = pruneHistoryMap(readSharedObject(SHARED_HISTORY_KEY, {}));
+    setShared(SHARED_HISTORY_KEY, Object.keys(existingSharedHist).length ? existingSharedHist : persisted);
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -597,12 +601,14 @@ export default class AIUsageMonitor extends View {
   }
 
   onLogsChanged() {
+    if (!this.logsAllowed(null)) return;
     this.logWatchDirty = true;
     this.logWatchSettleAt = Date.now() + LOG_WATCH_SETTLE_MS;
   }
 
   /** Rescans this computer's agent logs after a change; one copy does it. */
   async rescanLocalTokens(cx) {
+    if (!this.logsAllowed(null)) return;
     if (!this.targetMachines().includes(null)) return; // this copy shows a remote machine
     if (this.loadingTokens.local) return;
     if (!this.claimCommand("log-rescan", LOG_WATCH_SETTLE_MS - 1000)) return;
@@ -863,6 +869,9 @@ export default class AIUsageMonitor extends View {
       badgeMode: BADGE_MODES.includes(raw.badgeMode) ? raw.badgeMode : "low",
       monthlyBudgetUsd,
       enabledProviders,
+      showEmails: raw.showEmails === true,
+      localLogs: LOCAL_LOG_MODES.includes(raw.localLogs) ? raw.localLogs : "off",
+      exportDetails: raw.exportDetails === true,
       providerOrder: Array.isArray(raw.providerOrder)
         ? raw.providerOrder.filter((id) => validIds.has(id))
         : [],
@@ -890,6 +899,122 @@ export default class AIUsageMonitor extends View {
       return i === -1 ? order.length + PROVIDERS.findIndex((p) => p.id === id) : i;
     };
     return [...PROVIDERS].sort((a, b) => rank(a.id) - rank(b.id));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Privacy: local log reading (opt-in), clearing cached data
+  // ---------------------------------------------------------------------------
+
+  /** Whether token & cost stats may read agent logs on `machine` (null = this computer). */
+  logsAllowed(machine) {
+    if (this.checkFixtures) return true;
+    const mode = this.readPrefs().localLogs;
+    return mode === "all" || (mode === "local" && !machine);
+  }
+
+  setLocalLogs(mode, cx) {
+    if (!LOCAL_LOG_MODES.includes(mode)) return;
+    this.updatePrefs({ localLogs: mode });
+    localStorage.setItem(LOGS_CONSENT_DISMISSED_KEY, "1");
+    // Forget stats from machines that are no longer allowed.
+    for (const key of [SHARED_TOKENS_KEY, SHARED_LOCAL_LLM_KEY]) {
+      const map = readSharedObject(key, {});
+      const kept = {};
+      for (const [mKey, v] of Object.entries(map)) {
+        if (this.logsAllowed(mKey === "local" ? null : mKey)) kept[mKey] = v;
+      }
+      setShared(key, kept);
+    }
+    for (const m of this.targetMachines()) {
+      this.refreshLocalTokens(cx, true, m);
+      this.refreshLocalLlm(cx, true, m);
+    }
+    cx.notify();
+  }
+
+  /** Forgets every cached reading, history point, stat and alert record; then refreshes. */
+  clearCachedData(cx) {
+    for (const key of [
+      SHARED_SNAPSHOTS_KEY,
+      SHARED_HISTORY_KEY,
+      SHARED_HEALTH_KEY,
+      SHARED_TOKENS_KEY,
+      SHARED_LOCAL_LLM_KEY,
+      SHARED_INCIDENTS_KEY,
+      SHARED_ERRORS_KEY,
+      SHARED_ALERTS_KEY,
+      SHARED_BACKOFF_KEY,
+      SHARED_DETECT_KEY,
+    ]) {
+      setShared(key, {});
+    }
+    localStorage.removeItem(LOCAL_HISTORY_KEY);
+    this.lastPollAt = {};
+    this.lastHealthPollAt = {};
+    this.lastTokensPollAt = {};
+    this.lastLocalLlmPollAt = {};
+    this.lastIncidentsPollAt = 0;
+    this.privacyMsg = "Cached data cleared.";
+    this.refreshAll(cx, true);
+    this.syncBadge();
+    cx.notify();
+  }
+
+  /** Overview card asking before token stats read conversation logs. */
+  renderLocalLogsConsent(t) {
+    if (this.checkFixtures) return null;
+    if (this.readPrefs().localLogs !== "off") return null;
+    if (localStorage.getItem(LOGS_CONSENT_DISMISSED_KEY) === "1") return null;
+    const stop = (_e, cx) => cx.stop_propagation();
+    const btn = (id, label, primary, onClick) =>
+      div()
+        .id(id)
+        .px(8)
+        .h(22)
+        .flex()
+        .items_center()
+        .rounded(6)
+        .border(1)
+        .border_color(primary ? t.accent : t.border)
+        .bg(primary ? t.solid : t.background)
+        .text_size(10.5)
+        .text_color(primary ? t.solid_foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(primary ? t.accent : t.hover))
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => onClick(cx))
+        .child(label);
+    return v_flex()
+      .id("local-logs-consent")
+      .p(10)
+      .gap(8)
+      .rounded(8)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.surface)
+      .child(div().text_size(11.5).font_medium().text_color(t.foreground).child("Token & cost stats"))
+      .child(
+        div()
+          .text_size(11)
+          .text_color(t.muted)
+          .child(
+            "Shows tokens, cache rate and API-equivalent cost by reading Claude Code, Codex, " +
+              "Antigravity, Ollama and LM Studio logs. These files contain your conversations: only " +
+              "counts, model names and project folder names are kept, and message text never leaves the file.",
+          ),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .child(btn("logs-on-local", "Turn on for this computer", true, (cx) => this.setLocalLogs("local", cx)))
+          .child(btn("logs-on-all", "All machines", false, (cx) => this.setLocalLogs("all", cx)))
+          .child(
+            btn("logs-not-now", "Not now", false, (cx) => {
+              localStorage.setItem(LOGS_CONSENT_DISMISSED_KEY, "1");
+              cx.notify();
+            }),
+          ),
+      );
   }
 
   resetProviderOrder(cx) {
@@ -1178,8 +1303,7 @@ export default class AIUsageMonitor extends View {
     const last = list[list.length - 1];
     if (!last || Math.abs(last.rem - rem) >= 0.005 || now - last.at >= 15 * 60 * 1000) {
       list.push({ at: now, rem, resetMs: snapshot.nextResetMs || null });
-      const trimmed = list.filter((pt) => now - pt.at <= 26 * 3600 * 1000).slice(-96);
-      const nextMap = { ...all, [key]: trimmed };
+      const nextMap = pruneHistoryMap({ ...all, [key]: list.slice(-96) }, now);
       setShared(SHARED_HISTORY_KEY, nextMap);
       writeLocalHistory(nextMap);
     }
@@ -1814,6 +1938,7 @@ export default class AIUsageMonitor extends View {
   }
 
   refreshLocalTokens(cx, force = false, machine = this.activeSpaceMachine()) {
+    if (!this.logsAllowed(machine)) return;
     const mKey = machine || "local";
     if (this.loadingTokens[mKey]) return;
     const cached = this.readTokensMap()[mKey];
@@ -1837,6 +1962,7 @@ export default class AIUsageMonitor extends View {
   }
 
   refreshLocalLlm(cx, force = false, machine = this.activeSpaceMachine()) {
+    if (!this.logsAllowed(machine)) return;
     const mKey = machine || "local";
     if (this.loadingLocalLlm[mKey]) return;
     const cached = this.readLocalLlmMap()[mKey];
@@ -1893,6 +2019,7 @@ export default class AIUsageMonitor extends View {
   // ---------------------------------------------------------------------------
 
   aggregateLocalTokens(machinesList) {
+    machinesList = machinesList.filter((m) => this.logsAllowed(m));
     const map = this.readTokensMap();
     const today = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
     const week = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
@@ -1974,6 +2101,7 @@ export default class AIUsageMonitor extends View {
   }
 
   aggregateLocalLlmSavings(machinesList, runtimeFilter = null) {
+    machinesList = machinesList.filter((m) => this.logsAllowed(m));
     const map = this.readLocalLlmMap();
     const rawList = machinesList.map((m) => map[m || "local"]).filter(Boolean);
     return summarizeLocalLlmSavings(rawList, {
@@ -2035,8 +2163,8 @@ export default class AIUsageMonitor extends View {
     const incidents = this.readIncidentsMap();
     const content =
       format === "csv"
-        ? buildCsvReport({ liveItems, localTokens, localLlmSavings, now: this.now })
-        : buildJsonReport({ liveItems, localTokens, localLlmSavings, incidents, now: this.now });
+        ? buildCsvReport({ liveItems, localTokens, localLlmSavings, now: this.now, redact: !this.readPrefs().exportDetails })
+        : buildJsonReport({ liveItems, localTokens, localLlmSavings, incidents, now: this.now, redact: !this.readPrefs().exportDetails });
 
     cx.spawn(async (cx) => {
       try {
@@ -2735,6 +2863,7 @@ export default class AIUsageMonitor extends View {
   }
 
   render(cx) {
+    setShowEmails(this.readPrefs().showEmails);
     const t = theme();
     const snapshots = this.readSnapshots();
     const errors = this.readErrors();

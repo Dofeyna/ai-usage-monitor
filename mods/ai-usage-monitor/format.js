@@ -110,10 +110,22 @@ export function windowKeyFromMinutes(mins) {
   return `${n}m`;
 }
 
+// Account emails are hidden unless the person turns them on in Settings ->
+// Privacy. The view sets this before each render.
+let showEmails = false;
+export function setShowEmails(on) {
+  showEmails = Boolean(on);
+}
+
+/** The part of an email before "@", or null when emails are hidden. */
+export function emailHandle(email) {
+  return showEmails && email ? String(email).split("@")[0] : null;
+}
+
 export function formatAccountSummary(account) {
   if (!account) return "";
   const parts = [];
-  if (account.email) parts.push(account.email);
+  if (showEmails && account.email) parts.push(account.email);
   else if (account.label) parts.push(account.label);
   if (account.plan) parts.push(account.plan);
   return parts.join(" · ");
@@ -121,12 +133,10 @@ export function formatAccountSummary(account) {
 
 export function formatAccountTag(account) {
   if (!account) return "";
-  if (account.plan && account.email) {
-    const handle = account.email.split("@")[0];
-    return `${account.plan} · ${handle}`;
-  }
+  const handle = emailHandle(account.email);
+  if (account.plan && handle) return `${account.plan} · ${handle}`;
   if (account.plan) return account.plan;
-  if (account.email) return account.email.split("@")[0];
+  if (handle) return handle;
   return account.label || "";
 }
 
@@ -423,4 +433,18 @@ export function reorderIds(ids, id, targetId) {
   next.splice(from, 1);
   next.splice(to, 0, id);
   return next;
+}
+
+/**
+ * Drops quota history points older than `maxAgeMs` from every account, and
+ * accounts left with none, so nothing outlives the rolling window.
+ */
+export function pruneHistoryMap(map, now = Date.now(), maxAgeMs = 26 * 3600 * 1000) {
+  const out = {};
+  for (const [key, list] of Object.entries(map || {})) {
+    if (!Array.isArray(list)) continue;
+    const kept = list.filter((pt) => pt && typeof pt.at === "number" && now - pt.at <= maxAgeMs);
+    if (kept.length) out[key] = kept;
+  }
+  return out;
 }
