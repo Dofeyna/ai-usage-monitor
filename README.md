@@ -1,10 +1,10 @@
 # AI Usage Monitor (Herdr Mod)
 
-A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and bottom status-bar glimpse mod for monitoring AI subscription quotas, API balances, local model VRAM, reset timers, burn pace, and host health — with **zero tokens burned**.
+A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and bottom status-bar glimpse mod for monitoring AI subscription quotas, API balances, local model VRAM, local token ROI & cache efficiency, upstream provider incidents, reset timers, burn pace, and host health — with **zero tokens burned**.
 
 ## Supported Providers
 
-### Core AI Coding Subscriptions
+### Core AI Coding Subscriptions (enabled by default)
 - **Antigravity (`AGY`)** — `agy -p "/usage" --output-format json` and `"/credits"` (5-hour/weekly quotas + AI Credits).
 - **Claude Code (`CLD`)** — Read-only Claude.ai OAuth usage query (`/api/oauth/usage`) using the freshest token in macOS Keychain (including SHA-256 hashed Keychain services for custom `CLAUDE_CONFIG_DIR`) or `~/.claude/.credentials.json`, never touching refresh tokens.
 - **Grok (`GRK`)** — `grok usage --json` and `grok whoami --format json`.
@@ -28,22 +28,29 @@ Hidden by default so unused providers never clutter your tabs or run background 
 
 ## Features
 
-- **"All" Overview Dashboard (`0`)** — Single-screen view of every live provider and account with progress bars, next reset timers, burn-rate ETAs, host health, and low-quota switch suggestions.
+- **"All" Overview Dashboard (`0`)** — Single-screen view of every live provider and account with progress bars, next reset timers, burn-rate ETAs, live upstream incident alerts, parallel-agent counts, local ROI analytics, host health, and low-quota switch suggestions.
 - **Quiet Bottom Bar + Read-Only HoverCard** — Compact inline indicators (`● AGY 95%  ● CLD 42–97%  ● GRK 98%  ● CDX 99%`) docked beside Herdr's `workspace-status` bar:
   - **3 Bar Density Modes** — Switch between `Minimal` (single active/lowest pill), `Compact` (all active providers), and `Detailed` (inline reset timers) in **Profiles**.
+  - **Bottom-Bar Window Selector (`Lowest` / `5h` / `7d`)** — Choose whether the bottom bar tracks each provider's lowest window, only 5-hour session limits, or only 7-day weekly caps.
   - Auto-resizes to fit available providers and **auto-hides** on spaces with no detected models so `⌘K commands` stays flush on the right.
   - **Active-agent highlight** — highlights whichever provider is running in your focused Herdr pane.
   - **Low-quota & Reset-Ready Alerts** — shows an inline reset countdown + one-time sound when crossing below your threshold (`Off` / `10%` / `20%` / `30%`), and plays a gentle `"done"` chime when a depleted quota resets back to `≥ 90%`.
-  - **Read-only HoverCard** — shows all available providers & accounts stacked with 5h/7d windows, plan/account tags, credits, burn-rate pace, reset countdowns, and a host health footer (`CPU % · RAM % · Tailscale IP`).
+  - **Read-only HoverCard** — shows all available providers & accounts stacked with 5h/7d windows, plan/account tags, credits, running-agent count, incident & 429 backoff badges, burn-rate pace, reset countdowns, and a host health footer (`CPU % · RAM % · Tailscale IP`).
+- **Smart `429` Backoff & `Retry-After` Respect** — Honors HTTP `Retry-After` headers and exponential backoff (`5m → 10m → 20m → 30m`) per `(machine, provider, profile)` when an upstream usage endpoint rate-limits polling. Keeps the last good snapshot visible with a calm countdown badge and a manual **Retry now** action instead of flashing red errors.
+- **Live Provider Outage / Incident Detection** — Passively polls official Statuspage JSON feeds (`status.anthropic.com`, `status.openai.com`, `www.githubstatus.com`, `status.cursor.com`) for enabled providers and surfaces `Degraded` / `Outage` alerts in Overview, provider tabs, bottom bar dots, and HoverCard.
+- **Parallel-Agent Burn Indicator** — Reads Herdr's live `agents()` state to display an `N running` badge on providers currently running active worker tabs so you know immediately when parallel sessions share one quota pool.
+- **Local Token Analytics, Active-Repo Cost, Model Breakdown & Monthly Plan ROI** — Parses local **Claude Code**, **Codex**, and **Antigravity** numeric token logs on-device (never reads prompt text) to display:
+  - Today, 7-day, and Month-to-Date (MTD) token volume, context cache hit %, and API-equivalent USD value.
+  - Optional **Monthly plan / ROI target** (`Off` / `$20` / `$100` / `$200`) in **Profiles** with a live ROI multiplier (`1.6× value`) and progress bar.
+  - **Active-space repo highlight** matching the current Herdr space folder (`This repo (<name>) today: $X.XX · N tok`).
+  - **Top Models (7d)** and **Top Repos (7d)** breakdowns.
+- **One-Click JSON / CSV Export & Copy Summary** — Click **JSON** or **CSV** in the Local ROI card to export a privacy-safe report to `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`, or click **Copy** in the header for a clean plain-text status summary.
 - **Persistent Cross-Tab Side Panel (`Cmd+Shift+U`)** — Docked inside the `main-usage` layout beside your tabs so it stays open across every tab and space until you close it.
-- **Customizable Provider List (`+`) & Refresh Interval** — Only the 4 core subscriptions are shown by default; click **`+`** at the end of the tab strip to enable any of the 8 extra providers (or hide any provider you don't use), and click the header interval pill to cycle `1m` / `5m` / `15m` / `Off`.
+- **Customizable Provider List (`+`) & Refresh Interval** — Click **`+`** at the end of the tab strip to enable any of the 15 providers (or hide any you don't use), and click the header interval pill to cycle `1m` / `5m` / `15m` / `Off`.
 - **Multi-Account & Multi-Machine Support** — Compare all connected Herdr machines (`all` mode in the header) and/or configure multiple local profiles (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST`, `LMSTUDIO_HOST`).
-- **In-Panel Profile Manager & Alert Settings** — Click **Profiles** in the header to toggle visible providers, choose bottom-bar density, configure alert thresholds, toggle alert sounds, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
+- **In-Panel Profile Manager & Settings** — Click **Profiles** in the header to toggle visible providers, choose bottom-bar style & window lane, configure alert thresholds, monthly plan ROI targets, sound alerts, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
 - **One-Click Account Launch** — Click **Launch** on any account card (or switch suggestion) to open a new Herdr tab running that agent with its profile environment already exported.
-- **24-Hour Quota Timeline Sparkline & Daily Burn** — Persists rolling snapshots across restarts in `localStorage` and renders a native 24-bar hourly timeline plus `Today -X%` burn total inside every provider and account card.
-- **Window Pacing Markers** — Every rolling quota bar (`5h`, `24h`, `7d`, `30d`) renders a vertical expected-remaining pace tick and status (`On pace`, `Fast pace (-X%)`, or `+X% headroom`) comparing quota left against time remaining in the window.
-- **Local Token, Cache Hit % & Subscription ROI** — Parses local Claude Code and Codex session `.jsonl` counters on-device (never reads prompts) to display Today & 7-day token volume, context cache efficiency (`% cache hit`), API-equivalent USD value, and top projects.
-- **One-Click Copy Summary** — Click **Copy** in the panel header to copy a clean, privacy-safe plain-text status summary of your quotas and local ROI to the clipboard.
+- **24-Hour Quota Timeline Sparkline, Daily Burn & Window Pacing Markers** — Persists rolling snapshots across restarts in `localStorage`, renders a 24-bar hourly timeline plus `Today -X%` burn total, and draws an expected-remaining pace tick on every rolling window bar (`5h`, `24h`, `7d`, `30d`).
 
 ## Installation (on the machine running Herdr.app)
 
@@ -61,6 +68,18 @@ Already cloned? Pull updates and apply layout changes:
 cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-keybind --with-bar
 ```
 
+### Uninstall
+
+```sh
+~/Development/ai-usage-monitor/scripts/uninstall.sh --all
+```
+
+Flags for `scripts/uninstall.sh`:
+- *(no flags)* — Unlinks `~/.config/herdr-app/mods/ai-usage-monitor` (preserves your keybinds, layouts, and `ai-usage-accounts.json`).
+- `--remove-keybind` — Also removes the `ai-usage-panel` / `ai-usage-monitor` binding from `~/.config/herdr-app/keys.json`.
+- `--remove-layout` — Also removes `~/.config/herdr-app/layouts/main-usage.json` and resets `settings.json` back to `main` if active.
+- `--all` — Runs all of the above (keeps `~/.config/herdr-app/ai-usage-accounts.json` intact in case you reinstall later).
+
 ## Usage in Herdr
 
 - **Bottom Bar Glimpse** — Always visible on the bottom-right of `main-usage` when at least one provider is available on the active space's machine. Hover for the compact read-only breakdown and host health.
@@ -68,10 +87,10 @@ cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-key
 - **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, or New Tab.
 - **Inside the panel**:
   - `0` — **All** overview dashboard
-  - `1`–`7` — Switch between Antigravity, Claude, Grok, Codex, Copilot, OpenRouter, and Ollama
-  - `r` — Refresh active tab (all accounts)
+  - `1`–`9` — Switch between visible provider tabs
+  - `r` — Refresh active tab (bypasses 429 backoff for manual retry)
   - `Shift+R` — Reload `ai-usage-accounts.json` and refresh all providers
-  - `Esc` — Close Profiles view, side panel, or floating window
+  - `Esc` — Close provider picker, Profiles view, side panel, or floating window
 
 ## Multi-Account Configuration
 
@@ -89,7 +108,7 @@ cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-key
 ```
 
 - `machine`: `"local"` (or omit), a remote Herdr machine name, or `"*"` for every machine.
-- `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `OLLAMA_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok). Arbitrary `"env": { ... }` overrides are also supported.
+- `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST` / `LMSTUDIO_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok). Arbitrary `"env": { ... }` overrides are also supported.
 
 ## Repository Layout (`herdr.dev/mods` compatible)
 
@@ -102,11 +121,13 @@ ai-usage-monitor/
 ├── mods/
 │   └── ai-usage-monitor/
 │       ├── mod.json                 # Mod metadata, focusable, kept overlay, palette actions
-│       ├── main.js                  # Native GPUI view (All overview, provider tabs, Profiles UI, bar HoverCard)
-│       ├── format.js                # Formatting, burn-rate ETA, 24h sparkline & switch-suggestion helpers
+│       ├── main.js                  # AIUsageMonitor controller, shared state, polling, 429 backoff
+│       ├── format.js                # Formatting, burn-rate ETA, pacing, sparkline & switch suggestions
 │       ├── icons/                   # Tinted SVG icons
-│       └── providers/               # antigravity, claude, grok, codex, copilot, openrouter, ollama,
-│                                    # accounts, machineHealth, runtime
+│       ├── ui/                      # Modular GPUI views: components, bar, overview, providerView, settings
+│       └── providers/               # 15 provider fetchers + accounts, machineHealth, localTokens,
+│                                    # statusPage, exportReport, runtime
 └── scripts/
-    └── install.sh                   # Symlinks mod, configures keybind, bottom bar & cross-tab panel
+    ├── install.sh                   # Symlinks mod, configures keybind, bottom bar & cross-tab panel
+    └── uninstall.sh                 # Cleanly unlinks mod and optionally removes keybind & layout
 ```

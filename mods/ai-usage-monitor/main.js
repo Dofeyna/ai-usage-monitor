@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, HoverCard, Input, InputState } from "gpui-base";
+import { v_flex, h_flex, InputState } from "gpui-base";
 import {
   exec,
   home,
@@ -10,13 +10,13 @@ import {
   spaces,
   machines,
   panes,
+  agents,
   focused,
   layout,
   playSound,
   theme,
   props,
   run,
-  openOverlay,
   closeOverlay,
   shared,
   setShared,
@@ -27,33 +27,39 @@ import {
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
 import { fetchLocalTokens } from "./providers/localTokens.js";
+import { fetchProviderIncidents } from "./providers/statusPage.js";
+import {
+  buildJsonReport,
+  buildCsvReport,
+  exportReportFile,
+} from "./providers/exportReport.js";
 import {
   ACCOUNTS_FILENAME,
   accountCacheKey,
   loadAccountsConfig,
   saveAccountsConfig,
   resolveProviderEntries,
-  formatEntryTitle,
   buildLaunchArgv,
 } from "./providers/accounts.js";
 import {
   clampFraction,
-  formatPercent,
   formatDuration,
-  formatResetClock,
   formatRelativeAge,
-  formatAccountSummary,
-  formatAccountTag,
-  formatCreditsTag,
   formatTokensCompact,
-  estimateBurnEta,
-  buildSparkline,
-  computeDailyBurn,
-  computeWindowPace,
-  findSwitchSuggestion,
   healthColor,
-  windowLabel,
 } from "./format.js";
+import { compactBucketLine, selectWindowMetric } from "./ui/components.js";
+import { renderBarView } from "./ui/bar.js";
+import { renderOverviewView } from "./ui/overview.js";
+import { renderProviderView } from "./ui/providerView.js";
+import {
+  ALERT_THRESHOLDS,
+  BAR_DENSITIES,
+  BAR_WINDOWS,
+  MONTHLY_BUDGET_PRESETS,
+  renderProviderPicker,
+  renderSettingsView,
+} from "./ui/settings.js";
 
 const SHARED_SNAPSHOTS_KEY = "ai-usage-monitor.snapshots.v4";
 const SHARED_PREFS_KEY = "ai-usage-monitor.prefs.v4";
@@ -64,10 +70,13 @@ const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
 const SHARED_TOKENS_KEY = "ai-usage-monitor.tokens.v1";
 const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
 const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
+const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
+const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
+
 const CLOCK_TICK_MS = 60 * 1000;
-const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
-const BAR_DENSITIES = ["minimal", "compact", "detailed"];
+const BACKOFF_STEPS_MIN = [5, 10, 20, 30];
+const VALID_BAR_WINDOWS = new Set(BAR_WINDOWS.map((w) => w.id));
 const DEFAULT_ENABLED_PROVIDERS = PROVIDERS.filter((p) => !p.optional).map((p) => p.id);
 
 function findLayoutNode(node, id) {
@@ -122,27 +131,28 @@ function writeLocalHistory(map) {
   }
 }
 
-function summarizeMulti(snaps) {
+function summarizeMulti(snaps, barWindow = "min") {
   let minFrac = 1;
   let maxFrac = 0;
   let soonestReset = null;
-  for (const s of snaps) {
-    const f = clampFraction(s.lowestRemaining);
+  const metrics = snaps.map((s) => selectWindowMetric(s, barWindow));
+  for (const m of metrics) {
+    const f = clampFraction(m.frac);
     if (f < minFrac) minFrac = f;
     if (f > maxFrac) maxFrac = f;
-    if (s.nextResetMs && (soonestReset === null || s.nextResetMs < soonestReset)) {
-      soonestReset = s.nextResetMs;
+    if (m.resetMs && (soonestReset === null || m.resetMs < soonestReset)) {
+      soonestReset = m.resetMs;
     }
   }
   const minPct = Math.round(minFrac * 100);
   const maxPct = Math.round(maxFrac * 100);
   let text;
-  if (snaps.length <= 1) {
-    text = snaps[0] ? snaps[0].summary : "—";
+  if (metrics.length <= 1) {
+    text = metrics[0] ? metrics[0].summary : "—";
   } else if (maxPct - minPct >= 10) {
     text = `${minPct}–${maxPct}%`;
   } else {
-    text = `${maxPct}%×${snaps.length}`;
+    text = `${maxPct}%×${metrics.length}`;
   }
   return { minFrac, maxFrac, soonestReset, text };
 }
@@ -163,6 +173,22 @@ function buildCheckFixtures(now) {
         enabled: true,
       },
     ],
+    incidents: {
+      claude: {
+        indicator: "minor",
+        description: "Elevated API latency (sample check fixture)",
+        fetchedAt: now,
+      },
+    },
+    backoffs: {
+      [claudeWorkKey]: {
+        untilMs: now + 8 * 60 * 1000,
+        attempts: 1,
+        retryAfterSec: 480,
+      },
+    },
+    runningAgents: { claude: 2 },
+    activeSpaceProject: "app",
     history: {
       [claudeDefKey]: [
         { at: now - 12 * hr, rem: 1.0, resetMs: now + 2 * hr },
@@ -307,19 +333,31 @@ function buildCheckFixtures(now) {
         fetchedAt: now,
         today: { tokens: 12400000, cacheHitPct: 96, costUsd: 18.4, turns: 142 },
         week: { tokens: 48200000, cacheHitPct: 95, costUsd: 74.2, turns: 510 },
+        month: { tokens: 126500000, cacheHitPct: 95, costUsd: 162.8, turns: 1380 },
         byProvider: {
           claude: {
             today: { tokens: 9800000, cacheHitPct: 97, costUsd: 16.5, turns: 102 },
             week: { tokens: 38000000, cacheHitPct: 96, costUsd: 66.1, turns: 390 },
+            month: { tokens: 98000000, cacheHitPct: 96, costUsd: 141.0, turns: 990 },
           },
           codex: {
             today: { tokens: 2600000, cacheHitPct: 92, costUsd: 1.9, turns: 40 },
             week: { tokens: 10200000, cacheHitPct: 91, costUsd: 8.1, turns: 120 },
+            month: { tokens: 28500000, cacheHitPct: 91, costUsd: 21.8, turns: 390 },
           },
         },
         topProjects: [
-          { name: "app", costUsd: 42.3, tokens: 25000000 },
-          { name: "dotfiles", costUsd: 19.8, tokens: 14000000 },
+          { name: "app", todayUsd: 12.4, todayTokens: 8200000, todayCachePct: 96, costUsd: 42.3, tokens: 25000000 },
+          { name: "dotfiles", todayUsd: 6.0, todayTokens: 4200000, todayCachePct: 95, costUsd: 19.8, tokens: 14000000 },
+        ],
+        byProject: {
+          app: { name: "app", todayUsd: 12.4, todayTokens: 8200000, todayCachePct: 96, costUsd: 42.3, tokens: 25000000 },
+          dotfiles: { name: "dotfiles", todayUsd: 6.0, todayTokens: 4200000, todayCachePct: 95, costUsd: 19.8, tokens: 14000000 },
+        },
+        topModels: [
+          { model: "claude-sonnet-4-6", provider: "claude", costUsd: 49.4, tokens: 28400000 },
+          { model: "claude-opus-4-6", provider: "claude", costUsd: 16.7, tokens: 9600000 },
+          { model: "gpt-5.4-codex", provider: "codex", costUsd: 8.1, tokens: 10200000 },
         ],
       },
     },
@@ -350,14 +388,17 @@ export default class AIUsageMonitor extends View {
     this.profileStatusMsg = null;
     this.profileErrorMsg = null;
     this.savingProfile = false;
+    this.exportStatusMsg = null;
     this.profileLabelInput = InputState.new({ placeholder: "Label (e.g. Work, Personal)" });
     this.profileDirInput = InputState.new({ placeholder: "Config dir (e.g. ~/.claude-work)" });
     this.loading = {};
     this.loadingHealth = {};
     this.loadingTokens = {};
+    this.loadingIncidents = false;
     this.lastPollAt = {};
     this.lastHealthPollAt = {};
     this.lastTokensPollAt = {};
+    this.lastIncidentsPollAt = 0;
     this.copiedUntil = 0;
     this.lastScopeKey = this.scopeKey();
     this.lastBarHidden = null;
@@ -442,6 +483,14 @@ export default class AIUsageMonitor extends View {
           ? 0
           : 5;
     const barDensity = BAR_DENSITIES.includes(raw.barDensity) ? raw.barDensity : "compact";
+    const barWindow = VALID_BAR_WINDOWS.has(raw.barWindow) ? raw.barWindow : "min";
+    const monthlyBudgetUsd =
+      typeof raw.monthlyBudgetUsd === "number" &&
+      MONTHLY_BUDGET_PRESETS.includes(raw.monthlyBudgetUsd)
+        ? raw.monthlyBudgetUsd
+        : this.checkFixtures
+          ? 100
+          : 0;
     const validIds = new Set(PROVIDERS.map((p) => p.id));
     const enabledProviders = Array.isArray(raw.enabledProviders)
       ? raw.enabledProviders.filter((id) => validIds.has(id))
@@ -452,8 +501,10 @@ export default class AIUsageMonitor extends View {
       autoRefresh: refreshIntervalMin > 0,
       refreshIntervalMin,
       barDensity,
+      barWindow,
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
+      monthlyBudgetUsd,
       enabledProviders,
     };
   }
@@ -465,7 +516,6 @@ export default class AIUsageMonitor extends View {
 
   visibleProviders() {
     const enabled = new Set(this.readPrefs().enabledProviders);
-    // Any provider with an explicit enabled custom profile is always visible.
     for (const acc of this.readCustomAccounts()) {
       if (acc.enabled !== false) enabled.add(acc.provider);
     }
@@ -476,11 +526,9 @@ export default class AIUsageMonitor extends View {
     const prefs = this.readPrefs();
     const set = new Set(prefs.enabledProviders);
     const turningOn = !set.has(id);
-    if (turningOn) {
-      set.add(id);
-    } else {
-      set.delete(id);
-    }
+    if (turningOn) set.add(id);
+    else set.delete(id);
+
     const nextList = PROVIDERS.map((p) => p.id).filter((pid) => set.has(pid));
     const patch = { enabledProviders: nextList };
     if (!turningOn && this.selectedId === id) {
@@ -490,6 +538,7 @@ export default class AIUsageMonitor extends View {
     this.updatePrefs(patch);
     if (turningOn) {
       this.refreshProvider(id, cx, false);
+      this.refreshIncidents(cx, true);
     }
     this.syncBarLayout();
     cx.notify();
@@ -597,7 +646,6 @@ export default class AIUsageMonitor extends View {
     this.profileLabelInput.set_value("");
     this.profileDirInput.set_value("");
 
-    // Ensure the provider is enabled in the visible tab list when adding a profile for it.
     const enabled = new Set(this.readPrefs().enabledProviders);
     if (!enabled.has(provider)) {
       enabled.add(provider);
@@ -704,7 +752,6 @@ export default class AIUsageMonitor extends View {
     const now = snapshot.fetchedAt || Date.now();
     const rem = clampFraction(snapshot.lowestRemaining);
     const last = list[list.length - 1];
-    // Record on first reading, >=0.5% change, or >=15 min elapsed (keeps 24h timeline smooth).
     if (!last || Math.abs(last.rem - rem) >= 0.005 || now - last.at >= 15 * 60 * 1000) {
       list.push({ at: now, rem, resetMs: snapshot.nextResetMs || null });
       const trimmed = list.filter((pt) => now - pt.at <= 26 * 3600 * 1000).slice(-96);
@@ -734,6 +781,24 @@ export default class AIUsageMonitor extends View {
     const mKey = machine || "local";
     const prev = readSharedObject(SHARED_TOKENS_KEY, {});
     setShared(SHARED_TOKENS_KEY, { ...prev, [mKey]: data });
+  }
+
+  readIncidentsMap() {
+    if (this.checkFixtures) return this.checkFixtures.incidents || {};
+    return readSharedObject(SHARED_INCIDENTS_KEY, {});
+  }
+
+  readBackoffs() {
+    if (this.checkFixtures) return this.checkFixtures.backoffs || {};
+    return readSharedObject(SHARED_BACKOFF_KEY, {});
+  }
+
+  writeBackoff(key, entry) {
+    const prev = readSharedObject(SHARED_BACKOFF_KEY, {});
+    const next = { ...prev };
+    if (entry) next[key] = entry;
+    else delete next[key];
+    setShared(SHARED_BACKOFF_KEY, next);
   }
 
   readErrors() {
@@ -786,7 +851,7 @@ export default class AIUsageMonitor extends View {
   }
 
   // ---------------------------------------------------------------------------
-  // Machine & Account Scope Resolution
+  // Machine, Account, Space & Active Agent Scope Resolution
   // ---------------------------------------------------------------------------
 
   availableMachines() {
@@ -817,14 +882,26 @@ export default class AIUsageMonitor extends View {
     return null;
   }
 
+  activeSpaceProjectName() {
+    if (this.checkFixtures) return this.checkFixtures.activeSpaceProject || null;
+    try {
+      const activeSpace = (spaces() || []).find((s) => s.active);
+      const folder = (activeSpace?.folder || "").replace(/\/+$/, "");
+      if (!folder) return null;
+      const h = (home() || "").replace(/\/+$/, "");
+      if (h && folder === h) return "~";
+      return folder.split("/").pop() || null;
+    } catch {
+      return null;
+    }
+  }
+
   targetMachines() {
     if (this.isBarMode()) {
       return [this.activeSpaceMachine()];
     }
     const mode = this.machineMode();
-    if (mode === "all") {
-      return [null, ...this.availableMachines()];
-    }
+    if (mode === "all") return [null, ...this.availableMachines()];
     if (mode === "local") return [null];
     if (mode && mode !== "auto") return [mode];
     const active = this.activeSpaceMachine();
@@ -876,9 +953,29 @@ export default class AIUsageMonitor extends View {
     return items;
   }
 
-  // ---------------------------------------------------------------------------
-  // Active Agent, Launch & Dynamic Bottom Bar Sizing
-  // ---------------------------------------------------------------------------
+  summarizeSnapshots(snaps) {
+    return summarizeMulti(snaps, "min");
+  }
+
+  runningAgentsByProvider() {
+    if (this.checkFixtures) return this.checkFixtures.runningAgents || {};
+    const counts = {};
+    try {
+      const list = agents() || [];
+      for (const a of list) {
+        if (a?.status !== "working") continue;
+        const pid =
+          matchProviderFromText(a.app) ||
+          matchProviderFromText(a.program?.key) ||
+          matchProviderFromText(a.program?.name) ||
+          matchProviderFromText(a.title);
+        if (pid) counts[pid] = (counts[pid] || 0) + 1;
+      }
+    } catch {
+      // Safe fallback when agents() is unavailable.
+    }
+    return counts;
+  }
 
   activeAgentProviderId() {
     try {
@@ -927,6 +1024,7 @@ export default class AIUsageMonitor extends View {
   }
 
   barProviderGroups(machine, snapshots) {
+    const barWindow = this.readPrefs().barWindow;
     const groups = [];
     for (const p of this.visibleProviders()) {
       const entries = this.entriesForProvider(p.id, [machine]);
@@ -936,7 +1034,14 @@ export default class AIUsageMonitor extends View {
         if (snap) live.push({ entry, snap });
       }
       if (live.length > 0) {
-        groups.push({ provider: p, live, summary: summarizeMulti(live.map((x) => x.snap)) });
+        groups.push({
+          provider: p,
+          live,
+          summary: summarizeMulti(
+            live.map((x) => x.snap),
+            barWindow,
+          ),
+        });
       }
     }
     return groups;
@@ -1006,7 +1111,7 @@ export default class AIUsageMonitor extends View {
   }
 
   // ---------------------------------------------------------------------------
-  // Refresh / Fetch Orchestration
+  // Refresh / Fetch Orchestration (with 429 Backoff & Statuspage Incidents)
   // ---------------------------------------------------------------------------
 
   selectTab(id, cx) {
@@ -1040,34 +1145,39 @@ export default class AIUsageMonitor extends View {
       this.refreshHealth(cx, force, m);
       this.refreshLocalTokens(cx, force, m);
     }
+    this.refreshIncidents(cx, force);
   }
 
   refreshProvider(id, cx, force = true, machinesList = this.targetMachines()) {
     const provider = getProvider(id);
     if (!provider || !provider.implemented) return;
     const snaps = this.readSnapshots();
+    const backoffs = this.readBackoffs();
     const entries = this.entriesForProvider(id, machinesList);
     const now = Date.now();
     const pollMs = this.pollIntervalMs();
 
     for (const entry of entries) {
       if (this.loading[entry.key]) continue;
+      const bo = backoffs[entry.key];
+      if (!force && bo && bo.untilMs > now) continue;
       const snap = snaps[entry.key];
       const last = Math.max(this.lastPollAt[entry.key] || 0, snap?.fetchedAt || 0);
       const polledRecently = last > 0 && now - last < pollMs;
       if (force || !polledRecently) {
-        this.refreshEntry(entry, cx);
+        this.refreshEntry(entry, cx, force);
       }
     }
   }
 
-  refreshEntry(entry, cx) {
+  refreshEntry(entry, cx, force = false) {
     const provider = getProvider(entry.providerId);
     if (!provider || !provider.implemented || this.loading[entry.key]) return;
 
     this.loading[entry.key] = true;
     this.lastPollAt[entry.key] = Date.now();
     this.writeError(entry.key, null);
+    if (force) this.writeBackoff(entry.key, null);
     cx.notify();
 
     cx.spawn(async (cx) => {
@@ -1084,17 +1194,40 @@ export default class AIUsageMonitor extends View {
         this.writeSnapshot(entry.key, snapshot);
         this.recordHistory(entry.key, snapshot);
         this.maybeAlertLowQuota(entry.key, prevSnap, snapshot);
+        this.writeBackoff(entry.key, null);
         this.writeError(entry.key, null);
       } catch (err) {
         const msg = err?.message || String(err);
-        if (
-          /not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in|not enabled|not running|not configured/i.test(
-            msg,
-          )
-        ) {
-          this.deleteSnapshot(entry.key);
+        const isRateLimited =
+          Boolean(err?.rateLimited) ||
+          /\b429\b|rate.?limit|too many requests|at capacity/i.test(msg);
+
+        if (isRateLimited) {
+          const prevBo = this.readBackoffs()[entry.key];
+          const attempts = (prevBo?.attempts || 0) + 1;
+          const stepMin = BACKOFF_STEPS_MIN[Math.min(attempts - 1, BACKOFF_STEPS_MIN.length - 1)];
+          const waitSec =
+            typeof err?.retryAfterSec === "number" && err.retryAfterSec > 0
+              ? Math.min(3600, Math.max(60, Math.ceil(err.retryAfterSec)))
+              : stepMin * 60;
+          this.writeBackoff(entry.key, {
+            untilMs: Date.now() + waitSec * 1000,
+            attempts,
+            retryAfterSec: waitSec,
+          });
+          // Keep cached snapshot visible during backoff; don't flash a red error banner.
+          this.writeError(entry.key, null);
+        } else {
+          this.writeBackoff(entry.key, null);
+          if (
+            /not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in|not enabled|not running|not configured/i.test(
+              msg,
+            )
+          ) {
+            this.deleteSnapshot(entry.key);
+          }
+          this.writeError(entry.key, msg);
         }
-        this.writeError(entry.key, msg);
       } finally {
         this.loading[entry.key] = false;
         this.syncBarLayout();
@@ -1149,6 +1282,118 @@ export default class AIUsageMonitor extends View {
     });
   }
 
+  refreshIncidents(cx, force = false) {
+    if (this.loadingIncidents) return;
+    const now = Date.now();
+    const minGap = Math.max(this.pollIntervalMs(), 5 * 60 * 1000);
+    if (!force && this.lastIncidentsPollAt > 0 && now - this.lastIncidentsPollAt < minGap) return;
+
+    const providerIds = this.visibleProviders().map((p) => p.id);
+    if (providerIds.length === 0) return;
+
+    this.loadingIncidents = true;
+    this.lastIncidentsPollAt = now;
+    cx.spawn(async (cx) => {
+      try {
+        const next = await fetchProviderIncidents({ exec, providerIds });
+        if (next && Object.keys(next).length > 0) {
+          const prev = readSharedObject(SHARED_INCIDENTS_KEY, {});
+          setShared(SHARED_INCIDENTS_KEY, { ...prev, ...next });
+        }
+      } catch {
+        // Public status feeds are best-effort.
+      } finally {
+        this.loadingIncidents = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Aggregation, Copy Summary & Local JSON/CSV Export
+  // ---------------------------------------------------------------------------
+
+  aggregateLocalTokens(machinesList) {
+    const map = this.readTokensMap();
+    const today = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
+    const week = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
+    const month = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
+    const projMap = new Map();
+    const modelMap = new Map();
+    let count = 0;
+
+    for (const m of machinesList) {
+      const d = map[m || "local"];
+      if (!d || (!d.today?.tokens && !d.week?.tokens && !d.month?.tokens)) continue;
+      count++;
+      for (const [src, dst] of [
+        [d.today, today],
+        [d.week, week],
+        [d.month, month],
+      ]) {
+        if (!src) continue;
+        dst.tokens += src.tokens || 0;
+        dst.costUsd += src.costUsd || 0;
+        dst.cacheWeighted += (src.tokens || 0) * (src.cacheHitPct || 0);
+        dst.turns += src.turns || 0;
+      }
+
+      const rawByProj = d.byProject && typeof d.byProject === "object" ? Object.values(d.byProject) : d.topProjects || [];
+      for (const p of rawByProj) {
+        if (!p?.name) continue;
+        const key = p.name.toLowerCase();
+        const prev = projMap.get(key) || {
+          name: p.name,
+          todayUsd: 0,
+          todayTokens: 0,
+          costUsd: 0,
+          tokens: 0,
+        };
+        prev.todayUsd += p.todayUsd || 0;
+        prev.todayTokens += p.todayTokens || 0;
+        prev.costUsd += p.costUsd || 0;
+        prev.tokens += p.tokens || 0;
+        projMap.set(key, prev);
+      }
+
+      for (const tm of d.topModels || []) {
+        if (!tm?.model) continue;
+        const key = `${tm.provider || ""}:${tm.model}`;
+        const prev = modelMap.get(key) || {
+          model: tm.model,
+          provider: tm.provider || "",
+          costUsd: 0,
+          tokens: 0,
+        };
+        prev.costUsd += tm.costUsd || 0;
+        prev.tokens += tm.tokens || 0;
+        modelMap.set(key, prev);
+      }
+    }
+    if (count === 0) return null;
+
+    const byProject = {};
+    for (const [k, v] of projMap.entries()) byProject[k] = v;
+
+    return {
+      today: {
+        ...today,
+        cacheHitPct: today.tokens > 0 ? Math.round(today.cacheWeighted / today.tokens) : 0,
+      },
+      week: {
+        ...week,
+        cacheHitPct: week.tokens > 0 ? Math.round(week.cacheWeighted / week.tokens) : 0,
+      },
+      month: {
+        ...month,
+        cacheHitPct: month.tokens > 0 ? Math.round(month.cacheWeighted / month.tokens) : 0,
+      },
+      byProject,
+      topProjects: [...projMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 4),
+      topModels: [...modelMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 4),
+    };
+  }
+
   copySummary(cx) {
     const machinesList = this.targetMachines();
     const snapshots = this.readSnapshots();
@@ -1160,13 +1405,13 @@ export default class AIUsageMonitor extends View {
         snap.nextResetMs && snap.nextResetMs > this.now
           ? ` · resets in ${formatDuration(snap.nextResetMs - this.now)}`
           : "";
-      const buckets = this.compactBucketLine(snap);
+      const buckets = compactBucketLine(snap);
       lines.push(`- ${provider.shortName}${label}: ${snap.summary}${buckets ? ` [${buckets}]` : ""}${reset}`);
     }
     const tokSummary = this.aggregateLocalTokens(machinesList);
     if (tokSummary && tokSummary.week.tokens > 0) {
       lines.push(
-        `Local ROI: $${tokSummary.today.costUsd.toFixed(2)} today (${formatTokensCompact(tokSummary.today.tokens)} tok, ${tokSummary.today.cacheHitPct}% cache) · $${tokSummary.week.costUsd.toFixed(2)} / 7d`,
+        `Local ROI: $${tokSummary.today.costUsd.toFixed(2)} today (${formatTokensCompact(tokSummary.today.tokens)} tok, ${tokSummary.today.cacheHitPct}% cache) · $${tokSummary.week.costUsd.toFixed(2)} / 7d · MTD $${tokSummary.month.costUsd.toFixed(2)}`,
       );
     }
     const text = lines.join("\n");
@@ -1187,48 +1432,30 @@ export default class AIUsageMonitor extends View {
     });
   }
 
-  aggregateLocalTokens(machinesList) {
-    const map = this.readTokensMap();
-    const today = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
-    const week = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
-    const projMap = new Map();
-    let count = 0;
+  exportReport(format, cx) {
+    const machinesList = this.targetMachines();
+    const snapshots = this.readSnapshots();
+    const liveItems = this.allLiveItems(machinesList, snapshots);
+    const localTokens = this.aggregateLocalTokens(machinesList);
+    const incidents = this.readIncidentsMap();
+    const content =
+      format === "csv"
+        ? buildCsvReport({ liveItems, localTokens, now: this.now })
+        : buildJsonReport({ liveItems, localTokens, incidents, now: this.now });
 
-    for (const m of machinesList) {
-      const d = map[m || "local"];
-      if (!d || (!d.today?.tokens && !d.week?.tokens)) continue;
-      count++;
-      if (d.today) {
-        today.tokens += d.today.tokens || 0;
-        today.costUsd += d.today.costUsd || 0;
-        today.cacheWeighted += (d.today.tokens || 0) * (d.today.cacheHitPct || 0);
-        today.turns += d.today.turns || 0;
+    cx.spawn(async (cx) => {
+      try {
+        const savedPath = await exportReportFile(exec, home(), format, content, this.now);
+        this.exportStatusMsg = `Saved ${savedPath}`;
+        cx.notify();
+        await cx.sleep(4000);
+        this.exportStatusMsg = null;
+        cx.notify();
+      } catch (err) {
+        this.exportStatusMsg = `Export failed: ${err?.message || String(err)}`;
+        cx.notify();
       }
-      if (d.week) {
-        week.tokens += d.week.tokens || 0;
-        week.costUsd += d.week.costUsd || 0;
-        week.cacheWeighted += (d.week.tokens || 0) * (d.week.cacheHitPct || 0);
-        week.turns += d.week.turns || 0;
-      }
-      for (const p of d.topProjects || []) {
-        const prev = projMap.get(p.name) || { name: p.name, costUsd: 0, tokens: 0 };
-        prev.costUsd += p.costUsd || 0;
-        prev.tokens += p.tokens || 0;
-        projMap.set(p.name, prev);
-      }
-    }
-    if (count === 0) return null;
-    return {
-      today: {
-        ...today,
-        cacheHitPct: today.tokens > 0 ? Math.round(today.cacheWeighted / today.tokens) : 0,
-      },
-      week: {
-        ...week,
-        cacheHitPct: week.tokens > 0 ? Math.round(week.cacheWeighted / week.tokens) : 0,
-      },
-      topProjects: [...projMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 3),
-    };
+    });
   }
 
   openSplitPane(providerId) {
@@ -1260,7 +1487,6 @@ export default class AIUsageMonitor extends View {
         return;
       }
     }
-    // Don't hijack typing when Profile Manager inputs are open.
     if (this.showSettings) return;
 
     if (e.key === "r" && e.modifiers?.shift && !e.modifiers?.cmd && !e.modifiers?.ctrl) {
@@ -1285,406 +1511,7 @@ export default class AIUsageMonitor extends View {
   }
 
   // ---------------------------------------------------------------------------
-  // Shared Formatting & Sparkline Component
-  // ---------------------------------------------------------------------------
-
-  compactBucketLine(snap) {
-    if (!snap || !Array.isArray(snap.groups)) return "";
-    const parts = [];
-    for (const g of snap.groups) {
-      for (const b of g.buckets || []) {
-        const tag =
-          b.window === "5h"
-            ? "5h"
-            : b.window === "weekly"
-              ? "7d"
-              : b.window === "daily"
-                ? "24h"
-                : b.window === "monthly"
-                  ? "30d"
-                  : b.window === "plan"
-                    ? "Plan"
-                    : b.window;
-        parts.push(`${tag} ${formatPercent(b.remainingFraction)}`);
-        if (parts.length >= 3) break;
-      }
-      if (parts.length >= 3) break;
-    }
-    return parts.join(" · ");
-  }
-
-  formatHealthLine(health) {
-    if (!health) return "";
-    const parts = [];
-    if (health.cpu && typeof health.cpu.pct === "number") {
-      parts.push(`CPU ${health.cpu.pct}%`);
-    }
-    if (health.mem && typeof health.mem.pct === "number") {
-      const gb =
-        health.mem.usedGb && health.mem.totalGb
-          ? ` (${health.mem.usedGb}/${Math.round(health.mem.totalGb)}G)`
-          : "";
-      parts.push(`RAM ${health.mem.pct}%${gb}`);
-    }
-    if (health.tailscale?.ip) {
-      parts.push(`TS ${health.tailscale.ip}`);
-    }
-    return parts.join(" · ");
-  }
-
-  renderSparkline(t, idPrefix, history, currentFrac) {
-    const spark = buildSparkline(history, currentFrac, this.now, 24);
-    const dailyBurn = computeDailyBurn(history, currentFrac, this.now);
-    const barMaxPx = 22;
-    const rightParts = [];
-    if (dailyBurn > 0) rightParts.push(`Today -${dailyBurn}%`);
-    if (spark.hasHistory) rightParts.push(`${spark.minPct}%–${spark.maxPct}%`);
-    const rightText = rightParts.length > 0 ? rightParts.join(" · ") : "Collecting hourly samples";
-
-    return v_flex()
-      .id(`sparkline-${idPrefix}`)
-      .p(8)
-      .gap(5)
-      .rounded(8)
-      .bg(t.background)
-      .border(1)
-      .border_color(t.border)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .text_size(10)
-          .child(div().font_medium().text_color(t.muted).child("24h Quota Timeline"))
-          .child(div().text_color(t.dim).child(rightText)),
-      )
-      .child(
-        h_flex()
-          .w_full()
-          .h(barMaxPx)
-          .gap(2)
-          .items_end()
-          .children(
-            spark.slots.map((slot, i) => {
-              const hPx = slot.hasData
-                ? Math.max(3, Math.round(clampFraction(slot.frac) * barMaxPx))
-                : 2;
-              const col = slot.hasData ? healthColor(t, slot.frac) : t.border;
-              return div()
-                .id(`sp-${idPrefix}-${i}`)
-                .flex_1()
-                .h(hPx)
-                .rounded(2)
-                .bg(col);
-            }),
-          ),
-      )
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .text_size(9.5)
-          .text_color(t.dim)
-          .child("24h ago")
-          .child("now"),
-      );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Compact Bottom Bar Glimpse + Read-Only HoverCard (`props().mode === "bar"`)
-  // ---------------------------------------------------------------------------
-
-  renderHoverAccountRow(t, provider, entry, snap, historyMap, { isActive, showProviderName, indent }) {
-    const frac = clampFraction(snap.lowestRemaining);
-    const barColor = healthColor(t, frac);
-    const accountTag = formatAccountTag(snap.account);
-    const creditsTag = formatCreditsTag(provider.id, snap.credits);
-    const detailLeft = [this.compactBucketLine(snap), creditsTag].filter(Boolean).join(" · ");
-    const detailRight = snap.nextResetMs
-      ? `resets ${formatDuration(snap.nextResetMs - this.now)}`
-      : "fresh";
-    const pace = estimateBurnEta(historyMap[entry.key], frac, snap.nextResetMs, this.now);
-    const title = showProviderName ? provider.shortName : formatEntryTitle(entry, snap, false);
-
-    return v_flex()
-      .id(`hover-row-${entry.key}`)
-      .pl(indent ? 8 : 0)
-      .gap(2)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(6)
-              .items_center()
-              .child(div().size(indent ? 5 : 6).rounded_full().flex_none().bg(barColor))
-              .child(
-                div()
-                  .flex_none()
-                  .text_size(indent ? 11 : 11.5)
-                  .font_medium()
-                  .text_color(t.foreground)
-                  .child(title),
-              )
-              .when(Boolean(isActive), (el) =>
-                el.child(
-                  div()
-                    .flex_none()
-                    .px(4)
-                    .py(1)
-                    .rounded(4)
-                    .bg(t.selected)
-                    .text_size(9.5)
-                    .font_medium()
-                    .text_color(t.accent)
-                    .child("active"),
-                ),
-              )
-              .when(Boolean(accountTag), (el) =>
-                el.child(div().text_size(10).text_color(t.dim).truncate().child(accountTag)),
-              ),
-          )
-          .child(
-            div()
-              .flex_none()
-              .text_size(indent ? 11 : 11.5)
-              .font_semibold()
-              .text_color(barColor)
-              .child(snap.summary),
-          ),
-      )
-      .child(
-        h_flex()
-          .pl(12)
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .text_size(10)
-          .child(div().text_color(t.muted).truncate().child(detailLeft))
-          .child(div().flex_none().text_color(t.dim).child(detailRight)),
-      )
-      .when(Boolean(pace), (el) =>
-        el.child(
-          div()
-            .pl(12)
-            .text_size(9.5)
-            .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
-            .child(pace.label),
-        ),
-      );
-  }
-
-  renderHoverCardContent(t, machine, groups, activeAgentId) {
-    const historyMap = this.readHistory();
-    const health = this.readHealthMap()[machine || "local"] || null;
-    const healthLine = this.formatHealthLine(health);
-
-    let newestAt = 0;
-    for (const g of groups) {
-      for (const { snap } of g.live) {
-        if (snap?.fetchedAt && snap.fetchedAt > newestAt) newestAt = snap.fetchedAt;
-      }
-    }
-    const meta = [machine || "local", newestAt ? formatRelativeAge(newestAt, this.now) : null]
-      .filter(Boolean)
-      .join(" · ");
-
-    return v_flex()
-      .w(316)
-      .px(11)
-      .py(9)
-      .gap(8)
-      .rounded(8)
-      .bg(t.popover)
-      .border(1)
-      .border_color(t.border)
-      .shadow_md()
-      .text_color(t.foreground)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .pb(5)
-          .border_b(1)
-          .border_color(t.border)
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("AI Usage"))
-          .child(div().text_size(10).text_color(t.dim).truncate().child(meta)),
-      )
-      .child(
-        v_flex()
-          .gap(8)
-          .children(
-            groups.map((g) => {
-              const isActive = g.provider.id === activeAgentId;
-              if (g.live.length === 1) {
-                const { entry, snap } = g.live[0];
-                return this.renderHoverAccountRow(t, g.provider, entry, snap, historyMap, {
-                  isActive,
-                  showProviderName: true,
-                  indent: false,
-                });
-              }
-
-              return v_flex()
-                .id(`hover-group-${g.provider.id}`)
-                .gap(5)
-                .child(
-                  h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(6)
-                    .child(
-                      h_flex()
-                        .gap(6)
-                        .items_center()
-                        .child(
-                          div()
-                            .text_size(11.5)
-                            .font_semibold()
-                            .text_color(t.foreground)
-                            .child(g.provider.shortName),
-                        )
-                        .when(isActive, (el) =>
-                          el.child(
-                            div()
-                              .px(4)
-                              .py(1)
-                              .rounded(4)
-                              .bg(t.selected)
-                              .text_size(9.5)
-                              .font_medium()
-                              .text_color(t.accent)
-                              .child("active"),
-                          ),
-                        ),
-                    )
-                    .child(
-                      div()
-                        .text_size(10)
-                        .text_color(t.dim)
-                        .child(`${g.live.length} accounts`),
-                    ),
-                )
-                .children(
-                  g.live.map(({ entry, snap }) =>
-                    this.renderHoverAccountRow(t, g.provider, entry, snap, historyMap, {
-                      isActive: false,
-                      showProviderName: false,
-                      indent: true,
-                    }),
-                  ),
-                );
-            }),
-          ),
-      )
-      .when(Boolean(healthLine), (el) =>
-        el.child(
-          h_flex()
-            .pt(5)
-            .border_t(1)
-            .border_color(t.border)
-            .items_center()
-            .justify_between()
-            .text_size(9.5)
-            .text_color(t.dim)
-            .child(div().truncate().child(healthLine)),
-        ),
-      );
-  }
-
-  renderBar(t, machine, snapshots) {
-    const groups = this.barProviderGroups(machine, snapshots);
-
-    if (groups.length === 0) {
-      return h_flex()
-        .id("ai-usage-bar-root")
-        .size_full()
-        .bg(t.chrome)
-        .border_t(1)
-        .border_color(t.border);
-    }
-
-    const prefs = this.readPrefs();
-    const threshold = prefs.alertThreshold;
-    const density = prefs.barDensity;
-    const activeAgentId = this.activeAgentProviderId();
-    const shownGroups =
-      density === "minimal"
-        ? [this.selectMinimalBarGroup(groups, activeAgentId)].filter(Boolean)
-        : groups;
-
-    const trigger = h_flex()
-      .id("ai-usage-bar-trigger")
-      .h(27)
-      .px(10)
-      .gap(10)
-      .items_center()
-      .justify_end()
-      .children(
-        shownGroups.map((g) => {
-          const bestFrac = g.summary.maxFrac;
-          const allLow = threshold > 0 && bestFrac <= threshold;
-          const isActive = g.provider.id === activeAgentId && density !== "minimal";
-          const dotColor = healthColor(t, bestFrac);
-          const valColor =
-            bestFrac <= 0.4 ? healthColor(t, bestFrac) : isActive ? t.foreground : t.muted;
-          const hasReset = Boolean(g.summary.soonestReset && g.summary.soonestReset > this.now);
-          const inlineReset =
-            hasReset && (density === "detailed" || allLow)
-              ? `· ${formatDuration(g.summary.soonestReset - this.now)}`
-              : "";
-
-          return h_flex()
-            .id(`bar-item-${g.provider.id}`)
-            .gap(4)
-            .items_center()
-            .when(isActive, (el) => el.px(5).h(20).rounded(4).bg(t.selected))
-            .child(div().size(5).rounded_full().flex_none().bg(dotColor))
-            .child(
-              div()
-                .text_size(11)
-                .text_color(isActive ? t.foreground : t.dim)
-                .when(isActive, (el) => el.font_medium())
-                .child(g.provider.code),
-            )
-            .child(
-              div()
-                .text_size(11)
-                .font_medium()
-                .text_color(valColor)
-                .child(g.summary.text),
-            )
-            .when(Boolean(inlineReset), (el) =>
-              el.child(div().text_size(10).text_color(allLow ? dotColor : t.dim).child(inlineReset)),
-            );
-        }),
-      );
-
-    return h_flex()
-      .id("ai-usage-bar-root")
-      .size_full()
-      .items_center()
-      .justify_end()
-      .bg(t.chrome)
-      .border_t(1)
-      .border_l(1)
-      .border_color(t.border)
-      .child(
-        HoverCard.new("ai-usage-bar-hover")
-          .anchor("bottom_right")
-          .open_delay(120)
-          .close_delay(180)
-          .trigger(trigger)
-          .content(this.renderHoverCardContent(t, machine, groups, activeAgentId)),
-      );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Full Pane / Persistent Cross-Tab Side Panel / Floating Window View
+  // Chrome: Header & Provider Tabs
   // ---------------------------------------------------------------------------
 
   renderHeader(t, machinesList, snapshots) {
@@ -1938,6 +1765,7 @@ export default class AIUsageMonitor extends View {
     const visible = this.visibleProviders();
     const allLive = this.allLiveItems(machinesList, snapshots);
     const allActive = !this.showSettings && this.selectedId === "all";
+    const incidents = this.readIncidentsMap();
 
     return h_flex()
       .px(12)
@@ -1980,12 +1808,18 @@ export default class AIUsageMonitor extends View {
           const entries = this.entriesForProvider(p.id, machinesList);
           const liveSnaps = entries.map((e) => snapshots[e.key]).filter(Boolean);
           const isLoad = entries.some((e) => this.loading[e.key]);
-          const sum = liveSnaps.length > 0 ? summarizeMulti(liveSnaps) : null;
-          const dotColor = sum
-            ? healthColor(t, sum.maxFrac)
-            : isLoad
-              ? t.accent
-              : t.dim;
+          const sum = liveSnaps.length > 0 ? summarizeMulti(liveSnaps, "min") : null;
+          const inc = incidents[p.id];
+          const hasInc = Boolean(inc && inc.indicator && inc.indicator !== "none");
+          const dotColor = hasInc
+            ? inc.indicator === "major" || inc.indicator === "critical"
+              ? t.blocked
+              : t.working
+            : sum
+              ? healthColor(t, sum.maxFrac)
+              : isLoad
+                ? t.accent
+                : t.dim;
           const badgeText = sum ? sum.text : isLoad ? "…" : null;
 
           return h_flex()
@@ -2040,1639 +1874,13 @@ export default class AIUsageMonitor extends View {
       );
   }
 
-  renderProviderPicker(t) {
-    const stop = (_e, cx) => cx.stop_propagation();
-    const visibleIds = new Set(this.visibleProviders().map((p) => p.id));
-    const lockedByProfile = new Set(
-      this.readCustomAccounts()
-        .filter((a) => a.enabled !== false)
-        .map((a) => a.provider),
-    );
-
-    return v_flex()
-      .id("provider-picker-bar")
-      .px(12)
-      .py(8)
-      .gap(6)
-      .bg(t.chrome)
-      .border_b(1)
-      .border_color(t.border)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            div()
-              .text_size(10.5)
-              .font_medium()
-              .text_color(t.muted)
-              .child("Show / hide providers"),
-          )
-          .child(
-            div()
-              .id("provider-picker-done")
-              .px(7)
-              .py(2)
-              .rounded(5)
-              .bg(t.raised)
-              .border(1)
-              .border_color(t.border)
-              .text_size(10)
-              .text_color(t.foreground)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_mouse_down("left", stop)
-              .on_click((_e, cx) => {
-                this.showProviderPicker = false;
-                cx.notify();
-              })
-              .child("Done"),
-          ),
-      )
-      .child(
-        h_flex()
-          .gap(5)
-          .flex_wrap()
-          .children(
-            PROVIDERS.map((p) => {
-              const on = visibleIds.has(p.id);
-              const hasProfile = lockedByProfile.has(p.id);
-              return h_flex()
-                .id(`pick-prov-${p.id}`)
-                .h(24)
-                .px(8)
-                .gap(4)
-                .items_center()
-                .rounded(6)
-                .border(1)
-                .border_color(on ? t.accent : t.border)
-                .bg(on ? t.selected : t.surface)
-                .text_size(11)
-                .text_color(on ? t.foreground : t.dim)
-                .cursor_pointer()
-                .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => this.toggleProviderVisibility(p.id, cx))
-                .child(on ? "✓" : "+")
-                .child(p.shortName)
-                .when(hasProfile && on, (el) =>
-                  el.child(div().text_size(9.5).text_color(t.dim).child("(profile)")),
-                );
-            }),
-          ),
-      );
-  }
-
-  renderStatCard(t, id, label, value, sub, valueColor) {
-    return v_flex()
-      .id(id)
-      .flex_1()
-      .min_w(0)
-      .p(10)
-      .gap(3)
-      .rounded(8)
-      .bg(t.surface)
-      .border(1)
-      .border_color(t.border)
-      .child(div().text_size(10).font_medium().text_color(t.dim).truncate().child(label))
-      .child(
-        div()
-          .text_size(17)
-          .font_semibold()
-          .text_color(valueColor || t.foreground)
-          .truncate()
-          .child(value),
-      )
-      .when(Boolean(sub), (el) =>
-        el.child(div().text_size(10).text_color(t.muted).truncate().child(sub)),
-      );
-  }
-
-  renderLaunchButton(t, id, provider, entry, label = "Launch") {
-    const stop = (_e, cx) => cx.stop_propagation();
-    if (!provider?.launchCmd) return null;
-    return div()
-      .id(id)
-      .px(7)
-      .h(22)
-      .flex()
-      .items_center()
-      .rounded(5)
-      .border(1)
-      .border_color(t.border)
-      .bg(t.raised)
-      .text_size(10.5)
-      .text_color(t.foreground)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover).border_color(t.accent))
-      .on_mouse_down("left", stop)
-      .on_click(() => this.launchAccount(provider, entry))
-      .child(label);
-  }
-
-  renderSwitchBanner(t, suggestion, multiMachine) {
-    if (!suggestion) return null;
-    const { low, alternatives } = suggestion;
-    const lowTitle = `${low.provider.shortName}${
-      low.entry.label ? ` ${low.entry.label}` : multiMachine ? ` (${low.entry.machine || "local"})` : ""
-    }`;
-    const resetPart =
-      low.snap.nextResetMs && low.snap.nextResetMs > this.now
-        ? ` · resets in ${formatDuration(low.snap.nextResetMs - this.now)}`
-        : "";
-    const altDesc = alternatives
-      .map((a) => {
-        const name = `${a.provider.shortName}${
-          a.entry.label ? ` ${a.entry.label}` : multiMachine ? ` (${a.entry.machine || "local"})` : ""
-        }`;
-        return `${name} ${a.snap.summary}`;
-      })
-      .join(" · ");
-
-    return v_flex()
-      .id("switch-suggestion")
-      .p(10)
-      .gap(7)
-      .rounded(9)
-      .bg(t.surface)
-      .border(1)
-      .border_color(t.working)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            div()
-              .text_size(11.5)
-              .font_semibold()
-              .text_color(t.working)
-              .truncate()
-              .child(`${lowTitle} at ${low.snap.summary}${resetPart}`),
-          )
-          .child(div().text_size(10).text_color(t.dim).child("Switch suggestion")),
-      )
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(div().text_size(11).text_color(t.muted).truncate().child(`Ready: ${altDesc}`))
-          .child(
-            h_flex()
-              .gap(5)
-              .flex_none()
-              .children(
-                alternatives
-                  .map((a) =>
-                    this.renderLaunchButton(
-                      t,
-                      `switch-launch-${a.entry.key}`,
-                      a.provider,
-                      a.entry,
-                      `Open ${a.entry.label || a.provider.shortName}`,
-                    ),
-                  )
-                  .filter(Boolean),
-              ),
-          ),
-      );
-  }
-
-  // ---------------------------------------------------------------------------
-  // "All" Overview Dashboard Tab
-  // ---------------------------------------------------------------------------
-
-  renderOverviewBody(t, machinesList, snapshots) {
-    const stop = (_e, cx) => cx.stop_propagation();
-    const prefs = this.readPrefs();
-    const multiMachine = machinesList.length > 1;
-    const liveItems = this.allLiveItems(machinesList, snapshots);
-    const historyMap = this.readHistory();
-    const healthMap = this.readHealthMap();
-    const suggestion = findSwitchSuggestion(liveItems, prefs.alertThreshold);
-    const sum = liveItems.length > 0 ? summarizeMulti(liveItems.map((x) => x.snap)) : null;
-
-    const lowestVal = sum ? formatPercent(sum.minFrac) : "—";
-    const lowestCol = sum ? healthColor(t, sum.minFrac) : t.dim;
-    const resetVal = sum?.soonestReset
-      ? formatDuration(sum.soonestReset - this.now)
-      : liveItems.length > 0
-        ? "None"
-        : "—";
-    const resetSub = sum?.soonestReset
-      ? `At ${formatResetClock(sum.soonestReset, this.now)}`
-      : liveItems.length > 0
-        ? "All fresh"
-        : "";
-
-    const healthRows = machinesList
-      .map((m) => ({ host: m || "local", line: this.formatHealthLine(healthMap[m || "local"]) }))
-      .filter((x) => Boolean(x.line));
-    const localTokens = this.aggregateLocalTokens(machinesList);
-
-    return v_flex()
-      .gap(11)
-      .when(Boolean(suggestion), (el) =>
-        el.child(this.renderSwitchBanner(t, suggestion, multiMachine)),
-      )
-      .child(
-        h_flex()
-          .gap(8)
-          .child(
-            this.renderStatCard(
-              t,
-              "ov-active",
-              "LIVE ACCOUNTS",
-              String(liveItems.length),
-              multiMachine ? `Across ${machinesList.length} hosts` : machinesList[0] || "This computer",
-              t.foreground,
-            ),
-          )
-          .child(
-            this.renderStatCard(
-              t,
-              "ov-lowest",
-              "LOWEST QUOTA",
-              lowestVal,
-              sum ? `Best ${formatPercent(sum.maxFrac)}` : "Waiting for sync",
-              lowestCol,
-            ),
-          )
-          .child(
-            this.renderStatCard(
-              t,
-              "ov-reset",
-              "NEXT RESET",
-              resetVal,
-              resetSub,
-              t.foreground,
-            ),
-          ),
-      )
-      .when(liveItems.length === 0, (el) =>
-        el.child(
-          v_flex()
-            .p(16)
-            .gap(6)
-            .items_center()
-            .rounded(10)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.border)
-            .child(
-              div()
-                .text_size(12.5)
-                .font_medium()
-                .text_color(t.foreground)
-                .child("No active providers detected on this host yet"),
-            )
-            .child(
-              div()
-                .text_size(11)
-                .text_color(t.dim)
-                .child("Switch the header machine selector or click a provider tab to inspect errors."),
-            ),
-        ),
-      )
-      .child(
-        v_flex()
-          .gap(8)
-          .children(
-            liveItems.map(({ provider, entry, snap }) => {
-              const frac = clampFraction(snap.lowestRemaining);
-              const pctNum = Math.round(frac * 100);
-              const barColor = healthColor(t, frac);
-              const entryTitle = formatEntryTitle(entry, snap, multiMachine);
-              const showSubTitle = entryTitle !== "Default";
-              const acctTag = formatAccountTag(snap.account);
-              const credTag = formatCreditsTag(provider.id, snap.credits);
-              const leftMeta = [this.compactBucketLine(snap), credTag].filter(Boolean).join(" · ");
-              const rightMeta = snap.nextResetMs
-                ? `resets ${formatDuration(snap.nextResetMs - this.now)}`
-                : "fresh";
-              const pace = estimateBurnEta(historyMap[entry.key], frac, snap.nextResetMs, this.now);
-              const launchBtn = this.renderLaunchButton(
-                t,
-                `ov-launch-${entry.key}`,
-                provider,
-                entry,
-                "Launch",
-              );
-
-              return v_flex()
-                .id(`ov-card-${entry.key}`)
-                .p(10)
-                .gap(6)
-                .rounded(9)
-                .bg(t.surface)
-                .border(1)
-                .border_color(t.border)
-                .hover((s) => s.border_color(t.accent))
-                .cursor_pointer()
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => this.selectTab(provider.id, cx))
-                .child(
-                  h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(8)
-                    .child(
-                      h_flex()
-                        .flex_1()
-                        .min_w(0)
-                        .gap(6)
-                        .items_center()
-                        .child(div().size(7).rounded_full().flex_none().bg(barColor))
-                        .child(
-                          div()
-                            .flex_none()
-                            .text_size(12.5)
-                            .font_semibold()
-                            .text_color(t.foreground)
-                            .child(provider.shortName),
-                        )
-                        .when(showSubTitle, (el) =>
-                          el.child(
-                            div()
-                              .px(5)
-                              .py(1)
-                              .rounded(4)
-                              .bg(t.raised)
-                              .text_size(10)
-                              .text_color(t.muted)
-                              .truncate()
-                              .child(entryTitle),
-                          ),
-                        )
-                        .when(Boolean(acctTag), (el) =>
-                          el.child(div().text_size(10.5).text_color(t.dim).truncate().child(acctTag)),
-                        ),
-                    )
-                    .child(
-                      h_flex()
-                        .gap(6)
-                        .flex_none()
-                        .items_center()
-                        .child(
-                          div()
-                            .text_size(13)
-                            .font_semibold()
-                            .text_color(barColor)
-                            .child(snap.summary),
-                        )
-                        .when(Boolean(launchBtn), (el) => el.child(launchBtn)),
-                    ),
-                )
-                .child(
-                  h_flex()
-                    .w_full()
-                    .h(5)
-                    .rounded_full()
-                    .bg(t.border)
-                    .overflow_hidden()
-                    .when(pctNum > 0, (el) =>
-                      el.child(div().h_full().w(`${pctNum}%`).rounded_full().bg(barColor)),
-                    ),
-                )
-                .child(
-                  h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(8)
-                    .text_size(10.5)
-                    .child(div().text_color(t.muted).truncate().child(leftMeta))
-                    .child(div().flex_none().text_color(t.dim).child(rightMeta)),
-                )
-                .when(Boolean(pace), (el) =>
-                  el.child(
-                    div()
-                      .text_size(10)
-                      .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
-                      .child(pace.label),
-                  ),
-                );
-            }),
-          ),
-      )
-      .when(Boolean(localTokens && localTokens.week.tokens > 0), (el) =>
-        el.child(
-          v_flex()
-            .id("ov-local-roi")
-            .p(10)
-            .gap(6)
-            .rounded(8)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.border)
-            .child(
-              h_flex()
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .child(
-                  div()
-                    .text_size(10)
-                    .font_medium()
-                    .text_color(t.dim)
-                    .child("LOCAL TOKENS & API-EQUIVALENT ROI"),
-                )
-                .child(
-                  div()
-                    .text_size(10)
-                    .text_color(t.done)
-                    .child(`${localTokens.week.cacheHitPct}% cache hit`),
-                ),
-            )
-            .child(
-              h_flex()
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .child(
-                  v_flex()
-                    .gap(1)
-                    .child(
-                      div()
-                        .text_size(13)
-                        .font_semibold()
-                        .text_color(t.foreground)
-                        .child(`$${localTokens.today.costUsd.toFixed(2)} today`),
-                    )
-                    .child(
-                      div()
-                        .text_size(10)
-                        .text_color(t.muted)
-                        .child(
-                          `${formatTokensCompact(localTokens.today.tokens)} tok · ${localTokens.today.turns} turns`,
-                        ),
-                    ),
-                )
-                .child(
-                  v_flex()
-                    .items_end()
-                    .gap(1)
-                    .child(
-                      div()
-                        .text_size(13)
-                        .font_semibold()
-                        .text_color(t.muted)
-                        .child(`$${localTokens.week.costUsd.toFixed(2)} / 7d`),
-                    )
-                    .child(
-                      div()
-                        .text_size(10)
-                        .text_color(t.dim)
-                        .child(`${formatTokensCompact(localTokens.week.tokens)} tok`),
-                    ),
-                ),
-            )
-            .when(localTokens.topProjects.length > 0, (el2) =>
-              el2.child(
-                h_flex()
-                  .pt(5)
-                  .border_t(1)
-                  .border_color(t.border)
-                  .gap(6)
-                  .flex_wrap()
-                  .items_center()
-                  .child(div().text_size(10).text_color(t.dim).child("Top 7d:"))
-                  .children(
-                    localTokens.topProjects.map((proj, i) =>
-                      div()
-                        .id(`roi-proj-${i}`)
-                        .px(6)
-                        .py(1)
-                        .rounded(4)
-                        .bg(t.background)
-                        .border(1)
-                        .border_color(t.border)
-                        .text_size(10)
-                        .text_color(t.muted)
-                        .child(`${proj.name} $${proj.costUsd.toFixed(2)}`),
-                    ),
-                  ),
-              ),
-            ),
-        ),
-      )
-      .when(healthRows.length > 0, (el) =>
-        el.child(
-          v_flex()
-            .p(10)
-            .gap(5)
-            .rounded(8)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.border)
-            .child(div().text_size(10).font_medium().text_color(t.dim).child("HOST HEALTH"))
-            .children(
-              healthRows.map((hr) =>
-                h_flex()
-                  .id(`ov-health-${hr.host}`)
-                  .items_center()
-                  .justify_between()
-                  .gap(8)
-                  .text_size(10.5)
-                  .child(div().font_medium().text_color(t.muted).child(hr.host))
-                  .child(div().text_color(t.dim).truncate().child(hr.line)),
-              ),
-            ),
-        ),
-      );
-  }
-
-  // ---------------------------------------------------------------------------
-  // In-Panel Profile Manager & Alert Settings
-  // ---------------------------------------------------------------------------
-
-  renderSettingsBody(t) {
-    const stop = (_e, cx) => cx.stop_propagation();
-    const prefs = this.readPrefs();
-    const visibleIds = new Set(this.visibleProviders().map((p) => p.id));
-    const { allAccounts, error: configError } = this.readCustomAccountsState();
-    const machineOptions = ["local", ...this.availableMachines(), "*"];
-
-    return v_flex()
-      .gap(12)
-      .child(
-        v_flex()
-          .p(12)
-          .gap(8)
-          .rounded(10)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .child(
-                div()
-                  .text_size(12.5)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child("Visible Providers"),
-              )
-              .child(
-                div()
-                  .text_size(10)
-                  .text_color(t.dim)
-                  .child("Also available via + in tab bar"),
-              ),
-          )
-          .child(
-            h_flex()
-              .gap(5)
-              .flex_wrap()
-              .children(
-                PROVIDERS.map((p) => {
-                  const on = visibleIds.has(p.id);
-                  return h_flex()
-                    .id(`settings-prov-${p.id}`)
-                    .h(24)
-                    .px(8)
-                    .gap(4)
-                    .items_center()
-                    .rounded(6)
-                    .border(1)
-                    .border_color(on ? t.accent : t.border)
-                    .bg(on ? t.selected : t.background)
-                    .text_size(11)
-                    .text_color(on ? t.foreground : t.dim)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
-                    .on_mouse_down("left", stop)
-                    .on_click((_e, cx) => this.toggleProviderVisibility(p.id, cx))
-                    .child(on ? "✓" : "+")
-                    .child(p.shortName);
-                }),
-              ),
-          ),
-      )
-      .child(
-        v_flex()
-          .p(12)
-          .gap(10)
-          .rounded(10)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
-          .child(
-            div()
-              .text_size(12.5)
-              .font_semibold()
-              .text_color(t.foreground)
-              .child("Low-Quota Alerts"),
-          )
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(div().text_size(11.5).text_color(t.muted).child("Alert threshold"))
-              .child(
-                h_flex()
-                  .gap(5)
-                  .children(
-                    ALERT_THRESHOLDS.map((val) => {
-                      const active = prefs.alertThreshold === val;
-                      return div()
-                        .id(`thresh-${val}`)
-                        .px(8)
-                        .h(24)
-                        .flex()
-                        .items_center()
-                        .rounded(6)
-                        .border(1)
-                        .border_color(active ? t.accent : t.border)
-                        .bg(active ? t.selected : t.background)
-                        .text_size(11)
-                        .text_color(active ? t.foreground : t.muted)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(active ? t.selected : t.hover))
-                        .on_mouse_down("left", stop)
-                        .on_click((_e, cx) => {
-                          this.updatePrefs({ alertThreshold: val });
-                          cx.notify();
-                        })
-                        .child(val === 0 ? "Off" : `${Math.round(val * 100)}%`);
-                    }),
-                  ),
-              ),
-          )
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(div().text_size(11.5).text_color(t.muted).child("Bottom bar style"))
-              .child(
-                h_flex()
-                  .gap(5)
-                  .children(
-                    BAR_DENSITIES.map((mode) => {
-                      const active = prefs.barDensity === mode;
-                      const label = mode.charAt(0).toUpperCase() + mode.slice(1);
-                      return div()
-                        .id(`bar-density-${mode}`)
-                        .px(8)
-                        .h(24)
-                        .flex()
-                        .items_center()
-                        .rounded(6)
-                        .border(1)
-                        .border_color(active ? t.accent : t.border)
-                        .bg(active ? t.selected : t.background)
-                        .text_size(11)
-                        .text_color(active ? t.foreground : t.muted)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(active ? t.selected : t.hover))
-                        .on_mouse_down("left", stop)
-                        .on_click((_e, cx) => {
-                          this.updatePrefs({ barDensity: mode });
-                          this.syncBarLayout();
-                          cx.notify();
-                        })
-                        .child(label);
-                    }),
-                  ),
-              ),
-          )
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(div().text_size(11.5).text_color(t.muted).child("Low & reset-ready sound"))
-              .child(
-                div()
-                  .id("toggle-alert-sound")
-                  .px(9)
-                  .h(24)
-                  .flex()
-                  .items_center()
-                  .rounded(6)
-                  .border(1)
-                  .border_color(prefs.alertSound ? t.accent : t.border)
-                  .bg(prefs.alertSound ? t.selected : t.background)
-                  .text_size(11)
-                  .text_color(prefs.alertSound ? t.foreground : t.dim)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => {
-                    this.updatePrefs({ alertSound: !prefs.alertSound });
-                    cx.notify();
-                  })
-                  .child(prefs.alertSound ? "Sound On" : "Sound Off"),
-              ),
-          ),
-      )
-      .child(
-        v_flex()
-          .p(12)
-          .gap(10)
-          .rounded(10)
-          .bg(t.surface)
-          .border(1)
-          .border_color(t.border)
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .child(
-                div()
-                  .text_size(12.5)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child("Add Account Profile"),
-              )
-              .child(
-                div()
-                  .text_size(10)
-                  .text_color(t.dim)
-                  .child(ACCOUNTS_FILENAME),
-              ),
-          )
-          .child(
-            h_flex()
-              .gap(5)
-              .flex_wrap()
-              .children(
-                PROVIDERS.map((p) => {
-                  const sel = this.draftProvider === p.id;
-                  return div()
-                    .id(`draft-prov-${p.id}`)
-                    .px(7)
-                    .h(24)
-                    .flex()
-                    .items_center()
-                    .rounded(6)
-                    .border(1)
-                    .border_color(sel ? t.accent : t.border)
-                    .bg(sel ? t.selected : t.background)
-                    .text_size(11)
-                    .text_color(sel ? t.foreground : t.muted)
-                    .cursor_pointer()
-                    .hover((s) => s.bg(sel ? t.selected : t.hover))
-                    .on_mouse_down("left", stop)
-                    .on_click((_e, cx) => {
-                      this.draftProvider = p.id;
-                      cx.notify();
-                    })
-                    .child(p.shortName);
-                }),
-              ),
-          )
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(div().text_size(11).text_color(t.muted).child("Target machine"))
-              .child(
-                h_flex()
-                  .gap(5)
-                  .flex_wrap()
-                  .children(
-                    machineOptions.map((m) => {
-                      const sel = this.draftMachine === m;
-                      return div()
-                        .id(`draft-mach-${m}`)
-                        .px(7)
-                        .h(22)
-                        .flex()
-                        .items_center()
-                        .rounded(5)
-                        .border(1)
-                        .border_color(sel ? t.accent : t.border)
-                        .bg(sel ? t.selected : t.background)
-                        .text_size(10.5)
-                        .text_color(sel ? t.foreground : t.muted)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(sel ? t.selected : t.hover))
-                        .on_mouse_down("left", stop)
-                        .on_click((_e, cx) => {
-                          this.draftMachine = m;
-                          cx.notify();
-                        })
-                        .child(m === "*" ? "all hosts" : m);
-                    }),
-                  ),
-              ),
-          )
-          .child(
-            Input.new(this.profileLabelInput)
-              .w_full()
-              .h(30)
-              .px(8)
-              .rounded(6)
-              .bg(t.input)
-              .border(1)
-              .border_color(t.border)
-              .text_size(12)
-              .text_color(t.foreground),
-          )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(
-                Input.new(this.profileDirInput)
-                  .flex_1()
-                  .min_w(0)
-                  .h(30)
-                  .px(8)
-                  .rounded(6)
-                  .bg(t.input)
-                  .border(1)
-                  .border_color(t.border)
-                  .text_size(12)
-                  .text_color(t.foreground),
-              )
-              .child(
-                div()
-                  .id("browse-profile-dir")
-                  .px(9)
-                  .h(30)
-                  .flex()
-                  .items_center()
-                  .rounded(6)
-                  .border(1)
-                  .border_color(t.border)
-                  .bg(t.raised)
-                  .text_size(11)
-                  .text_color(t.foreground)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => this.pickProfileFolder(cx))
-                  .child("Browse…"),
-              ),
-          )
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(
-                div()
-                  .text_size(10.5)
-                  .text_color(this.profileErrorMsg ? t.blocked : t.done)
-                  .truncate()
-                  .child(this.profileErrorMsg || this.profileStatusMsg || ""),
-              )
-              .child(
-                div()
-                  .id("save-profile-btn")
-                  .px(12)
-                  .h(28)
-                  .flex()
-                  .items_center()
-                  .rounded(6)
-                  .bg(t.solid)
-                  .text_size(11.5)
-                  .font_semibold()
-                  .text_color(t.solid_foreground)
-                  .cursor_pointer()
-                  .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => this.addDraftProfile(cx))
-                  .child(this.savingProfile ? "Saving…" : "Save Profile"),
-              ),
-          ),
-      )
-      .child(
-        v_flex()
-          .p(12)
-          .gap(8)
-          .rounded(10)
-          .bg(t.surface)
-          .border(1)
-          .border_color(configError ? t.blocked : t.border)
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .child(
-                div()
-                  .text_size(12.5)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child(`Configured Profiles (${allAccounts.length})`),
-              )
-              .child(
-                div()
-                  .text_size(10)
-                  .text_color(t.dim)
-                  .child("~/.config/herdr-app"),
-              ),
-          )
-          .when(Boolean(configError), (el) =>
-            el.child(div().text_size(11).text_color(t.blocked).child(configError)),
-          )
-          .when(allAccounts.length === 0, (el) =>
-            el.child(
-              div()
-                .text_size(11)
-                .text_color(t.dim)
-                .child("No extra profiles saved yet. Default machine logins are tracked automatically."),
-            ),
-          )
-          .children(
-            allAccounts.map((acc, idx) => {
-              const prov = getProvider(acc.provider);
-              const enabled = acc.enabled !== false;
-              return h_flex()
-                .id(`cfg-prof-${idx}-${acc.id}`)
-                .p(8)
-                .gap(8)
-                .items_center()
-                .justify_between()
-                .rounded(7)
-                .bg(t.background)
-                .border(1)
-                .border_color(t.border)
-                .child(
-                  v_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(2)
-                    .child(
-                      h_flex()
-                        .gap(6)
-                        .items_center()
-                        .child(
-                          div()
-                            .text_size(11.5)
-                            .font_semibold()
-                            .text_color(enabled ? t.foreground : t.dim)
-                            .child(`${prov.shortName} · ${acc.label || acc.id}`),
-                        )
-                        .child(
-                          div()
-                            .text_size(10)
-                            .text_color(t.dim)
-                            .child(acc.machine === "*" ? "all hosts" : acc.machine || "local"),
-                        ),
-                    )
-                    .when(Boolean(acc.configDir), (el) =>
-                      el.child(
-                        div()
-                          .text_size(10)
-                          .text_color(t.dim)
-                          .truncate()
-                          .child(acc.configDir),
-                      ),
-                    ),
-                )
-                .child(
-                  h_flex()
-                    .gap(5)
-                    .flex_none()
-                    .items_center()
-                    .child(
-                      div()
-                        .id(`toggle-prof-${idx}`)
-                        .px(7)
-                        .h(22)
-                        .flex()
-                        .items_center()
-                        .rounded(5)
-                        .border(1)
-                        .border_color(enabled ? t.accent : t.border)
-                        .bg(enabled ? t.selected : t.surface)
-                        .text_size(10)
-                        .text_color(enabled ? t.foreground : t.dim)
-                        .cursor_pointer()
-                        .on_mouse_down("left", stop)
-                        .on_click((_e, cx) => this.toggleProfileEnabled(cx, idx))
-                        .child(enabled ? "On" : "Off"),
-                    )
-                    .child(
-                      div()
-                        .id(`del-prof-${idx}`)
-                        .size(22)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(5)
-                        .border(1)
-                        .border_color(t.border)
-                        .bg(t.raised)
-                        .text_size(11)
-                        .text_color(t.dim)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(t.hover).text_color(t.blocked))
-                        .on_mouse_down("left", stop)
-                        .on_click((_e, cx) => this.deleteProfileAt(cx, idx))
-                        .child("×"),
-                    ),
-                );
-            }),
-          ),
-      );
-  }
-
-  // ---------------------------------------------------------------------------
-  // Individual Provider Views (Single-Account & Stacked Multi-Account)
-  // ---------------------------------------------------------------------------
-
-  renderBucket(t, scopeId, bucket) {
-    const frac = clampFraction(bucket.remainingFraction);
-    const pctNum = Math.round(frac * 100);
-    const usedPct = Math.max(0, 100 - pctNum);
-    const barColor = healthColor(t, frac);
-    const pace = computeWindowPace(bucket.window, frac, bucket.resetMs, this.now);
-    const paceColor =
-      pace?.status === "fast" ? t.working : pace?.status === "ahead" ? t.done : t.dim;
-    const resetText = bucket.resetMs
-      ? `Resets in ${formatDuration(bucket.resetMs - this.now)} (${formatResetClock(bucket.resetMs, this.now)})`
-      : bucket.description
-        ? bucket.description
-        : frac >= 0.999
-          ? "Full — rolling window starts on first use"
-          : "Reset time pending";
-
-    return v_flex()
-      .id(`bucket-${scopeId}-${bucket.id}`)
-      .gap(5)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            div()
-              .text_size(12)
-              .font_medium()
-              .text_color(t.foreground)
-              .child(windowLabel(bucket.window, bucket.name)),
-          )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(div().text_size(11).text_color(t.dim).child(`${usedPct}% used`))
-              .child(
-                div()
-                  .text_size(12.5)
-                  .font_semibold()
-                  .text_color(barColor)
-                  .child(formatPercent(frac)),
-              ),
-          ),
-      )
-      .child(
-        h_flex()
-          .relative()
-          .w_full()
-          .h(7)
-          .rounded_full()
-          .bg(t.border)
-          .overflow_hidden()
-          .when(pctNum > 0, (el) =>
-            el.child(div().h_full().w(`${pctNum}%`).rounded_full().bg(barColor)),
-          )
-          .when(Boolean(pace && pace.expectedPct > 2 && pace.expectedPct < 98), (el) =>
-            el.child(
-              div()
-                .absolute()
-                .top(0)
-                .bottom(0)
-                .left(`${pace.expectedPct}%`)
-                .w(2)
-                .bg(t.foreground),
-            ),
-          ),
-      )
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .text_size(11)
-          .child(div().text_color(t.muted).truncate().child(resetText))
-          .when(Boolean(pace), (el) =>
-            el.child(div().flex_none().text_size(10).text_color(paceColor).child(pace.label)),
-          ),
-      );
-  }
-
-  renderGroupCard(t, scopePrefix, group) {
-    const cleanModels = (group.description || "").replace(/^Models within this group:\s*/i, "");
-    return v_flex()
-      .id(`group-${scopePrefix}-${group.id}`)
-      .p(12)
-      .gap(12)
-      .rounded(10)
-      .bg(t.surface)
-      .border(1)
-      .border_color(t.border)
-      .child(
-        v_flex()
-          .gap(3)
-          .child(
-            h_flex()
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .child(
-                div()
-                  .text_size(13)
-                  .font_semibold()
-                  .text_color(t.foreground)
-                  .child(group.name),
-              )
-              .child(
-                div()
-                  .px(7)
-                  .py(2)
-                  .rounded_full()
-                  .bg(t.raised)
-                  .border(1)
-                  .border_color(t.border)
-                  .text_size(10.5)
-                  .font_medium()
-                  .text_color(healthColor(t, group.lowestRemaining))
-                  .child(`${formatPercent(group.lowestRemaining)} min`),
-              ),
-          )
-          .when(Boolean(cleanModels), (el) =>
-            el.child(div().text_size(11).text_color(t.dim).child(cleanModels)),
-          ),
-      )
-      .child(
-        v_flex()
-          .gap(10)
-          .children(group.buckets.map((b) => this.renderBucket(t, `${scopePrefix}-${group.id}`, b))),
-      );
-  }
-
-  renderAccountCard(t, provider, entry, snap, err, isLoad, multiMachine, historyMap) {
-    const stop = (_e, cx) => cx.stop_propagation();
-    const title = formatEntryTitle(entry, snap, multiMachine);
-    const subParts = [];
-    const acctSummary = formatAccountSummary(snap?.account);
-    if (acctSummary) subParts.push(acctSummary);
-    const creditsTag = formatCreditsTag(provider.id, snap?.credits);
-    if (creditsTag) subParts.push(creditsTag);
-    if (entry.configDir) subParts.push(entry.configDir);
-    const subLine = subParts.join(" · ");
-
-    const frac = snap ? clampFraction(snap.lowestRemaining) : 0;
-    const barColor = snap ? healthColor(t, frac) : isLoad ? t.accent : t.dim;
-    const pace = snap
-      ? estimateBurnEta(historyMap[entry.key], frac, snap.nextResetMs, this.now)
-      : null;
-    const launchBtn = this.renderLaunchButton(
-      t,
-      `launch-entry-${entry.key}`,
-      provider,
-      entry,
-      "Launch",
-    );
-
-    return v_flex()
-      .id(`account-card-${entry.key}`)
-      .p(12)
-      .gap(10)
-      .rounded(10)
-      .bg(t.surface)
-      .border(1)
-      .border_color(err && !snap ? t.blocked : t.border)
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .gap(8)
-          .child(
-            h_flex()
-              .flex_1()
-              .min_w(0)
-              .gap(8)
-              .items_center()
-              .child(div().size(8).rounded_full().flex_none().bg(barColor))
-              .child(
-                v_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(1)
-                  .child(
-                    div()
-                      .text_size(13)
-                      .font_semibold()
-                      .text_color(t.foreground)
-                      .truncate()
-                      .child(title),
-                  )
-                  .when(Boolean(subLine), (el) =>
-                    el.child(div().text_size(10.5).text_color(t.dim).truncate().child(subLine)),
-                  ),
-              ),
-          )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .child(
-                div()
-                  .text_size(15)
-                  .font_semibold()
-                  .text_color(snap ? barColor : t.dim)
-                  .child(snap ? snap.summary : isLoad ? "…" : "—"),
-              )
-              .when(Boolean(launchBtn && snap), (el) => el.child(launchBtn))
-              .child(
-                div()
-                  .id(`refresh-entry-${entry.key}`)
-                  .size(22)
-                  .flex()
-                  .items_center()
-                  .justify_center()
-                  .rounded(5)
-                  .border(1)
-                  .border_color(t.border)
-                  .bg(t.raised)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => this.refreshEntry(entry, cx))
-                  .child(
-                    isLoad
-                      ? svg("mods/ai-usage-monitor/icons/refresh.svg")
-                          .size(11)
-                          .text_color(t.accent)
-                          .spin(900)
-                      : svg("mods/ai-usage-monitor/icons/refresh.svg")
-                          .size(11)
-                          .text_color(t.muted),
-                  ),
-              ),
-          ),
-      )
-      .when(Boolean(err), (el) =>
-        el.child(div().text_size(11).text_color(t.blocked).child(err)),
-      )
-      .when(!snap && isLoad, (el) =>
-        el.child(
-          div()
-            .text_size(11.5)
-            .text_color(t.muted)
-            .child(`Fetching ${provider.shortName} on ${entry.machine || "this computer"}…`),
-        ),
-      )
-      .when(Boolean(snap), (el) =>
-        el
-          .child(
-            v_flex()
-              .gap(10)
-              .children(
-                snap.groups.map((g) =>
-                  v_flex()
-                    .id(`acct-grp-${entry.key}-${g.id}`)
-                    .gap(8)
-                    .when(snap.groups.length > 1, (el2) =>
-                      el2.child(
-                        div()
-                          .text_size(11.5)
-                          .font_semibold()
-                          .text_color(t.muted)
-                          .child(g.name),
-                      ),
-                    )
-                    .children(
-                      g.buckets.map((b) => this.renderBucket(t, `${entry.key}-${g.id}`, b)),
-                    ),
-                ),
-              ),
-          )
-          .when(Boolean(pace), (el2) =>
-            el2.child(
-              div()
-                .text_size(10.5)
-                .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
-                .child(pace.label),
-            ),
-          )
-          .child(this.renderSparkline(t, entry.key, historyMap[entry.key], frac)),
-      );
-  }
-
-  renderProviderBody(t, provider, machinesList, entries, snapshots, errors) {
-    const stop = (_e, cx) => cx.stop_propagation();
-    const prefs = this.readPrefs();
-    const multiMachine = machinesList.length > 1;
-    const historyMap = this.readHistory();
-    const suggestion = findSwitchSuggestion(
-      this.allLiveItems(machinesList, snapshots),
-      prefs.alertThreshold,
-    );
-
-    if (entries.length > 1) {
-      const liveEntries = entries.filter((e) => Boolean(snapshots[e.key]));
-      const visibleEntries = entries.filter((e) => {
-        if (snapshots[e.key] || this.loading[e.key]) return true;
-        if (!e.isDefault) return true;
-        return liveEntries.length === 0;
-      });
-
-      const liveSnaps = liveEntries.map((e) => snapshots[e.key]);
-      const sum = liveSnaps.length > 0 ? summarizeMulti(liveSnaps) : null;
-      const bestVal = sum ? formatPercent(sum.maxFrac) : "—";
-      const bestColor = sum ? healthColor(t, sum.maxFrac) : t.dim;
-      const resetVal = sum?.soonestReset
-        ? formatDuration(sum.soonestReset - this.now)
-        : liveSnaps.length > 0
-          ? "None"
-          : "—";
-      const resetSub = sum?.soonestReset
-        ? `At ${formatResetClock(sum.soonestReset, this.now)}`
-        : liveSnaps.length > 0
-          ? "All windows fresh"
-          : "";
-
-      return v_flex()
-        .gap(12)
-        .when(Boolean(suggestion && suggestion.low.provider.id === provider.id), (el) =>
-          el.child(this.renderSwitchBanner(t, suggestion, multiMachine)),
-        )
-        .child(
-          h_flex()
-            .gap(8)
-            .child(
-              this.renderStatCard(
-                t,
-                "stat-accounts",
-                "ACCOUNTS",
-                `${liveSnaps.length}/${visibleEntries.length}`,
-                multiMachine ? "Across machines" : "Configured profiles",
-                t.foreground,
-              ),
-            )
-            .child(
-              this.renderStatCard(
-                t,
-                "stat-best",
-                "BEST AVAILABLE",
-                bestVal,
-                sum && liveSnaps.length > 1 ? `Range ${sum.text}` : "Highest remaining",
-                bestColor,
-              ),
-            )
-            .child(
-              this.renderStatCard(
-                t,
-                "stat-reset",
-                "NEXT RESET",
-                resetVal,
-                resetSub,
-                t.foreground,
-              ),
-            ),
-        )
-        .child(
-          v_flex()
-            .gap(10)
-            .children(
-              visibleEntries.map((entry) =>
-                this.renderAccountCard(
-                  t,
-                  provider,
-                  entry,
-                  snapshots[entry.key] || null,
-                  errors[entry.key] || null,
-                  Boolean(this.loading[entry.key]),
-                  multiMachine,
-                  historyMap,
-                ),
-              ),
-            ),
-        );
-    }
-
-    // Single-account view
-    const entry = entries[0];
-    const machine = entry.machine;
-    const snapshot = snapshots[entry.key] || null;
-    const isLoading = Boolean(this.loading[entry.key]);
-    const error = errors[entry.key] || null;
-
-    const lowest = snapshot ? formatPercent(snapshot.lowestRemaining) : "—";
-    const lowestColor = snapshot ? healthColor(t, snapshot.lowestRemaining) : t.dim;
-    const midLabel = snapshot?.credits?.label || "PLAN";
-    const midVal =
-      snapshot?.credits?.display ??
-      (snapshot?.credits?.remaining !== undefined ? String(snapshot.credits.remaining) : "—");
-    const midSub = snapshot?.credits?.sub || provider.subtitle;
-    const nextResetVal = snapshot?.nextResetMs
-      ? formatDuration(snapshot.nextResetMs - this.now)
-      : snapshot
-        ? "None"
-        : "—";
-    const nextResetSub = snapshot?.nextResetMs
-      ? `At ${formatResetClock(snapshot.nextResetMs, this.now)}`
-      : snapshot
-        ? "All windows fresh"
-        : "";
-    const accountText = formatAccountSummary(snapshot?.account);
-    const launchBtn = this.renderLaunchButton(
-      t,
-      `launch-single-${entry.key}`,
-      provider,
-      entry,
-      `Launch ${provider.shortName}`,
-    );
-
-    return v_flex()
-      .gap(12)
-      .when(Boolean(suggestion && suggestion.low.entry.key === entry.key), (el) =>
-        el.child(this.renderSwitchBanner(t, suggestion, multiMachine)),
-      )
-      .when(Boolean(error), (el) =>
-        el.child(
-          h_flex()
-            .p(10)
-            .gap(10)
-            .items_center()
-            .justify_between()
-            .rounded(8)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.blocked)
-            .child(
-              v_flex()
-                .flex_1()
-                .min_w(0)
-                .gap(2)
-                .child(
-                  div()
-                    .text_size(11.5)
-                    .font_semibold()
-                    .text_color(t.blocked)
-                    .child(`Could not refresh ${provider.name} on ${machine || "this computer"}`),
-                )
-                .child(div().text_size(11).text_color(t.muted).child(error)),
-            )
-            .child(
-              div()
-                .id("retry-btn")
-                .px(8)
-                .py(4)
-                .rounded(6)
-                .bg(t.raised)
-                .border(1)
-                .border_color(t.border)
-                .text_size(11)
-                .text_color(t.foreground)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => this.refreshEntry(entry, cx))
-                .child("Retry"),
-            ),
-        ),
-      )
-      .when(!snapshot && isLoading, (el) =>
-        el.child(
-          h_flex()
-            .p(18)
-            .gap(10)
-            .items_center()
-            .justify_center()
-            .rounded(10)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.border)
-            .child(
-              svg("mods/ai-usage-monitor/icons/refresh.svg")
-                .size(15)
-                .text_color(t.accent)
-                .spin(900),
-            )
-            .child(
-              div()
-                .text_size(12.5)
-                .text_color(t.muted)
-                .child(`Fetching ${provider.name} usage on ${machine || "this computer"}…`),
-            ),
-        ),
-      )
-      .when(Boolean(snapshot), (el) =>
-        el
-          .child(
-            h_flex()
-              .px(10)
-              .py(6)
-              .items_center()
-              .justify_between()
-              .gap(8)
-              .rounded(7)
-              .bg(t.surface)
-              .border(1)
-              .border_color(t.border)
-              .text_size(11)
-              .child(
-                div()
-                  .text_color(t.muted)
-                  .truncate()
-                  .child(
-                    [entry.label, accountText].filter(Boolean).join(" · ") ||
-                      `${provider.name} · ${machine || "This computer"}`,
-                  ),
-              )
-              .when(Boolean(launchBtn), (el2) => el2.child(launchBtn)),
-          )
-          .child(
-            h_flex()
-              .gap(8)
-              .child(
-                this.renderStatCard(
-                  t,
-                  "stat-lowest",
-                  "LOWEST QUOTA",
-                  lowest,
-                  "Across active pools",
-                  lowestColor,
-                ),
-              )
-              .child(
-                this.renderStatCard(
-                  t,
-                  "stat-credits",
-                  midLabel,
-                  midVal,
-                  midSub,
-                  t.foreground,
-                ),
-              )
-              .child(
-                this.renderStatCard(
-                  t,
-                  "stat-reset",
-                  "NEXT RESET",
-                  nextResetVal,
-                  nextResetSub,
-                  t.foreground,
-                ),
-              ),
-          )
-          .child(
-            v_flex()
-              .gap(10)
-              .children(snapshot.groups.map((g) => this.renderGroupCard(t, entry.key, g))),
-          )
-          .child(this.renderSparkline(t, entry.key, historyMap[entry.key], snapshot.lowestRemaining))
-          .when(Boolean(snapshot.note), (el2) =>
-            el2.child(
-              v_flex()
-                .p(10)
-                .gap(6)
-                .rounded(8)
-                .bg(t.surface)
-                .border(1)
-                .border_color(t.border)
-                .child(
-                  h_flex()
-                    .id("toggle-note")
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_mouse_down("left", stop)
-                    .on_click((_e, cx) => {
-                      this.showInfo = !this.showInfo;
-                      cx.notify();
-                    })
-                    .child(
-                      div()
-                        .text_size(11.5)
-                        .font_medium()
-                        .text_color(t.muted)
-                        .child(`How ${provider.name} quota works`),
-                    )
-                    .child(
-                      div()
-                        .text_size(11)
-                        .text_color(t.dim)
-                        .child(this.showInfo ? "Hide" : "Show"),
-                    ),
-                )
-                .when(this.showInfo, (el3) =>
-                  el3.child(div().text_size(11).text_color(t.dim).child(snapshot.note)),
-                ),
-            ),
-          ),
-      );
-  }
-
   render(cx) {
     const t = theme();
     const snapshots = this.readSnapshots();
     const errors = this.readErrors();
 
     if (this.isBarMode()) {
-      return this.renderBar(t, this.activeSpaceMachine(), snapshots);
+      return renderBarView(this, t, this.activeSpaceMachine(), snapshots);
     }
 
     const machinesList = this.targetMachines();
@@ -3682,10 +1890,10 @@ export default class AIUsageMonitor extends View {
     const isPanel = this.isPanelMode();
 
     const bodyEl = this.showSettings
-      ? this.renderSettingsBody(t)
+      ? renderSettingsView(this, t)
       : isAll
-        ? this.renderOverviewBody(t, machinesList, snapshots)
-        : this.renderProviderBody(t, provider, machinesList, entries, snapshots, errors);
+        ? renderOverviewView(this, t, machinesList, snapshots)
+        : renderProviderView(this, t, provider, machinesList, entries, snapshots, errors);
 
     const footerLeft = this.showSettings
       ? `Saves to ~/.config/herdr-app/${ACCOUNTS_FILENAME}`
@@ -3707,7 +1915,7 @@ export default class AIUsageMonitor extends View {
       .text_color(t.foreground)
       .child(this.renderHeader(t, machinesList, snapshots))
       .child(this.renderProviderTabs(t, machinesList, snapshots))
-      .when(this.showProviderPicker, (el) => el.child(this.renderProviderPicker(t)))
+      .when(this.showProviderPicker, (el) => el.child(renderProviderPicker(this, t)))
       .child(
         v_flex()
           .id("ai-usage-scroll")
@@ -3732,7 +1940,9 @@ export default class AIUsageMonitor extends View {
           .child(
             div()
               .flex_none()
-              .child(visibleCount > 0 ? `0 all · 1-${visibleCount} tabs · r refresh` : "0 all · r refresh"),
+              .child(
+                visibleCount > 0 ? `0 all · 1-${visibleCount} tabs · r refresh` : "0 all · r refresh",
+              ),
           ),
       );
   }

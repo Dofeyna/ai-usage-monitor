@@ -96,6 +96,7 @@ if not ordered:
 
 last_err = None
 last_status = 0
+last_retry_after = None
 for c in ordered:
     req = urllib.request.Request(
         "https://api.anthropic.com/api/oauth/usage",
@@ -114,6 +115,12 @@ for c in ordered:
             sys.exit(0)
     except urllib.error.HTTPError as e:
         last_status = e.code
+        try:
+            ra = e.headers.get("Retry-After") if e.headers else None
+            if ra and str(ra).strip().isdigit():
+                last_retry_after = int(str(ra).strip())
+        except Exception:
+            pass
         body = ""
         try:
             body = e.read().decode("utf-8")
@@ -134,6 +141,7 @@ for c in ordered:
 print(json.dumps({
     "ok": False,
     "status": last_status,
+    "retryAfterSec": last_retry_after,
     "error": last_err or "Failed to fetch Claude usage",
     "account": account,
 }))
@@ -317,7 +325,12 @@ export const claudeProvider = {
     const payload = parseJsonPayload(res.stdout, "claude usage");
     if (!payload.ok) {
       if (payload.status === 429) {
-        throw new Error("Anthropic usage API rate-limited (429) — wait a minute and retry.");
+        const err = new Error("Anthropic usage API rate-limited (429) — backing off automatically.");
+        err.rateLimited = true;
+        if (typeof payload.retryAfterSec === "number" && payload.retryAfterSec > 0) {
+          err.retryAfterSec = payload.retryAfterSec;
+        }
+        throw err;
       }
       if (payload.status === 401) {
         throw new Error("Claude OAuth token expired — open Claude Code once to refresh login.");
