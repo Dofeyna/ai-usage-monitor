@@ -71,10 +71,13 @@ export const grokProvider = {
   subtitle: "xAI / Grok Build",
   implemented: true,
   commandHint: "grok usage --json & whoami",
-  async fetch({ exec, machine }) {
+  async fetch({ exec, machine, profile }) {
+    const env = { ...(profile?.env || {}) };
+    if (profile?.configDir && !env.HOME) env.HOME = profile.configDir;
+
     const [usageRes, whoamiRes] = await Promise.allSettled([
-      runCli(exec, machine, "grok", ["usage", "--json"], 25000),
-      runCli(exec, machine, "grok", ["whoami", "--format", "json"], 15000),
+      runCli(exec, machine, "grok", ["usage", "--json"], 25000, env),
+      runCli(exec, machine, "grok", ["whoami", "--format", "json"], 15000, env),
     ]);
 
     if (usageRes.status === "rejected") {
@@ -96,6 +99,9 @@ export const grokProvider = {
       }
     }
 
-    return normalizeGrok(usagePayload, whoamiPayload, machine);
+    const snap = normalizeGrok(usagePayload, whoamiPayload, machine);
+    snap.profileId = profile?.id || "default";
+    if (profile?.label) snap.profileLabel = profile.label;
+    return snap;
   },
 };

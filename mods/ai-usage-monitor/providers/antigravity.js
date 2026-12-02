@@ -83,10 +83,13 @@ export const antigravityProvider = {
   subtitle: "Google AI Subscription",
   implemented: true,
   commandHint: 'agy -p "/usage" & "/credits"',
-  async fetch({ exec, machine }) {
+  async fetch({ exec, machine, profile }) {
+    const env = { ...(profile?.env || {}) };
+    if (profile?.configDir && !env.HOME) env.HOME = profile.configDir;
+
     const [usageRes, creditsRes] = await Promise.allSettled([
-      runCli(exec, machine, "agy", ["-p", "/usage", "--output-format", "json"]),
-      runCli(exec, machine, "agy", ["-p", "/credits", "--output-format", "json"]),
+      runCli(exec, machine, "agy", ["-p", "/usage", "--output-format", "json"], 30000, env),
+      runCli(exec, machine, "agy", ["-p", "/credits", "--output-format", "json"], 30000, env),
     ]);
 
     if (usageRes.status === "rejected") {
@@ -108,6 +111,9 @@ export const antigravityProvider = {
       }
     }
 
-    return normalizeUsage(usagePayload, creditsPayload, machine);
+    const snap = normalizeUsage(usagePayload, creditsPayload, machine);
+    snap.profileId = profile?.id || "default";
+    if (profile?.label) snap.profileLabel = profile.label;
+    return snap;
   },
 };

@@ -5,7 +5,7 @@ import { parseJsonPayload, runPython } from "./runtime.js";
 // Reads the freshest accessToken from macOS Keychain or ~/.claude/.credentials.json
 // without consuming refresh tokens.
 const CLAUDE_FETCH_SCRIPT = `
-import json, os, subprocess, sys, urllib.request, urllib.error
+import hashlib, json, os, subprocess, sys, urllib.request, urllib.error
 
 def read_json(path):
     try:
@@ -32,24 +32,36 @@ def format_plan(sub_type, tier):
     return sub_type.title() if sub_type else None
 
 home = os.path.expanduser("~")
-claude_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
-claude_json = read_json(os.path.join(home, ".claude.json")) or {}
+custom_config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or ""
+claude_dir = os.path.abspath(os.path.expanduser(custom_config_dir)) if custom_config_dir else os.path.join(home, ".claude")
+claude_json = (
+    read_json(os.path.join(claude_dir, ".claude.json"))
+    or (None if custom_config_dir else read_json(os.path.join(home, ".claude.json")))
+    or {}
+)
 oauth_acct = claude_json.get("oauthAccount") or {}
 
 candidates = []
 if sys.platform == "darwin":
-    try:
-        r = subprocess.run(
-            ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
-            capture_output=True, text=True, timeout=5
-        )
-        if r.returncode == 0 and r.stdout.strip():
-            kc = json.loads(r.stdout.strip())
-            o = kc.get("claudeAiOauth")
-            if isinstance(o, dict) and o.get("accessToken"):
-                candidates.append(o)
-    except Exception:
-        pass
+    kc_services = []
+    if custom_config_dir:
+        digest = hashlib.sha256(claude_dir.encode("utf-8")).hexdigest()[:8]
+        kc_services.append(f"Claude Code-credentials-{digest}")
+    else:
+        kc_services.append("Claude Code-credentials")
+    for svc in kc_services:
+        try:
+            r = subprocess.run(
+                ["security", "find-generic-password", "-s", svc, "-w"],
+                capture_output=True, text=True, timeout=5
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                kc = json.loads(r.stdout.strip())
+                o = kc.get("claudeAiOauth")
+                if isinstance(o, dict) and o.get("accessToken"):
+                    candidates.append(o)
+        except Exception:
+            pass
 
 cred_file = read_json(os.path.join(claude_dir, ".credentials.json"))
 if isinstance(cred_file, dict):
@@ -290,8 +302,13 @@ export const claudeProvider = {
   subtitle: "Anthropic Subscription",
   implemented: true,
   commandHint: "Claude OAuth /api/oauth/usage",
-  async fetch({ exec, machine }) {
-    const res = await runPython(exec, machine, CLAUDE_FETCH_SCRIPT, [], 25000);
+  async fetch({ exec, machine, profile }) {
+    const env = { ...(profile?.env || {}) };
+    if (profile?.configDir && !env.CLAUDE_CONFIG_DIR) {
+      env.CLAUDE_CONFIG_DIR = profile.configDir;
+    }
+
+    const res = await runPython(exec, machine, CLAUDE_FETCH_SCRIPT, [], 25000, env);
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || "").trim();
       throw new Error(msg || `Claude usage helper exited with code ${res.code}`);
@@ -306,6 +323,9 @@ export const claudeProvider = {
       }
       throw new Error(payload.error || "Failed to fetch Claude usage");
     }
-    return normalizeClaude(payload, machine);
+    const snap = normalizeClaude(payload, machine);
+    snap.profileId = profile?.id || "default";
+    if (profile?.label) snap.profileLabel = profile.label;
+    return snap;
   },
 };

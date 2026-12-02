@@ -233,8 +233,13 @@ export const codexProvider = {
   subtitle: "OpenAI Codex CLI",
   implemented: true,
   commandHint: "codex app-server account/rateLimits/read",
-  async fetch({ exec, machine }) {
-    const res = await runPython(exec, machine, CODEX_FETCH_SCRIPT, [], 25000);
+  async fetch({ exec, machine, profile }) {
+    const env = { ...(profile?.env || {}) };
+    if (profile?.configDir && !env.CODEX_HOME) {
+      env.CODEX_HOME = profile.configDir;
+    }
+
+    const res = await runPython(exec, machine, CODEX_FETCH_SCRIPT, [], 25000, env);
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || "").trim();
       throw new Error(msg || `Codex usage helper exited with code ${res.code}`);
@@ -243,6 +248,9 @@ export const codexProvider = {
     if (!payload.ok) {
       throw new Error(payload.error || "Failed to fetch Codex rate limits");
     }
-    return normalizeCodex(payload, machine);
+    const snap = normalizeCodex(payload, machine);
+    snap.profileId = profile?.id || "default";
+    if (profile?.label) snap.profileLabel = profile.label;
+    return snap;
   },
 };

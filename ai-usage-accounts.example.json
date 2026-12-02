@@ -1,0 +1,38 @@
+{
+  "accounts": [
+    {
+      "id": "default",
+      "provider": "claude",
+      "label": "Personal",
+      "machine": "local"
+    },
+    {
+      "id": "work",
+      "provider": "claude",
+      "label": "Work",
+      "machine": "local",
+      "configDir": "~/.claude-work"
+    },
+    {
+      "id": "work",
+      "provider": "codex",
+      "label": "Work",
+      "machine": "local",
+      "configDir": "~/.codex-work"
+    },
+    {
+      "id": "alt",
+      "provider": "antigravity",
+      "label": "Alt",
+      "machine": "local",
+      "configDir": "~/profiles/antigravity-alt"
+    },
+    {
+      "id": "alt",
+      "provider": "grok",
+      "label": "Alt",
+      "machine": "local",
+      "configDir": "~/profiles/grok-alt"
+    }
+  ]
+}
