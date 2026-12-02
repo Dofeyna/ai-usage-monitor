@@ -1,0 +1,111 @@
+// Unit tests for the mod's pure modules. Run with scripts/check.sh, which copies
+// format.js and layoutSetup.js next to this file and fills in RESULT_PATH.
+// `herdr-app check` runs init() synchronously only, so every test here is sync.
+import { View, div } from "gpui-kit";
+import { writeTextFile } from "herdr";
+import * as L from "./layoutSetup.js";
+import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident } from "./format.js";
+
+const RESULT_PATH = "__RESULT_PATH__";
+const CANARY = "__CANARY__" === "1";
+const MAIN = JSON.stringify({"id": "root", "type": "row", "titlebar": "none", "traffic_lights": [12, 16], "background": "canvas", "terminal_padding": [14, 12], "divider": {"width": 1, "color": "border"}, "children": [{"id": "sidebar", "type": "column", "size": {"px": 268}, "min": 44, "max": 480, "background": "chrome", "resizable": false, "children": [{"id": "brand", "type": "block", "size": {"px": 46}, "window_drag": true, "content": {"mod": "workspace-chrome"}}, {"id": "sidebar-lists", "type": "column", "children": [{"id": "spaces", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "spaces"}}, {"id": "agents", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "agents"}}]}, {"id": "sidebar-footer", "type": "block", "size": {"px": 69}, "content": {"mod": "workspace-chrome", "props": {"footer": true}}}]}, {"id": "work", "type": "column", "resizable": false, "children": [{"id": "tabs", "type": "block", "size": {"px": 42}, "window_drag": true, "content": {"mod": "tabs"}}, {"id": "work-body", "type": "row", "padding": 8, "gap": 8, "children": [{"id": "main", "type": "block", "content": {"tab": "active", "pane": {"gap": 8, "radius": 10, "background": "background", "lone": true, "border": {"width": 1, "color": "border"}, "focus": {"width": 1, "color": "accent"}, "header": {"content": {"mod": "pane"}, "height": 30, "position": "top", "reveal": "always"}}}}, {"id": "panel", "type": "column", "hidden": true, "size": {"px": 368}, "min": 280, "max": 900, "children": [{"id": "panel-body", "type": "stack", "active": "files", "children": [{"id": "files", "type": "block", "content": {"mod": "files"}}, {"id": "changes", "type": "block", "content": {"mod": "changes"}}]}]}]}, {"id": "status", "type": "block", "size": {"px": 28}, "content": {"mod": "workspace-status"}}]}]});
+
+const SUITES = {
+  layout(assert) {
+      const p1 = L.planUsageLayout(null, MAIN, "main");
+      assert(p1.ok && p1.created && p1.changed, "first run creates main-usage");
+      const doc = JSON.parse(p1.text);
+      const b = L.usageBlocksIn(doc);
+      assert(b.bar && b.panel, "bar and panel blocks present");
+      assert(L.findLayoutNode(doc, "ai-usage-panel").hidden === false, "panel visible on first setup");
+      const st = L.findLayoutNode(doc, "status");
+      assert(st.type === "row" && st.children[0].content.mod === "workspace-status" && st.children[1].id === "ai-usage-bar", "status wrapped in row: workspace-status + bar");
+      assert(L.findLayoutNode(doc, "work-body").children.at(-1).id === "ai-usage-panel", "panel appended to work-body");
+      assert(L.layoutHasAnchors(JSON.parse(MAIN)) && !L.usageBlocksIn(JSON.parse(MAIN)).bar, "source doc not mutated");
+      const p2 = L.planUsageLayout(p1.text, null, "main");
+      assert(p2.ok && !p2.created && !p2.changed && p2.text === p1.text, "re-run is a no-op");
+      const d2 = JSON.parse(p1.text);
+      L.findLayoutNode(d2, "ai-usage-panel").hidden = true;
+      L.findLayoutNode(d2, "ai-usage-panel").size = { px: 500 };
+      const srow = L.findLayoutNode(d2, "status"); srow.children = srow.children.filter((c) => c.id !== "ai-usage-bar");
+      const p3 = L.planUsageLayout(JSON.stringify(d2), null, "main");
+      const d3 = JSON.parse(p3.text);
+      const pn = L.findLayoutNode(d3, "ai-usage-panel");
+      assert(p3.changed && L.usageBlocksIn(d3).bar && pn.hidden === true && pn.size.px === 500, "repair re-adds bar, keeps user's panel state");
+      const p4 = L.planUsageLayout(null, JSON.stringify({ id: "root", type: "row", children: [] }), "terminals");
+      assert(!p4.ok && /status/.test(p4.error), "layout without anchors refused");
+      assert(!L.planUsageLayout(null, null, "nope").ok, "missing source refused");
+      assert(!L.planUsageLayout(null, "{oops", "main").ok, "invalid JSON refused");
+        },
+
+  forecast(assert) {
+      const now = 10 * 3600e3, M = 60e3;
+      // 60% -> 40% over 60 min: 20%/h, 40% left => ~2h; reset in 5h => runs out first
+      const hist = [{ at: now - 60 * M, rem: 0.6 }, { at: now - 30 * M, rem: 0.5 }];
+      const p = estimateBurnEta(hist, 0.4, now + 300 * M, now);
+      assert(p && p.willDepleteBeforeReset && Math.abs(p.etaMs - 120 * M) < M, "ETA ~2h, before 5h reset");
+      assert(/^Empty in ~/.test(p.label) && /resets in/.test(p.label), "label: " + p.label);
+      const q = estimateBurnEta(hist, 0.4, now + 60 * M, now);
+      assert(q && !q.willDepleteBeforeReset && /at this pace/.test(q.label), "reset first -> old label: " + q.label);
+      const e1 = { key: "a" }, e2 = { key: "b" };
+      const live = [{ entry: e1, snap: { lowestRemaining: 0.4, nextResetMs: now + 300 * M } }, { entry: e2, snap: { lowestRemaining: 0.9, nextResetMs: now + 300 * M } }];
+      assert(groupDepletionForecast(live, { a: hist }, now) === null, "healthy second account -> no group forecast");
+      const hist2 = [{ at: now - 60 * M, rem: 0.95 }, { at: now - 30 * M, rem: 0.92 }];
+      const live2 = [live[0], { entry: e2, snap: { lowestRemaining: 0.9, nextResetMs: now + 9000 * M } }];
+      const g = groupDepletionForecast(live2, { a: hist, b: hist2 }, now);
+      assert(g && Math.abs(g.etaMs - 1080 * M) < M, "both at risk (2h, 18h) -> longest ETA 18h");
+      const live4 = [live[0], { entry: e2, snap: { lowestRemaining: 0.9, nextResetMs: now + 300 * M } }];
+      assert(groupDepletionForecast(live4, { a: hist, b: hist2 }, now) === null, "second account resets before its 18h ETA -> null");
+      const hist3 = [{ at: now - 60 * M, rem: 0.8 }, { at: now - 30 * M, rem: 0.7 }];
+      const live3 = [live[0], { entry: e2, snap: { lowestRemaining: 0.6, nextResetMs: now + 600 * M } }];
+      const g3 = groupDepletionForecast(live3, { a: hist, b: hist3 }, now);
+      assert(g3 && Math.abs(g3.etaMs - 180 * M) < M, "both at risk -> longest ETA (3h)");
+      assert(groupDepletionForecast([], {}, now) === null && groupDepletionForecast(live, {}, now) === null, "no history -> null");
+        },
+
+  alerts(assert) {
+    assert(quotaAlertTag(0.5, 0.2, 0.2) === "low", "crossing down to the threshold -> low");
+    assert(quotaAlertTag(0.2, 0.1, 0.2) === null, "already low -> no repeat");
+    assert(quotaAlertTag(0.1, 0.95, 0.2) === "reset", "low -> 95% -> reset");
+    assert(quotaAlertTag(0.1, 0.5, 0.2) === null, "partial recovery -> nothing");
+    assert(quotaAlertTag(0.5, 0.1, 0) === null, "threshold 0 disables alerts");
+    assert(isMajorIncident({ indicator: "critical" }) && isMajorIncident({ indicator: "major" }), "major/critical are major");
+    assert(!isMajorIncident({ indicator: "minor" }) && !isMajorIncident(null), "minor/none are not");
+  },
+
+  badge(assert) {
+    const b = (o) => badgeText({ mode: "low", threshold: 0.2, fractions: [0.9, 0.15], majorIncident: false, ...o });
+    assert(b() === "15%", "low mode under threshold -> lowest %");
+    assert(b({ fractions: [0.9, 0.5] }) === null, "low mode, all healthy -> no badge");
+    assert(b({ fractions: [0.9, 0.5], majorIncident: true }) === "!", "healthy + major incident -> !");
+    assert(b({ mode: "always", fractions: [0.9, 0.5] }) === "50%", "always -> lowest %");
+    assert(b({ mode: "off", majorIncident: true }) === null, "off -> nothing");
+    assert(b({ fractions: [] }) === null && b({ fractions: [NaN, undefined] }) === null, "no data -> no badge");
+    assert(b({ mode: "always", fractions: [1.4, -0.2] }) === "0%", "fractions clamped to 0..1");
+  },
+};
+
+export default class UnitTests extends View {
+  init() {
+    const out = [];
+    let failed = false;
+    for (const [name, run] of Object.entries(SUITES)) {
+      const assert = (c, m) => {
+        if (!c) throw new Error(`FAIL [${name}] ${m}`);
+        out.push(`ok   [${name}] ${m}`);
+      };
+      try {
+        if (CANARY && name === "layout") assert(false, "CANARY (expected failure)");
+        run(assert);
+      } catch (e) {
+        failed = true;
+        out.push(String(e?.message || e));
+      }
+    }
+    out.push(failed ? "FAILED" : "ALL PASSED");
+    writeTextFile(RESULT_PATH, out.join("\n") + "\n", null);
+  }
+  render() {
+    return div().child("unit tests");
+  }
+}

@@ -57,6 +57,9 @@ import {
   formatTokensCompact,
   groupDepletionForecast,
   healthColor,
+  badgeText,
+  isMajorIncident,
+  quotaAlertTag,
 } from "./format.js";
 import * as fs from "fs/promises";
 import {
@@ -935,9 +938,7 @@ export default class AIUsageMonitor extends View {
     const prevRem = clampFraction(prevSnap.lowestRemaining);
     const nextRem = clampFraction(nextSnap.lowestRemaining);
 
-    let tag = null;
-    if (prevRem > threshold && nextRem <= threshold) tag = "low";
-    else if (prevRem <= threshold && nextRem >= 0.9) tag = "reset";
+    const tag = quotaAlertTag(prevRem, nextRem, threshold);
     if (!tag) return;
 
     const alertId = `${entry.key}::${tag}::${threshold}::${nextSnap.nextResetMs || "none"}`;
@@ -1005,7 +1006,7 @@ export default class AIUsageMonitor extends View {
     if (!prefs.alertToast) return;
     for (const [pid, inc] of Object.entries(next || {})) {
       const ind = inc?.indicator;
-      if (ind !== "major" && ind !== "critical") continue;
+      if (!isMajorIncident(inc)) continue;
       if (prev?.[pid]?.indicator === ind) continue;
       const provider = getProvider(pid);
       if (!provider) continue;
@@ -1030,22 +1031,15 @@ export default class AIUsageMonitor extends View {
     let text = null;
     if (prefs.badgeMode !== "off") {
       const groups = this.barProviderGroups(this.activeSpaceMachine(), this.readSnapshots());
-      let lowest = null;
-      for (const g of groups) {
-        const frac = clampFraction(g.summary.maxFrac);
-        if (lowest === null || frac < lowest) lowest = frac;
-      }
-      const low = lowest !== null && prefs.alertThreshold > 0 && lowest <= prefs.alertThreshold;
-      if (lowest !== null && (prefs.badgeMode === "always" || low)) {
-        text = `${Math.round(lowest * 100)}%`;
-      } else {
-        const visible = new Set(this.visibleProviders().map((p) => p.id));
-        const incidents = this.readIncidentsMap();
-        const major = Object.entries(incidents).some(
-          ([pid, inc]) => visible.has(pid) && (inc?.indicator === "major" || inc?.indicator === "critical"),
-        );
-        if (major) text = "!";
-      }
+      const visible = new Set(this.visibleProviders().map((p) => p.id));
+      text = badgeText({
+        mode: prefs.badgeMode,
+        threshold: prefs.alertThreshold,
+        fractions: groups.map((g) => g.summary.maxFrac),
+        majorIncident: Object.entries(this.readIncidentsMap()).some(
+          ([pid, inc]) => visible.has(pid) && isMajorIncident(inc),
+        ),
+      });
     }
     if (text === this.lastBadge) return;
     this.lastBadge = text;

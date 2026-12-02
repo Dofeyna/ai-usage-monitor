@@ -377,3 +377,35 @@ export function groupDepletionForecast(live, historyMap, now = Date.now()) {
   }
   return best;
 }
+
+/**
+ * Which quota alert a refresh triggers: "low" when the remaining fraction
+ * crosses down through the threshold, "reset" when an account that was low is
+ * back to 90%+, otherwise null.
+ */
+export function quotaAlertTag(prevRemaining, nextRemaining, threshold) {
+  if (!(threshold > 0)) return null;
+  const prev = clampFraction(prevRemaining);
+  const next = clampFraction(nextRemaining);
+  if (prev > threshold && next <= threshold) return "low";
+  if (prev <= threshold && next >= 0.9) return "reset";
+  return null;
+}
+
+export function isMajorIncident(incident) {
+  return incident?.indicator === "major" || incident?.indicator === "critical";
+}
+
+/**
+ * Dock badge text. mode: "off" | "low" | "always". fractions: the remaining
+ * fraction of each bar group. Shows the lowest percentage when it is at or
+ * under the alert threshold (or always), else "!" for a major incident, else null.
+ */
+export function badgeText({ mode, threshold, fractions, majorIncident }) {
+  if (mode === "off") return null;
+  const valid = (fractions || []).filter((f) => typeof f === "number" && Number.isFinite(f));
+  const lowest = valid.length ? Math.min(...valid.map(clampFraction)) : null;
+  const low = lowest !== null && threshold > 0 && lowest <= threshold;
+  if (lowest !== null && (mode === "always" || low)) return `${Math.round(lowest * 100)}%`;
+  return majorIncident ? "!" : null;
+}
