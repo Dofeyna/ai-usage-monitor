@@ -17,6 +17,11 @@ export const BAR_WINDOWS = [
 ];
 export const MONTHLY_BUDGET_PRESETS = [0, 20, 100, 200];
 
+/** Providers by name, for the show/hide lists. */
+function providersByName() {
+  return [...PROVIDERS].sort((a, b) => a.shortName.localeCompare(b.shortName));
+}
+
 export function renderProviderPicker(view, t) {
   const stop = (_e, cx) => cx.stop_propagation();
   const visibleIds = new Set(view.visibleProviders().map((p) => p.id));
@@ -97,7 +102,7 @@ export function renderProviderPicker(view, t) {
         .gap(5)
         .flex_wrap()
         .children(
-          PROVIDERS.map((p) => {
+          providersByName().map((p) => {
             const on = visibleIds.has(p.id);
             const hasProfile = lockedByProfile.has(p.id);
             return h_flex()
@@ -280,7 +285,7 @@ export function renderSettingsView(view, t) {
             .gap(5)
             .flex_wrap()
             .children(
-              PROVIDERS.map((p) => {
+              providersByName().map((p) => {
                 const on = visibleIds.has(p.id);
                 return h_flex()
                   .id(`settings-prov-${p.id}`)

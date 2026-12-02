@@ -6,7 +6,7 @@ import { writeTextFile } from "herdr";
 import * as L from "./layoutSetup.js";
 import { planDetection, providersFromAgents, DETECT_SIGNALS } from "./providers/detect.js";
 import { PROVIDERS } from "./providers/index.js";
-import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident } from "./format.js";
+import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
 const CANARY = "__CANARY__" === "1";
@@ -112,6 +112,15 @@ SUITES.detect = (assert) => {
   const ids = PROVIDERS.map((x) => x.id);
   assert(ids.every((id) => DETECT_SIGNALS[id]) && Object.keys(DETECT_SIGNALS).every((id) => ids.includes(id)),
     "every provider has detection signals, and no stray ids");
+};
+
+SUITES.reorder = (assert) => {
+  const ids = ["antigravity", "claude", "grok", "codex"];
+  assert(reorderIds(ids, "codex", "claude").join() === "antigravity,codex,claude,grok", "drag left lands before the target");
+  assert(reorderIds(ids, "antigravity", "grok").join() === "claude,grok,antigravity,codex", "drag right lands after the target");
+  assert(reorderIds(ids, "claude", "claude").join() === ids.join(), "drop on itself -> unchanged");
+  assert(reorderIds(ids, "nope", "claude").join() === ids.join(), "unknown id -> unchanged");
+  assert(ids.join() === "antigravity,claude,grok,codex", "input not mutated");
 };
 
 export default class UnitTests extends View {

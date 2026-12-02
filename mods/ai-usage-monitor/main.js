@@ -63,6 +63,7 @@ import {
   badgeText,
   isMajorIncident,
   quotaAlertTag,
+  reorderIds,
 } from "./format.js";
 import * as fs from "fs/promises";
 import {
@@ -459,6 +460,7 @@ export default class AIUsageMonitor extends View {
     this.showSettings = Boolean(p?.settings);
     this.showProviderPicker = false;
     this.lastBadge = undefined;
+    this.providerDrag = null;
     this.draftProvider = "claude";
     this.draftMachine = "local";
     this.profileStatusMsg = null;
@@ -861,6 +863,9 @@ export default class AIUsageMonitor extends View {
       badgeMode: BADGE_MODES.includes(raw.badgeMode) ? raw.badgeMode : "low",
       monthlyBudgetUsd,
       enabledProviders,
+      providerOrder: Array.isArray(raw.providerOrder)
+        ? raw.providerOrder.filter((id) => validIds.has(id))
+        : [],
     };
   }
 
@@ -874,7 +879,65 @@ export default class AIUsageMonitor extends View {
     for (const acc of this.readCustomAccounts()) {
       if (acc.enabled !== false) enabled.add(acc.provider);
     }
-    return PROVIDERS.filter((p) => enabled.has(p.id));
+    return this.orderedProviders().filter((p) => enabled.has(p.id));
+  }
+
+  /** Every provider in the person's order (dragged tabs/cards), then the default order. */
+  orderedProviders() {
+    const order = this.readPrefs().providerOrder;
+    const rank = (id) => {
+      const i = order.indexOf(id);
+      return i === -1 ? order.length + PROVIDERS.findIndex((p) => p.id === id) : i;
+    };
+    return [...PROVIDERS].sort((a, b) => rank(a.id) - rank(b.id));
+  }
+
+  /** Moves provider `id` to where `targetId` is (before it when moving left, after when right). */
+  moveProvider(id, targetId) {
+    const ids = this.orderedProviders().map((p) => p.id);
+    const next = reorderIds(ids, id, targetId);
+    if (next.join() === ids.join()) return;
+    this.updatePrefs({ providerOrder: next });
+    this.syncBarLayout();
+  }
+
+  /**
+   * Makes a provider tab or card draggable onto another to reorder. A press
+   * starts tracking; hovering another provider marks it as the drop target;
+   * releasing anywhere drops. A plain click (no other provider hovered) still
+   * reaches the element's own on_click.
+   */
+  withProviderDrag(el, id, t) {
+    const d = this.providerDrag;
+    const dragging = Boolean(d?.moved);
+    return el
+      .on_mouse_down("left", () => {
+        this.providerDrag = { id, over: null, moved: false };
+      })
+      .on_mouse_move((e, cx) => {
+        const cur = this.providerDrag;
+        if (!cur) return;
+        if (e.pressed_button !== "left") {
+          this.providerDrag = null;
+          cx.notify();
+          return;
+        }
+        const over = cur.id === id ? null : id;
+        if (over !== cur.over) {
+          cur.over = over;
+          if (over) cur.moved = true;
+          cx.notify();
+        }
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        const cur = this.providerDrag;
+        if (!cur) return;
+        this.providerDrag = null;
+        if (cur.moved && cur.over) this.moveProvider(cur.id, cur.over);
+        cx.notify();
+      })
+      .when(dragging && d.id === id, (el) => el.opacity(0.45).cursor_grabbing())
+      .when(dragging && d.over === id, (el) => el.border_color(t.accent).bg(t.selected));
   }
 
   toggleProviderVisibility(id, cx) {
@@ -2503,7 +2566,7 @@ export default class AIUsageMonitor extends View {
                 : t.dim;
           const badgeText = sum ? sum.text : isLoad ? "…" : null;
 
-          return h_flex()
+          const tab = h_flex()
             .id(`provider-tab-${p.id}`)
             .h(26)
             .px(8)
@@ -2528,6 +2591,7 @@ export default class AIUsageMonitor extends View {
             .when(Boolean(badgeText), (el) =>
               el.child(div().text_size(10).text_color(t.muted).child(badgeText)),
             );
+          return this.withProviderDrag(tab, p.id, t);
         }),
       )
       .child(

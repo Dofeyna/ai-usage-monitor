@@ -409,3 +409,18 @@ export function badgeText({ mode, threshold, fractions, majorIncident }) {
   if (lowest !== null && (mode === "always" || low)) return `${Math.round(lowest * 100)}%`;
   return majorIncident ? "!" : null;
 }
+
+/**
+ * Moves `id` to where `targetId` is: before it when moving left, after it when
+ * moving right (the usual drag-to-reorder result). Returns a new array, or the
+ * same order when either id is missing.
+ */
+export function reorderIds(ids, id, targetId) {
+  const from = ids.indexOf(id);
+  const to = ids.indexOf(targetId);
+  if (from === -1 || to === -1 || from === to) return [...ids];
+  const next = [...ids];
+  next.splice(from, 1);
+  next.splice(to, 0, id);
+  return next;
+}

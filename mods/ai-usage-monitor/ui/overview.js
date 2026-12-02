@@ -434,7 +434,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
             const runBadge = renderRunningBadge(t, runningCounts[provider.id]);
             const backoffBadge = renderBackoffBadge(t, backoffs[entry.key], view.now);
 
-            return v_flex()
+            const card = v_flex()
               .id(`ov-card-${entry.key}`)
               .p(10)
               .gap(6)
@@ -529,6 +529,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
                     .child(pace.label),
                 ),
               );
+            return view.withProviderDrag(card, provider.id, t);
           }),
         ),
     )
