@@ -11,10 +11,15 @@ A native [Herdr](https://herdr.dev) cross-tab side panel, floating window, and b
 - **Codex (`CDX`)** — Official `codex app-server --stdio` JSON-RPC (`account/rateLimits/read`) for 5-hour/weekly windows, plan, and free reset credits.
 
 ### Optional Providers (Opt-in via `+`)
-Hidden by default so unused providers never clutter your tabs or run background checks — click **`+`** in the tab bar (or **Profiles** in the header) anytime to add or hide any provider:
+Hidden by default so unused providers never clutter your tabs or run background checks — click **`+`** in the tab bar (or **Profiles** in the header) anytime to add or hide any of the 12 supported providers:
 - **GitHub Copilot (`COP`)** — Read-only `/copilot_internal/user` quota snapshots (premium interactions, chat, completions, monthly reset) via `~/.config/github-copilot/` or `gh auth token`.
+- **Cursor (`CUR`)** — Read-only `/api/usage` monthly fast-request quota using your local Cursor desktop login (`state.vscdb`).
 - **OpenRouter (`OR`)** — Read-only `/api/v1/credits` and `/api/v1/auth/key` prepaid balance via `OPENROUTER_API_KEY` or `~/.openrouter/api_key`.
+- **DeepSeek (`DSK`)** — Official `/user/balance` prepaid wallet balance via `DEEPSEEK_API_KEY` or `~/.deepseek/api_key`.
+- **Kimi / Moonshot (`KMI`)** — Official `/v1/users/me/balance` prepaid wallet balance (`.ai` or `.cn`) via `MOONSHOT_API_KEY` or `~/.moonshot/api_key`.
+- **OpenAI API (`OAI`)** — Official `/v1/organization/costs` month-to-date USD spend via `OPENAI_ADMIN_KEY` (or `~/.openai/admin_key`, with optional `OPENAI_MONTHLY_BUDGET` cap).
 - **Ollama (`OLM`)** — Queries local `http://127.0.0.1:11434` (`/api/ps` & `/api/tags`) to display loaded models, VRAM usage, and system RAM headroom.
+- **LM Studio (`LMS`)** — Queries local `http://127.0.0.1:1234` (`/api/v0/models`) to report loaded local models, quantization, and context lengths.
 
 > You can show or hide **any** provider (including the core 4) via the **`+`** button in the tab bar, and providers not installed on the active space's machine are automatically hidden from the bottom bar and hover card.
 
@@ -22,16 +27,17 @@ Hidden by default so unused providers never clutter your tabs or run background 
 
 - **"All" Overview Dashboard (`0`)** — Single-screen view of every live provider and account with progress bars, next reset timers, burn-rate ETAs, host health, and low-quota switch suggestions.
 - **Quiet Bottom Bar + Read-Only HoverCard** — Compact inline indicators (`● AGY 95%  ● CLD 42–97%  ● GRK 98%  ● CDX 99%`) docked beside Herdr's `workspace-status` bar:
+  - **3 Bar Density Modes** — Switch between `Minimal` (single active/lowest pill), `Compact` (all active providers), and `Detailed` (inline reset timers) in **Profiles**.
   - Auto-resizes to fit available providers and **auto-hides** on spaces with no detected models so `⌘K commands` stays flush on the right.
   - **Active-agent highlight** — highlights whichever provider is running in your focused Herdr pane.
-  - **Low-quota countdown & one-time alert sound** — displays an inline reset countdown when all accounts for a provider drop below your threshold (`Off` / `10%` / `20%` / `30%`).
+  - **Low-quota & Reset-Ready Alerts** — shows an inline reset countdown + one-time sound when crossing below your threshold (`Off` / `10%` / `20%` / `30%`), and plays a gentle `"done"` chime when a depleted quota resets back to `≥ 90%`.
   - **Read-only HoverCard** — shows all available providers & accounts stacked with 5h/7d windows, plan/account tags, credits, burn-rate pace, reset countdowns, and a host health footer (`CPU % · RAM % · Tailscale IP`).
 - **Persistent Cross-Tab Side Panel (`Cmd+Shift+U`)** — Docked inside the `main-usage` layout beside your tabs so it stays open across every tab and space until you close it.
-- **Multi-Account & Multi-Machine Support** — Compare all connected Herdr machines (`all` mode in the header) and/or configure multiple local profiles (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`, `COPILOT_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `OLLAMA_HOST`).
-- **Customizable Provider List (`+`)** — Only the 4 core subscriptions are shown by default; click **`+`** at the end of the tab strip to enable Copilot, OpenRouter, or Ollama (or hide any provider you don't use).
-- **In-Panel Profile Manager & Alert Settings** — Click **Profiles** in the header to toggle visible providers, configure alert thresholds, toggle alert sounds, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
+- **Customizable Provider List (`+`) & Refresh Interval** — Only the 4 core subscriptions are shown by default; click **`+`** at the end of the tab strip to enable any of the 8 extra providers (or hide any provider you don't use), and click the header interval pill to cycle `1m` / `5m` / `15m` / `Off`.
+- **Multi-Account & Multi-Machine Support** — Compare all connected Herdr machines (`all` mode in the header) and/or configure multiple local profiles (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST`, `LMSTUDIO_HOST`).
+- **In-Panel Profile Manager & Alert Settings** — Click **Profiles** in the header to toggle visible providers, choose bottom-bar density, configure alert thresholds, toggle alert sounds, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
 - **One-Click Account Launch** — Click **Launch** on any account card (or switch suggestion) to open a new Herdr tab running that agent with its profile environment already exported.
-- **24-Hour Quota Timeline Sparkline** — Persists rolling snapshots across restarts in `localStorage` and renders a native 24-bar hourly timeline inside every provider and account card.
+- **24-Hour Quota Timeline Sparkline & Daily Burn** — Persists rolling snapshots across restarts in `localStorage` and renders a native 24-bar hourly timeline plus `Today -X%` burn total inside every provider and account card.
 
 ## Installation (on the machine running Herdr.app)
 

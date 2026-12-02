@@ -148,10 +148,45 @@ export function formatCreditsTag(providerId, credits) {
   if (providerId === "openrouter" && credits.display && credits.display !== "—") {
     return credits.display;
   }
+  if ((providerId === "deepseek" || providerId === "kimi" || providerId === "openai-api") && credits.display) {
+    return credits.display;
+  }
+  if (providerId === "cursor" && credits.display && credits.display.includes("/")) {
+    return `${credits.display} req`;
+  }
   if (providerId === "ollama" && credits.display && credits.display !== "0 GB") {
     return `${credits.display} VRAM`;
   }
+  if (providerId === "lmstudio" && credits.display && credits.display !== "0") {
+    return `${credits.display} loaded`;
+  }
   return "";
+}
+
+export function computeDailyBurn(history, currentFrac, now = Date.now()) {
+  if (!Array.isArray(history) || history.length === 0) return 0;
+  const startOfDay = new Date(now);
+  startOfDay.setHours(0, 0, 0, 0);
+  const cutoff = startOfDay.getTime();
+
+  const pts = history
+    .filter((pt) => pt && typeof pt.at === "number" && typeof pt.rem === "number" && pt.at >= cutoff && pt.at <= now)
+    .sort((a, b) => a.at - b.at);
+
+  if (typeof currentFrac === "number" && Number.isFinite(currentFrac)) {
+    const last = pts[pts.length - 1];
+    if (!last || now - last.at > 1000) {
+      pts.push({ at: now, rem: clampFraction(currentFrac) });
+    }
+  }
+  if (pts.length < 2) return 0;
+
+  let burned = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const delta = clampFraction(pts[i - 1].rem) - clampFraction(pts[i].rem);
+    if (delta > 0.002) burned += delta;
+  }
+  return Math.round(burned * 100);
 }
 
 export function buildSparkline(history, currentFrac, now = Date.now(), slotCount = 24) {

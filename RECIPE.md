@@ -1,6 +1,6 @@
 # AI Usage Monitor
 
-A native Herdr cross-tab side panel, floating window, and auto-sizing bottom status-bar glimpse for monitoring AI subscription quotas, API balances, local Ollama VRAM, rolling reset timers, burn-rate ETAs, and host health across **Antigravity**, **Claude Code**, **Grok**, **Codex**, **GitHub Copilot**, **OpenRouter**, and **Ollama** — with multi-machine and multi-account support and zero tokens burned.
+A native Herdr cross-tab side panel, floating window, and auto-sizing bottom status-bar glimpse for monitoring AI subscription quotas, API balances, local model VRAM, rolling reset timers, burn-rate ETAs, daily burn, and host health across **12 providers** (**Antigravity**, **Claude Code**, **Grok**, **Codex** by default, plus opt-in **GitHub Copilot**, **Cursor**, **OpenRouter**, **DeepSeek**, **Kimi/Moonshot**, **OpenAI API**, **Ollama**, and **LM Studio**) — with multi-machine and multi-account support and zero tokens burned.
 
 ![AI Usage Monitor](preview.png)
 
@@ -19,7 +19,7 @@ Docked beside `workspace-status` in the `main-usage` layout (`28px` tall, `chrom
 ### 2. Persistent Cross-Tab Side Panel (`props: { mode: "panel" }`) & Full Pane / Floating Window
 Inside the full-height container (`background` fill, `foreground` text; `rounded(10)` + 1px `border` when docked as `ai-usage-panel`):
 - **Header bar** (`chrome` fill, 1px bottom `border`): gauge icon, title **"AI Usage Monitor"**, relative sync age, machine scope pill (`auto · <host>` / `all (N)` / `local` / remotes), `5m` / `Off` auto-refresh toggle, **Profiles** settings toggle, spinning refresh button, and `Dock` / `×` controls for overlay/panel modes.
-- **Customizable tab strip** (`surface` fill): **`All`** overview tab (with live account count), your enabled providers (defaults to the 4 core subscriptions: `Antigravity`, `Claude`, `Grok`, `Codex`), and a **`+`** button that opens an inline **Show / hide providers** bar so you can opt into `Copilot`, `OpenRouter`, and `Ollama` or hide any provider you don't use. Each visible tab shows a health dot (`done` / `working` / `blocked` / `dim`) and compact summary (`97%`, `14–97%`, or `97%×2`).
+- **Customizable tab strip** (`surface` fill): **`All`** overview tab (with live account count), your enabled providers (defaults to the 4 core subscriptions: `Antigravity`, `Claude`, `Grok`, `Codex`), and a **`+`** button that opens an inline **Show / hide providers** bar so you can opt into `Copilot`, `Cursor`, `OpenRouter`, `DeepSeek`, `Kimi`, `OpenAI API`, `Ollama`, and `LM Studio` or hide any provider you don't use. Each visible tab shows a health dot (`done` / `working` / `blocked` / `dim`) and compact summary (`97%`, `14–97%`, or `97%×2`).
 - **`All` Overview body**:
   - **Switch Suggestion Banner** (when any account is at or below the alert threshold and a healthy `≥ 50%` alternative exists) with one-click **Open** launch buttons.
   - 3-card summary strip (`LIVE ACCOUNTS`, `LOWEST QUOTA`, `NEXT RESET`).

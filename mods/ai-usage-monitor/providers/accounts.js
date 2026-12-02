@@ -7,8 +7,13 @@ const VALID_PROVIDERS = new Set([
   "grok",
   "codex",
   "copilot",
+  "cursor",
   "openrouter",
+  "deepseek",
+  "kimi",
+  "openai-api",
   "ollama",
+  "lmstudio",
 ]);
 
 export const ACCOUNTS_FILENAME = "ai-usage-accounts.json";
@@ -219,8 +224,12 @@ export function buildLaunchArgv(provider, entry) {
       env.CODEX_HOME = entry.configDir;
     } else if (provider.id === "copilot" && !env.COPILOT_CONFIG_DIR) {
       env.COPILOT_CONFIG_DIR = entry.configDir;
+    } else if (provider.id === "cursor" && !env.CURSOR_CONFIG_DIR) {
+      env.CURSOR_CONFIG_DIR = entry.configDir;
     } else if (provider.id === "ollama" && !env.OLLAMA_HOST && /^https?:\/\//i.test(entry.configDir)) {
       env.OLLAMA_HOST = entry.configDir;
+    } else if (provider.id === "lmstudio" && !env.LMSTUDIO_HOST && /^https?:\/\//i.test(entry.configDir)) {
+      env.LMSTUDIO_HOST = entry.configDir;
     } else if ((provider.id === "antigravity" || provider.id === "grok") && !env.HOME) {
       env.HOME = entry.configDir;
     }

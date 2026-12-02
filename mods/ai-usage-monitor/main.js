@@ -46,6 +46,7 @@ import {
   formatCreditsTag,
   estimateBurnEta,
   buildSparkline,
+  computeDailyBurn,
   findSwitchSuggestion,
   healthColor,
   windowLabel,
@@ -59,9 +60,10 @@ const LOCAL_HISTORY_KEY = "ai-usage-monitor.history.24h.v1";
 const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
 const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
 const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
-const AUTO_POLL_MS = 5 * 60 * 1000;
 const CLOCK_TICK_MS = 60 * 1000;
 const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
+const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
+const BAR_DENSITIES = ["minimal", "compact", "detailed"];
 const DEFAULT_ENABLED_PROVIDERS = PROVIDERS.filter((p) => !p.optional).map((p) => p.id);
 
 function findLayoutNode(node, id) {
@@ -82,7 +84,9 @@ function matchProviderFromText(text) {
   if (/\bgrok\b/.test(s)) return "grok";
   if (/\b(agy|antigravity)\b/.test(s)) return "antigravity";
   if (/\bcopilot\b/.test(s)) return "copilot";
+  if (/\bcursor\b/.test(s)) return "cursor";
   if (/\bollama\b/.test(s)) return "ollama";
+  if (/\b(lms|lmstudio|lm-studio)\b/.test(s)) return "lmstudio";
   return null;
 }
 
@@ -365,7 +369,7 @@ export default class AIUsageMonitor extends View {
       this.lastScopeKey = this.scopeKey();
       this.refreshAccountsConfig(cx, false);
       const currentPrefs = this.readPrefs();
-      if (currentPrefs.autoRefresh !== false) {
+      if (currentPrefs.refreshIntervalMin > 0) {
         this.refreshAll(cx, false);
         return;
       }
@@ -401,6 +405,14 @@ export default class AIUsageMonitor extends View {
       typeof raw.alertThreshold === "number" && ALERT_THRESHOLDS.includes(raw.alertThreshold)
         ? raw.alertThreshold
         : 0.2;
+    const refreshIntervalMin =
+      typeof raw.refreshIntervalMin === "number" &&
+      REFRESH_INTERVALS_MIN.includes(raw.refreshIntervalMin)
+        ? raw.refreshIntervalMin
+        : raw.autoRefresh === false
+          ? 0
+          : 5;
+    const barDensity = BAR_DENSITIES.includes(raw.barDensity) ? raw.barDensity : "compact";
     const validIds = new Set(PROVIDERS.map((p) => p.id));
     const enabledProviders = Array.isArray(raw.enabledProviders)
       ? raw.enabledProviders.filter((id) => validIds.has(id))
@@ -408,11 +420,18 @@ export default class AIUsageMonitor extends View {
     return {
       selectedId: raw.selectedId || "all",
       machineMode: raw.machineMode || "auto",
-      autoRefresh: raw.autoRefresh !== false,
+      autoRefresh: refreshIntervalMin > 0,
+      refreshIntervalMin,
+      barDensity,
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
       enabledProviders,
     };
+  }
+
+  pollIntervalMs() {
+    const mins = this.readPrefs().refreshIntervalMin;
+    return (mins > 0 ? mins : 5) * 60 * 1000;
   }
 
   visibleProviders() {
@@ -697,8 +716,19 @@ export default class AIUsageMonitor extends View {
     if (!prevSnap || !nextSnap) return;
     const prevRem = clampFraction(prevSnap.lowestRemaining);
     const nextRem = clampFraction(nextSnap.lowestRemaining);
-    if (prevRem <= threshold || nextRem > threshold) return;
-    const alertId = `${key}::${threshold}::${nextSnap.nextResetMs || "none"}`;
+
+    let sound = null;
+    let tag = null;
+    if (prevRem > threshold && nextRem <= threshold) {
+      sound = "blocked";
+      tag = "low";
+    } else if (prevRem <= threshold && nextRem >= 0.9) {
+      sound = "done";
+      tag = "reset";
+    }
+    if (!sound) return;
+
+    const alertId = `${key}::${tag}::${threshold}::${nextSnap.nextResetMs || "none"}`;
     const alerted = readSharedObject(SHARED_ALERTS_KEY, {});
     if (alerted[alertId]) return;
     const now = Date.now();
@@ -709,7 +739,7 @@ export default class AIUsageMonitor extends View {
     pruned[alertId] = now;
     setShared(SHARED_ALERTS_KEY, pruned);
     try {
-      playSound("blocked");
+      playSound(sound);
     } catch {
       // Ignore if sound playback is unavailable.
     }
@@ -872,24 +902,37 @@ export default class AIUsageMonitor extends View {
     return groups;
   }
 
+  selectMinimalBarGroup(groups, activeId) {
+    if (!groups.length) return null;
+    const active = activeId ? groups.find((g) => g.provider.id === activeId) : null;
+    if (active) return active;
+    return [...groups].sort((a, b) => a.summary.maxFrac - b.summary.maxFrac)[0];
+  }
+
   desiredBarWidth(groups) {
     if (!groups.length) return 0;
-    const threshold = this.readPrefs().alertThreshold;
+    const prefs = this.readPrefs();
+    const threshold = prefs.alertThreshold;
+    const density = prefs.barDensity;
     const activeId = this.activeAgentProviderId();
+
+    const shown =
+      density === "minimal"
+        ? [this.selectMinimalBarGroup(groups, activeId)].filter(Boolean)
+        : groups;
+
     let total = 22;
-    for (const g of groups) {
-      const allLow =
-        threshold > 0 &&
-        g.summary.maxFrac <= threshold &&
-        g.summary.soonestReset &&
-        g.summary.soonestReset > this.now;
+    for (const g of shown) {
+      const hasReset = Boolean(g.summary.soonestReset && g.summary.soonestReset > this.now);
+      const showInlineReset =
+        hasReset && (density === "detailed" || (threshold > 0 && g.summary.maxFrac <= threshold));
       const isMulti = g.live.length > 1;
       const isActive = g.provider.id === activeId;
-      total += allLow ? 136 : isMulti ? 94 : 76;
-      if (isActive) total += 10;
+      total += showInlineReset ? 136 : isMulti ? 94 : 76;
+      if (isActive && density !== "minimal") total += 10;
     }
-    total += (groups.length - 1) * 10;
-    return Math.min(560, Math.max(96, total));
+    total += (shown.length - 1) * 10;
+    return Math.min(620, Math.max(96, total));
   }
 
   syncBarLayout() {
@@ -939,9 +982,11 @@ export default class AIUsageMonitor extends View {
     cx.notify();
   }
 
-  toggleAutoRefresh(cx) {
-    const curr = this.readPrefs().autoRefresh !== false;
-    this.updatePrefs({ autoRefresh: !curr });
+  cycleRefreshInterval(cx) {
+    const curr = this.readPrefs().refreshIntervalMin;
+    const idx = REFRESH_INTERVALS_MIN.indexOf(curr);
+    const next = REFRESH_INTERVALS_MIN[(idx + 1) % REFRESH_INTERVALS_MIN.length];
+    this.updatePrefs({ refreshIntervalMin: next, autoRefresh: next > 0 });
     cx.notify();
   }
 
@@ -962,12 +1007,13 @@ export default class AIUsageMonitor extends View {
     const snaps = this.readSnapshots();
     const entries = this.entriesForProvider(id, machinesList);
     const now = Date.now();
+    const pollMs = this.pollIntervalMs();
 
     for (const entry of entries) {
       if (this.loading[entry.key]) continue;
       const snap = snaps[entry.key];
       const last = Math.max(this.lastPollAt[entry.key] || 0, snap?.fetchedAt || 0);
-      const polledRecently = last > 0 && now - last < AUTO_POLL_MS;
+      const polledRecently = last > 0 && now - last < pollMs;
       if (force || !polledRecently) {
         this.refreshEntry(entry, cx);
       }
@@ -1022,7 +1068,7 @@ export default class AIUsageMonitor extends View {
     const cached = this.readHealthMap()[mKey];
     const now = Date.now();
     const last = Math.max(this.lastHealthPollAt[mKey] || 0, cached?.fetchedAt || 0);
-    if (!force && last > 0 && now - last < AUTO_POLL_MS) return;
+    if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
 
     this.loadingHealth[mKey] = true;
     this.lastHealthPollAt[mKey] = now;
@@ -1142,7 +1188,12 @@ export default class AIUsageMonitor extends View {
 
   renderSparkline(t, idPrefix, history, currentFrac) {
     const spark = buildSparkline(history, currentFrac, this.now, 24);
+    const dailyBurn = computeDailyBurn(history, currentFrac, this.now);
     const barMaxPx = 22;
+    const rightParts = [];
+    if (dailyBurn > 0) rightParts.push(`Today -${dailyBurn}%`);
+    if (spark.hasHistory) rightParts.push(`${spark.minPct}%–${spark.maxPct}%`);
+    const rightText = rightParts.length > 0 ? rightParts.join(" · ") : "Collecting hourly samples";
 
     return v_flex()
       .id(`sparkline-${idPrefix}`)
@@ -1158,15 +1209,7 @@ export default class AIUsageMonitor extends View {
           .justify_between()
           .text_size(10)
           .child(div().font_medium().text_color(t.muted).child("24h Quota Timeline"))
-          .child(
-            div()
-              .text_color(t.dim)
-              .child(
-                spark.hasHistory
-                  ? `${spark.minPct}%–${spark.maxPct}%`
-                  : "Collecting hourly samples",
-              ),
-          ),
+          .child(div().text_color(t.dim).child(rightText)),
       )
       .child(
         h_flex()
@@ -1419,8 +1462,14 @@ export default class AIUsageMonitor extends View {
         .border_color(t.border);
     }
 
-    const threshold = this.readPrefs().alertThreshold;
+    const prefs = this.readPrefs();
+    const threshold = prefs.alertThreshold;
+    const density = prefs.barDensity;
     const activeAgentId = this.activeAgentProviderId();
+    const shownGroups =
+      density === "minimal"
+        ? [this.selectMinimalBarGroup(groups, activeAgentId)].filter(Boolean)
+        : groups;
 
     const trigger = h_flex()
       .id("ai-usage-bar-trigger")
@@ -1430,15 +1479,16 @@ export default class AIUsageMonitor extends View {
       .items_center()
       .justify_end()
       .children(
-        groups.map((g) => {
+        shownGroups.map((g) => {
           const bestFrac = g.summary.maxFrac;
           const allLow = threshold > 0 && bestFrac <= threshold;
-          const isActive = g.provider.id === activeAgentId;
+          const isActive = g.provider.id === activeAgentId && density !== "minimal";
           const dotColor = healthColor(t, bestFrac);
           const valColor =
             bestFrac <= 0.4 ? healthColor(t, bestFrac) : isActive ? t.foreground : t.muted;
-          const lowCountdown =
-            allLow && g.summary.soonestReset && g.summary.soonestReset > this.now
+          const hasReset = Boolean(g.summary.soonestReset && g.summary.soonestReset > this.now);
+          const inlineReset =
+            hasReset && (density === "detailed" || allLow)
               ? `· ${formatDuration(g.summary.soonestReset - this.now)}`
               : "";
 
@@ -1462,8 +1512,8 @@ export default class AIUsageMonitor extends View {
                 .text_color(valColor)
                 .child(g.summary.text),
             )
-            .when(Boolean(lowCountdown), (el) =>
-              el.child(div().text_size(10).text_color(dotColor).child(lowCountdown)),
+            .when(Boolean(inlineReset), (el) =>
+              el.child(div().text_size(10).text_color(allLow ? dotColor : t.dim).child(inlineReset)),
             );
         }),
       );
@@ -1592,8 +1642,8 @@ export default class AIUsageMonitor extends View {
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_mouse_down("left", stop)
-          .on_click((_e, cx) => this.toggleAutoRefresh(cx))
-          .child(autoOn ? "5m" : "Off"),
+          .on_click((_e, cx) => this.cycleRefreshInterval(cx))
+          .child(autoOn ? `${this.readPrefs().refreshIntervalMin}m` : "Off"),
       )
       .child(
         div()
@@ -2390,7 +2440,45 @@ export default class AIUsageMonitor extends View {
               .items_center()
               .justify_between()
               .gap(8)
-              .child(div().text_size(11.5).text_color(t.muted).child("One-time alert sound"))
+              .child(div().text_size(11.5).text_color(t.muted).child("Bottom bar style"))
+              .child(
+                h_flex()
+                  .gap(5)
+                  .children(
+                    BAR_DENSITIES.map((mode) => {
+                      const active = prefs.barDensity === mode;
+                      const label = mode.charAt(0).toUpperCase() + mode.slice(1);
+                      return div()
+                        .id(`bar-density-${mode}`)
+                        .px(8)
+                        .h(24)
+                        .flex()
+                        .items_center()
+                        .rounded(6)
+                        .border(1)
+                        .border_color(active ? t.accent : t.border)
+                        .bg(active ? t.selected : t.background)
+                        .text_size(11)
+                        .text_color(active ? t.foreground : t.muted)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(active ? t.selected : t.hover))
+                        .on_mouse_down("left", stop)
+                        .on_click((_e, cx) => {
+                          this.updatePrefs({ barDensity: mode });
+                          this.syncBarLayout();
+                          cx.notify();
+                        })
+                        .child(label);
+                    }),
+                  ),
+              ),
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(div().text_size(11.5).text_color(t.muted).child("Low & reset-ready sound"))
               .child(
                 div()
                   .id("toggle-alert-sound")

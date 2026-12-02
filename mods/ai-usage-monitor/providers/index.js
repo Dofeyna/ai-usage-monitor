@@ -46,8 +46,13 @@ import { claudeProvider } from "./claude.js";
 import { grokProvider } from "./grok.js";
 import { codexProvider } from "./codex.js";
 import { copilotProvider } from "./copilot.js";
+import { cursorProvider } from "./cursor.js";
 import { openrouterProvider } from "./openrouter.js";
+import { deepseekProvider } from "./deepseek.js";
+import { kimiProvider } from "./kimi.js";
+import { openaiApiProvider } from "./openaiApi.js";
 import { ollamaProvider } from "./ollama.js";
+import { lmstudioProvider } from "./lmstudio.js";
 
 export const PROVIDERS = [
   antigravityProvider,
@@ -55,8 +60,13 @@ export const PROVIDERS = [
   grokProvider,
   codexProvider,
   copilotProvider,
+  cursorProvider,
   openrouterProvider,
+  deepseekProvider,
+  kimiProvider,
+  openaiApiProvider,
   ollamaProvider,
+  lmstudioProvider,
 ];
 
 export function getProvider(id) {
