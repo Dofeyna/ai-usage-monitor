@@ -26,6 +26,7 @@ import {
   nextCommand,
   checking,
   window,
+  watchFolder,
 } from "herdr";
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
@@ -106,6 +107,12 @@ const SHARED_COMMAND_CLAIM_KEY = "ai-usage-monitor.command-claim.v1";
 const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v1";
 const DETECT_HANDLED_KEY = "ai-usage-monitor:detect:handled";
 const COMMAND_CLAIM_WINDOW_MS = 2000;
+// Live token stats: rescan local logs this long after the last write burst.
+const LOG_WATCH_SETTLE_MS = 10000;
+// A watch that can't start (folder missing, too many folders) is retried this often.
+const LOG_WATCH_RETRY_MS = 10 * 60 * 1000;
+// Agent log folders under home; the timer still covers remote machines.
+const WATCHED_LOG_DIRS = [".claude/projects", ".codex/sessions", ".gemini/antigravity-cli/brain"];
 const BACKOFF_STEPS_MIN = [5, 10, 20, 30];
 const VALID_BAR_WINDOWS = new Set(BAR_WINDOWS.map((w) => w.id));
 const VALID_LOCAL_BASELINES = new Set(LOCAL_BASELINE_OPTIONS.map((o) => o.id));
@@ -535,6 +542,66 @@ export default class AIUsageMonitor extends View {
     if (!this.detectHandled() && !this.detectState()) {
       this.runDetection(cx);
     }
+    this.startLogWatch(cx);
+  }
+
+  /**
+   * Live token & cost stats: watch the local agent log folders and rescan a
+   * few seconds after writes stop. Every copy watches (copies come and go);
+   * one of them rescans. Remote machines keep the timer.
+   */
+  startLogWatch(cx) {
+    if (checking()) return;
+    const h = (home() || "").replace(/\/+$/, "");
+    if (!h) return;
+    this.logWatchDirty = false;
+    this.logWatchSettleAt = 0;
+    // One loop rescans once writes have settled (a full scan takes ~50ms).
+    cx.spawn(async (cx) => {
+      for (;;) {
+        await cx.sleep(1000);
+        if (this.logWatchDirty && Date.now() >= this.logWatchSettleAt) {
+          this.logWatchDirty = false;
+          await this.rescanLocalTokens(cx);
+        }
+      }
+    });
+    for (const rel of WATCHED_LOG_DIRS) {
+      const dir = `${h}/${rel}`;
+      cx.spawn(async (cx) => {
+        for (;;) {
+          try {
+            const changed = await watchFolder(dir);
+            if (changed.length) this.onLogsChanged();
+          } catch {
+            // Missing folder, or Herdr's watch limit: try again later.
+            await cx.sleep(LOG_WATCH_RETRY_MS);
+          }
+        }
+      });
+    }
+  }
+
+  onLogsChanged() {
+    this.logWatchDirty = true;
+    this.logWatchSettleAt = Date.now() + LOG_WATCH_SETTLE_MS;
+  }
+
+  /** Rescans this computer's agent logs after a change; one copy does it. */
+  async rescanLocalTokens(cx) {
+    if (!this.targetMachines().includes(null)) return; // this copy shows a remote machine
+    if (this.loadingTokens.local) return;
+    if (!this.claimCommand("log-rescan", LOG_WATCH_SETTLE_MS - 1000)) return;
+    this.loadingTokens.local = true;
+    this.lastTokensPollAt.local = Date.now();
+    try {
+      this.writeTokens(null, await fetchLocalTokens({ exec, machine: null }));
+    } catch {
+      // Optional local stats; the timer tries again.
+    } finally {
+      this.loadingTokens.local = false;
+      cx.notify();
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -678,10 +745,10 @@ export default class AIUsageMonitor extends View {
   }
 
   /** True for the first copy to claim `name` within a short window (shared across copies). */
-  claimCommand(name) {
+  claimCommand(name, windowMs = COMMAND_CLAIM_WINDOW_MS) {
     const now = Date.now();
     const prev = readSharedObject(SHARED_COMMAND_CLAIM_KEY, {});
-    if (typeof prev[name] === "number" && now - prev[name] < COMMAND_CLAIM_WINDOW_MS) return false;
+    if (typeof prev[name] === "number" && now - prev[name] < windowMs) return false;
     setShared(SHARED_COMMAND_CLAIM_KEY, { ...prev, [name]: now });
     return true;
   }
