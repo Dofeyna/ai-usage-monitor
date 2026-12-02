@@ -3,6 +3,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { PROVIDERS, getProvider } from "../providers/index.js";
 import { ACCOUNTS_FILENAME } from "../providers/accounts.js";
+import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
 
 export const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 export const BAR_DENSITIES = ["minimal", "compact", "detailed"];
@@ -315,6 +316,42 @@ export function renderSettingsView(view, t) {
                         cx.notify();
                       })
                       .child(val === 0 ? "Off" : `$${val}`);
+                  }),
+                ),
+            ),
+        )
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(div().text_size(11.5).text_color(t.muted).child("Local LLM comparison"))
+            .child(
+              h_flex()
+                .gap(4)
+                .children(
+                  LOCAL_BASELINE_OPTIONS.map((opt) => {
+                    const active = (prefs.localLlmBaseline || "auto") === opt.id;
+                    return div()
+                      .id(`llm-base-${opt.id}`)
+                      .px(7)
+                      .h(24)
+                      .flex()
+                      .items_center()
+                      .rounded(6)
+                      .border(1)
+                      .border_color(active ? t.accent : t.border)
+                      .bg(active ? t.selected : t.background)
+                      .text_size(10.5)
+                      .text_color(active ? t.foreground : t.muted)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(active ? t.selected : t.hover))
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) => {
+                        view.updatePrefs({ localLlmBaseline: opt.id });
+                        cx.notify();
+                      })
+                      .child(opt.label);
                   }),
                 ),
             ),

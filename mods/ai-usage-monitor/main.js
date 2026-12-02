@@ -27,6 +27,11 @@ import {
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
 import { fetchLocalTokens } from "./providers/localTokens.js";
+import {
+  LOCAL_BASELINE_OPTIONS,
+  fetchLocalLlmUsage,
+  summarizeLocalLlmSavings,
+} from "./providers/localLlmSavings.js";
 import { fetchProviderIncidents } from "./providers/statusPage.js";
 import {
   buildJsonReport,
@@ -68,6 +73,7 @@ const SHARED_HISTORY_KEY = "ai-usage-monitor.history.v2";
 const LOCAL_HISTORY_KEY = "ai-usage-monitor.history.24h.v1";
 const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
 const SHARED_TOKENS_KEY = "ai-usage-monitor.tokens.v1";
+const SHARED_LOCAL_LLM_KEY = "ai-usage-monitor.local-llm.v1";
 const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
 const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
 const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
@@ -77,6 +83,7 @@ const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
 const BACKOFF_STEPS_MIN = [5, 10, 20, 30];
 const VALID_BAR_WINDOWS = new Set(BAR_WINDOWS.map((w) => w.id));
+const VALID_LOCAL_BASELINES = new Set(LOCAL_BASELINE_OPTIONS.map((o) => o.id));
 const DEFAULT_ENABLED_PROVIDERS = PROVIDERS.filter((p) => !p.optional).map((p) => p.id);
 
 function findLayoutNode(node, id) {
@@ -361,6 +368,28 @@ function buildCheckFixtures(now) {
         ],
       },
     },
+    localLlm: {
+      local: {
+        machine: null,
+        fetchedAt: now,
+        models: [
+          {
+            model: "qwen2.5-coder:32b",
+            runtime: "ollama",
+            today: { input: 620000, output: 140000, tokens: 760000, turns: 28 },
+            week: { input: 3400000, output: 780000, tokens: 4180000, turns: 152 },
+            month: { input: 8900000, output: 2100000, tokens: 11000000, turns: 410 },
+          },
+          {
+            model: "deepseek-r1-32b-mlx",
+            runtime: "lmstudio",
+            today: { input: 240000, output: 85000, tokens: 325000, turns: 12 },
+            week: { input: 1150000, output: 390000, tokens: 1540000, turns: 64 },
+            month: { input: 2900000, output: 950000, tokens: 3850000, turns: 160 },
+          },
+        ],
+      },
+    },
   };
 }
 
@@ -394,10 +423,12 @@ export default class AIUsageMonitor extends View {
     this.loading = {};
     this.loadingHealth = {};
     this.loadingTokens = {};
+    this.loadingLocalLlm = {};
     this.loadingIncidents = false;
     this.lastPollAt = {};
     this.lastHealthPollAt = {};
     this.lastTokensPollAt = {};
+    this.lastLocalLlmPollAt = {};
     this.lastIncidentsPollAt = 0;
     this.copiedUntil = 0;
     this.lastScopeKey = this.scopeKey();
@@ -484,6 +515,9 @@ export default class AIUsageMonitor extends View {
           : 5;
     const barDensity = BAR_DENSITIES.includes(raw.barDensity) ? raw.barDensity : "compact";
     const barWindow = VALID_BAR_WINDOWS.has(raw.barWindow) ? raw.barWindow : "min";
+    const localLlmBaseline = VALID_LOCAL_BASELINES.has(raw.localLlmBaseline)
+      ? raw.localLlmBaseline
+      : "auto";
     const monthlyBudgetUsd =
       typeof raw.monthlyBudgetUsd === "number" &&
       MONTHLY_BUDGET_PRESETS.includes(raw.monthlyBudgetUsd)
@@ -502,6 +536,7 @@ export default class AIUsageMonitor extends View {
       refreshIntervalMin,
       barDensity,
       barWindow,
+      localLlmBaseline,
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
       monthlyBudgetUsd,
@@ -781,6 +816,17 @@ export default class AIUsageMonitor extends View {
     const mKey = machine || "local";
     const prev = readSharedObject(SHARED_TOKENS_KEY, {});
     setShared(SHARED_TOKENS_KEY, { ...prev, [mKey]: data });
+  }
+
+  readLocalLlmMap() {
+    if (this.checkFixtures) return this.checkFixtures.localLlm || {};
+    return readSharedObject(SHARED_LOCAL_LLM_KEY, {});
+  }
+
+  writeLocalLlm(machine, data) {
+    const mKey = machine || "local";
+    const prev = readSharedObject(SHARED_LOCAL_LLM_KEY, {});
+    setShared(SHARED_LOCAL_LLM_KEY, { ...prev, [mKey]: data });
   }
 
   readIncidentsMap() {
@@ -1144,6 +1190,7 @@ export default class AIUsageMonitor extends View {
     for (const m of machinesList) {
       this.refreshHealth(cx, force, m);
       this.refreshLocalTokens(cx, force, m);
+      this.refreshLocalLlm(cx, force, m);
     }
     this.refreshIncidents(cx, force);
   }
@@ -1282,6 +1329,29 @@ export default class AIUsageMonitor extends View {
     });
   }
 
+  refreshLocalLlm(cx, force = false, machine = this.activeSpaceMachine()) {
+    const mKey = machine || "local";
+    if (this.loadingLocalLlm[mKey]) return;
+    const cached = this.readLocalLlmMap()[mKey];
+    const now = Date.now();
+    const last = Math.max(this.lastLocalLlmPollAt[mKey] || 0, cached?.fetchedAt || 0);
+    if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
+
+    this.loadingLocalLlm[mKey] = true;
+    this.lastLocalLlmPollAt[mKey] = now;
+    cx.spawn(async (cx) => {
+      try {
+        const data = await fetchLocalLlmUsage({ exec, machine });
+        this.writeLocalLlm(machine, data);
+      } catch {
+        // Optional local LLM stats; stay quiet on failure.
+      } finally {
+        this.loadingLocalLlm[mKey] = false;
+        cx.notify();
+      }
+    });
+  }
+
   refreshIncidents(cx, force = false) {
     if (this.loadingIncidents) return;
     const now = Date.now();
@@ -1394,6 +1464,15 @@ export default class AIUsageMonitor extends View {
     };
   }
 
+  aggregateLocalLlmSavings(machinesList, runtimeFilter = null) {
+    const map = this.readLocalLlmMap();
+    const rawList = machinesList.map((m) => map[m || "local"]).filter(Boolean);
+    return summarizeLocalLlmSavings(rawList, {
+      baseline: this.readPrefs().localLlmBaseline || "auto",
+      runtimeFilter,
+    });
+  }
+
   copySummary(cx) {
     const machinesList = this.targetMachines();
     const snapshots = this.readSnapshots();
@@ -1412,6 +1491,12 @@ export default class AIUsageMonitor extends View {
     if (tokSummary && tokSummary.week.tokens > 0) {
       lines.push(
         `Local ROI: $${tokSummary.today.costUsd.toFixed(2)} today (${formatTokensCompact(tokSummary.today.tokens)} tok, ${tokSummary.today.cacheHitPct}% cache) · $${tokSummary.week.costUsd.toFixed(2)} / 7d · MTD $${tokSummary.month.costUsd.toFixed(2)}`,
+      );
+    }
+    const llmSavings = this.aggregateLocalLlmSavings(machinesList);
+    if (llmSavings && llmSavings.week.tokens > 0) {
+      lines.push(
+        `Local LLM Saved: $${llmSavings.week.savedUsd.toFixed(2)} / 7d (${formatTokensCompact(llmSavings.week.tokens)} tok · MTD $${llmSavings.month.savedUsd.toFixed(2)})`,
       );
     }
     const text = lines.join("\n");
@@ -1437,11 +1522,12 @@ export default class AIUsageMonitor extends View {
     const snapshots = this.readSnapshots();
     const liveItems = this.allLiveItems(machinesList, snapshots);
     const localTokens = this.aggregateLocalTokens(machinesList);
+    const localLlmSavings = this.aggregateLocalLlmSavings(machinesList);
     const incidents = this.readIncidentsMap();
     const content =
       format === "csv"
-        ? buildCsvReport({ liveItems, localTokens, now: this.now })
-        : buildJsonReport({ liveItems, localTokens, incidents, now: this.now });
+        ? buildCsvReport({ liveItems, localTokens, localLlmSavings, now: this.now })
+        : buildJsonReport({ liveItems, localTokens, localLlmSavings, incidents, now: this.now });
 
     cx.spawn(async (cx) => {
       try {

@@ -44,6 +44,11 @@ Hidden by default so unused providers never clutter your tabs or run background 
   - Optional **Monthly plan / ROI target** (`Off` / `$20` / `$100` / `$200`) in **Profiles** with a live ROI multiplier (`1.6× value`) and progress bar.
   - **Active-space repo highlight** matching the current Herdr space folder (`This repo (<name>) today: $X.XX · N tok`).
   - **Top Models (7d)** and **Top Repos (7d)** breakdowns.
+- **Local LLM Token Consumption & Cloud Savings Comparison** — Tracks numeric input/output token counts from **LM Studio** (conversations & server logs), **Ollama** (`~/.ollama/logs/server*.log`), and local/open-weight models routed through **Claude Code / Codex / OpenCode** (never reads prompts), showing:
+  - Today, 7-day, and MTD tokens consumed (`in / out`) and estimated USD saved.
+  - **Per-local-model savings** (`qwen2.5-coder:32b`, `deepseek-r1:32b`, `llama`, `gemma`, etc.) auto-matched to its closest cloud tier (`Opus` / `Sonnet` / `GPT-5` / `Gemini` / `Mini`) or locked to your preferred baseline in **Profiles** (`Auto` / `Sonnet` / `Opus` / `GPT-5` / `Gemini`).
+  - **4-Way Cloud Comparison Strip** showing what your 7d local tokens would have cost on **Claude Opus**, **Claude Sonnet**, **GPT-5 / Codex**, and **Gemini Pro** (click any chip to compare against that cloud model).
+  - Surfaces automatically in `All` Overview (hidden when 0 local LLM tokens exist) and inside the **Ollama** and **LM Studio** provider tabs, plus included in **JSON / CSV** exports and **Copy** summary.
 - **One-Click JSON / CSV Export & Copy Summary** — Click **JSON** or **CSV** in the Local ROI card to export a privacy-safe report to `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`, or click **Copy** in the header for a clean plain-text status summary.
 - **Persistent Cross-Tab Side Panel (`Cmd+Shift+U`)** — Docked inside the `main-usage` layout beside your tabs so it stays open across every tab and space until you close it.
 - **Customizable Provider List (`+`) & Refresh Interval** — Click **`+`** at the end of the tab strip to enable any of the 15 providers (or hide any you don't use), and click the header interval pill to cycle `1m` / `5m` / `15m` / `Off`.
@@ -126,7 +131,7 @@ ai-usage-monitor/
 │       ├── icons/                   # Tinted SVG icons
 │       ├── ui/                      # Modular GPUI views: components, bar, overview, providerView, settings
 │       └── providers/               # 15 provider fetchers + accounts, machineHealth, localTokens,
-│                                    # statusPage, exportReport, runtime
+│                                    # localLlmSavings, statusPage, exportReport, runtime
 └── scripts/
     ├── install.sh                   # Symlinks mod, configures keybind, bottom bar & cross-tab panel
     └── uninstall.sh                 # Cleanly unlinks mod and optionally removes keybind & layout

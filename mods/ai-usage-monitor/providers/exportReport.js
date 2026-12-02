@@ -7,7 +7,13 @@ function csvCell(val) {
   return s;
 }
 
-export function buildJsonReport({ liveItems, localTokens, incidents, now = Date.now() }) {
+export function buildJsonReport({
+  liveItems,
+  localTokens,
+  localLlmSavings,
+  incidents,
+  now = Date.now(),
+}) {
   const doc = {
     generatedAt: new Date(now).toISOString(),
     providers: (liveItems || []).map(({ provider, entry, snap }) => ({
@@ -39,11 +45,31 @@ export function buildJsonReport({ liveItems, localTokens, incidents, now = Date.
           topProjects: localTokens.topProjects || [],
         }
       : null,
+    localLlmSavings: localLlmSavings
+      ? {
+          baseline: localLlmSavings.baseline,
+          today: localLlmSavings.today,
+          week: localLlmSavings.week,
+          month: localLlmSavings.month,
+          cloudComparisonWeek: localLlmSavings.cloudComparisonWeek || [],
+          models: (localLlmSavings.models || []).map((m) => ({
+            model: m.model,
+            runtime: m.runtime,
+            comparedAgainst: m.benchmark?.label || null,
+            todayTokens: m.today.tokens,
+            todaySavedUsd: Number(m.today.savedUsd.toFixed(2)),
+            weekTokens: m.week.tokens,
+            weekSavedUsd: Number(m.week.savedUsd.toFixed(2)),
+            monthTokens: m.month.tokens,
+            monthSavedUsd: Number(m.month.savedUsd.toFixed(2)),
+          })),
+        }
+      : null,
   };
   return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
-export function buildCsvReport({ liveItems, localTokens, now = Date.now() }) {
+export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = Date.now() }) {
   const rows = [
     ["section", "provider", "profile", "machine", "metric", "value", "reset_in", "notes"],
   ];
@@ -116,6 +142,43 @@ export function buildCsvReport({ liveItems, localTokens, now = Date.now() }) {
     }
     for (const p of localTokens.topProjects || []) {
       rows.push(["project_7d", "", "", "", p.name, p.costUsd.toFixed(2), "", `${p.tokens} tokens`]);
+    }
+  }
+
+  if (localLlmSavings && localLlmSavings.week?.tokens > 0) {
+    rows.push([
+      "local_llm_savings",
+      "local",
+      "",
+      "local",
+      "week_saved_usd",
+      localLlmSavings.week.savedUsd.toFixed(2),
+      "",
+      `${localLlmSavings.week.tokens} tokens (${localLlmSavings.baseline} baseline)`,
+    ]);
+    for (const m of localLlmSavings.models || []) {
+      rows.push([
+        "local_llm_model_7d",
+        m.runtime,
+        "",
+        "local",
+        m.model,
+        m.week.savedUsd.toFixed(2),
+        "",
+        `${m.week.tokens} tokens vs ${m.benchmark?.label || "cloud"}`,
+      ]);
+    }
+    for (const cmp of localLlmSavings.cloudComparisonWeek || []) {
+      rows.push([
+        "local_llm_vs_cloud_7d",
+        "local",
+        "",
+        "local",
+        `vs_${cmp.id}`,
+        cmp.savedUsd.toFixed(2),
+        "",
+        cmp.fullLabel,
+      ]);
     }
   }
 

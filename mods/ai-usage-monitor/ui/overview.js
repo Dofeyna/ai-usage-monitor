@@ -24,6 +24,7 @@ import {
   renderRunningBadge,
   renderBackoffBadge,
   renderSwitchBanner,
+  renderLocalLlmSavingsCard,
 } from "./components.js";
 
 function renderIncidentAlertBanner(t, activeIncidents) {
@@ -339,6 +340,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
     .map((m) => ({ host: m || "local", line: formatHealthLine(healthMap[m || "local"]) }))
     .filter((x) => Boolean(x.line));
   const localTokens = view.aggregateLocalTokens(machinesList);
+  const localLlmSavings = view.aggregateLocalLlmSavings(machinesList);
   const activeRepoName = view.activeSpaceProjectName();
   const activeRepoMatch =
     localTokens && activeRepoName ? localTokens.byProject?.[activeRepoName.toLowerCase()] || null : null;
@@ -532,6 +534,9 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
     )
     .when(Boolean(localTokens && localTokens.week.tokens > 0), (el) =>
       el.child(renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs)),
+    )
+    .when(Boolean(localLlmSavings && localLlmSavings.week.tokens > 0), (el) =>
+      el.child(renderLocalLlmSavingsCard(view, t, localLlmSavings, { idPrefix: "ov" })),
     )
     .when(healthRows.length > 0, (el) =>
       el.child(

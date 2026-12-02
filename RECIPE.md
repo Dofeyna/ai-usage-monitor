@@ -27,6 +27,7 @@ Inside the full-height container (`background` fill, `foreground` text; `rounded
   - 3-card summary strip (`LIVE ACCOUNTS`, `LOWEST QUOTA`, `NEXT RESET`).
   - Compact clickable cards for every live account with progress bar, `5h`/`7d` + credits, `N running` parallel-agent badge, incident/backoff badges, reset countdown, burn-rate ETA, and one-click **Launch** button.
   - **Local Tokens & API-Equivalent ROI Card** (Claude Code + Codex + Antigravity logs): Today / 7d / MTD totals, cache hit %, optional Monthly Plan ROI progress bar, active Herdr space repo highlight (`This repo (<name>) today`), Top Models (7d), Top Repos (7d), and **JSON** / **CSV** export buttons writing to `~/Downloads/`.
+  - **Local LLM Savings Card** (LM Studio conversations/server logs, Ollama server logs, and local models via Claude Code / Codex / OpenCode): Today / 7d / MTD local tokens consumed (`in / out`), per-local-model dollar savings vs auto-matched or chosen cloud baseline (`Auto` / `Sonnet` / `Opus` / `GPT-5` / `Gemini`), and a clickable 4-way cloud comparison strip (`Opus`, `Sonnet`, `GPT-5`, `Gemini`). Also rendered inside the `Ollama` and `LM Studio` provider tabs.
   - **Host Health** summary card (`CPU`, `RAM`, `Tailscale IP`) per machine in scope.
 - **Provider detail body** (single-account or stacked multi-account cards):
   - Upstream incident strip and calm `429` rate-limit backoff banner (retains cached reading + **Retry now** button).
@@ -50,7 +51,7 @@ Inside the full-height container (`background` fill, `foreground` text; `rounded
   - `main.js` — `AIUsageMonitor` controller (`View`, `div`, `svg` from `gpui-kit`; `v_flex`, `h_flex`, `InputState` from `gpui-base`).
   - `ui/` — `components.js`, `bar.js`, `overview.js`, `providerView.js`, `settings.js`.
   - `format.js` — percentage/duration/clock formatting, burn-rate ETA, rolling window pace math, 24h sparkline bucketing, daily burn, and low-quota switch suggestions.
-  - `providers/` — 15 zero-token provider fetchers (`index.js`), `accounts.js`, `machineHealth.js`, `localTokens.js`, `statusPage.js`, `exportReport.js`, `runtime.js`.
+  - `providers/` — 15 zero-token provider fetchers (`index.js`), `accounts.js`, `machineHealth.js`, `localTokens.js`, `localLlmSavings.js`, `statusPage.js`, `exportReport.js`, `runtime.js`.
   - `icons/gauge.svg`, `icons/refresh.svg` — 16×16 stroke SVGs tinted via `.text_color(...)`.
 - **`herdr` APIs used:** `exec`, `home`, `appHome`, `readTextFile`, `writeTextFile`, `pickFolder`, `spaces`, `machines`, `panes`, `agents`, `focused`, `layout`, `playSound`, `theme`, `props`, `run`, `closeOverlay`, `shared`, `setShared`, `nextCommand`, `checking`, `window`.
 - **Installer & Uninstaller:** `scripts/install.sh` symlinks the mod, clones `main` into `main-usage` with `ai-usage-bar` + `ai-usage-panel`, and binds `Cmd+Shift+U` / `Ctrl+Shift+U` to `layout.toggle { "id": "ai-usage-panel" }` (also documented in `keys.json`). `scripts/uninstall.sh` cleanly reverses installation.

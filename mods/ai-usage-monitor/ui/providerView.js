@@ -23,6 +23,7 @@ import {
   renderSparkline,
   renderBucket,
   renderGroupCard,
+  renderLocalLlmSavingsCard,
 } from "./components.js";
 
 function renderAccountCard(
@@ -211,6 +212,25 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
     view.allLiveItems(machinesList, snapshots),
     prefs.alertThreshold,
   );
+  const isLocalLlmProvider = provider.id === "ollama" || provider.id === "lmstudio";
+  const localLlmCard = isLocalLlmProvider
+    ? renderLocalLlmSavingsCard(
+        view,
+        t,
+        view.aggregateLocalLlmSavings(machinesList, provider.id),
+        {
+          idPrefix: `prov-${provider.id}`,
+          title:
+            provider.id === "ollama"
+              ? "OLLAMA TOKEN CONSUMPTION & CLOUD SAVINGS"
+              : "LM STUDIO TOKEN CONSUMPTION & CLOUD SAVINGS",
+          emptyHint:
+            provider.id === "ollama"
+              ? "No local Ollama token logs detected yet. Start Ollama with OLLAMA_DEBUG=1 (or route Claude Code / Codex / OpenCode through Ollama) to track tokens and cloud savings."
+              : "No LM Studio token logs detected yet. Chat in LM Studio or enable server logs to track token consumption and cloud savings.",
+        },
+      )
+    : null;
 
   const incidentStrip =
     incident && incident.indicator && incident.indicator !== "none"
@@ -310,7 +330,8 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
               ),
             ),
           ),
-      );
+      )
+      .when(Boolean(localLlmCard), (el) => el.child(localLlmCard));
   }
 
   // Single-account view
@@ -565,5 +586,6 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
               ),
           ),
         ),
-    );
+    )
+    .when(Boolean(localLlmCard), (el) => el.child(localLlmCard));
 }
