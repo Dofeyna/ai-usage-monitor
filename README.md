@@ -33,7 +33,7 @@ ai-usage-monitor/
 ### Option 1: Install locally on the machine running Herdr.app
 
 ```sh
-git clone https://github.com/<your-username>/ai-usage-monitor.git ~/Development/ai-usage-monitor
+git clone https://github.com/Dofeyna/ai-usage-monitor.git ~/Development/ai-usage-monitor
 ~/Development/ai-usage-monitor/scripts/install.sh --with-keybind
 ```
 
