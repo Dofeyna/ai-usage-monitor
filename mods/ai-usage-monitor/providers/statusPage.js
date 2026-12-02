@@ -18,7 +18,7 @@ urls = json.loads(sys.argv[1])
 def fetch_one(url):
     req = urllib.request.Request(
         url,
-        headers={"Accept": "application/json", "User-Agent": "ai-usage-monitor/0.6"},
+        headers={"Accept": "application/json", "User-Agent": "ai-usage-monitor/1.0"},
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:

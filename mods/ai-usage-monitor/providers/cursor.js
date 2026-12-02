@@ -68,7 +68,7 @@ except Exception:
 
 headers = {
     "Accept": "application/json",
-    "User-Agent": "ai-usage-monitor/0.4",
+    "User-Agent": "ai-usage-monitor/1.0",
     "Authorization": f"Bearer {token}",
 }
 if user_id:

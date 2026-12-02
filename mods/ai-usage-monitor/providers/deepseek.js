@@ -31,7 +31,7 @@ req = urllib.request.Request(
     headers={
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
-        "User-Agent": "ai-usage-monitor/0.4",
+        "User-Agent": "ai-usage-monitor/1.0",
     },
 )
 try:

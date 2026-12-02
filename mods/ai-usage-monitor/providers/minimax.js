@@ -39,7 +39,7 @@ for url in urls:
         headers={
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
-            "User-Agent": "ai-usage-monitor/0.5",
+            "User-Agent": "ai-usage-monitor/1.0",
         },
     )
     try:

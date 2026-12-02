@@ -58,7 +58,7 @@ for tok in ordered:
         headers={
             "Authorization": f"token {tok}",
             "Accept": "application/json",
-            "User-Agent": "ai-usage-monitor/0.3",
+            "User-Agent": "ai-usage-monitor/1.0",
             "Editor-Version": "vscode/1.99.0",
         },
     )

@@ -19,7 +19,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - Only when you click: `pbcopy` / `wl-copy` / `xclip` (**Copy**), `/bin/sh` to write an export (**JSON** / **CSV**), and the provider's CLI in a new Herdr tab (**Launch**).
 
 **Credentials it reads (read-only, never written, never refreshed by the mod)**
-- **Claude:** the OAuth access token from the Keychain item `Claude Code-credentials` (or `…-<hash>` for a custom `CLAUDE_CONFIG_DIR`) or `~/.claude/.credentials.json`, plus email and plan from `.claude.json`. The refresh token is never used. The usage request is sent with a Claude Code `User-Agent`.
+- **Claude:** the OAuth access token from the Keychain item `Claude Code-credentials` (or `…-<hash>` for a custom `CLAUDE_CONFIG_DIR`) or `~/.claude/.credentials.json`, plus email and plan from `.claude.json`. The refresh token is never used. All requests identify themselves as `User-Agent: ai-usage-monitor/1.0`.
 - **Codex:** email and plan from the token claims in `~/.codex/auth.json` (`CODEX_HOME`); the usage request itself is made by `codex app-server`.
 - **Copilot:** `~/.config/github-copilot/apps.json` / `hosts.json`, or `gh auth token`.
 - **Cursor:** the access token in Cursor's local `state.vscdb`.

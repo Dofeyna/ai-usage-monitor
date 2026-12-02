@@ -32,7 +32,7 @@ def get_json(url):
         headers={
             "Authorization": f"Bearer {api_key}",
             "Accept": "application/json",
-            "User-Agent": "ai-usage-monitor/0.3",
+            "User-Agent": "ai-usage-monitor/1.0",
         },
     )
     with urllib.request.urlopen(req, timeout=12) as resp:

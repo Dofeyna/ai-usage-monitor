@@ -103,7 +103,7 @@ for c in ordered:
         headers={
             "Authorization": f"Bearer {c['accessToken']}",
             "anthropic-beta": "oauth-2025-04-20",
-            "User-Agent": "claude-code/2.1.334",
+            "User-Agent": "ai-usage-monitor/1.0",
             "Accept": "application/json",
         },
     )
