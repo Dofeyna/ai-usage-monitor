@@ -104,7 +104,7 @@ const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
 const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
 const SHARED_COMMAND_CLAIM_KEY = "ai-usage-monitor.command-claim.v1";
-const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v1";
+const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v2";
 const DETECT_HANDLED_KEY = "ai-usage-monitor:detect:handled";
 const COMMAND_CLAIM_WINDOW_MS = 2000;
 // Live token stats: rescan local logs this long after the last write burst.
@@ -228,7 +228,18 @@ function buildCheckFixtures(now) {
     },
     runningAgents: { claude: 2 },
     // Detection found Cursor but not Antigravity or Grok: renders the detect banner.
-    detect: { ok: true, found: ["claude", "codex", "cursor"], busy: false, manual: false, at: now },
+    detect: {
+      ok: true,
+      found: ["claude", "codex", "cursor"],
+      complete: true,
+      perMachine: [
+        { machine: null, ok: true, found: ["claude"] },
+        { machine: "devbox", ok: true, found: ["claude", "codex", "cursor"] },
+      ],
+      busy: false,
+      manual: false,
+      at: now,
+    },
     activeSpaceProject: "app",
     history: {
       [claudeDefKey]: [
@@ -608,14 +619,32 @@ export default class AIUsageMonitor extends View {
   // Provider auto-detect (first run, and "Detect" in the provider picker)
   // ---------------------------------------------------------------------------
 
-  /** Probes this computer for installed AI tools and API keys; one copy runs it. */
+  /**
+   * Probes every machine Herdr is connected to (this computer and each remote
+   * host, where agents usually run) for installed AI tools and API keys, and
+   * merges the results. One copy runs it.
+   */
   runDetection(cx, { manual = false } = {}) {
     if (checking() || !this.claimCommand("detect")) return;
-    setShared(SHARED_DETECT_KEY, { busy: true, manual, at: Date.now() });
+    const machinesList = [null, ...this.availableMachines()];
+    setShared(SHARED_DETECT_KEY, { busy: true, manual, at: Date.now(), machines: machinesList });
     if (manual) this.setDetectHandled(false);
     cx.notify();
     cx.spawn(async (cx) => {
-      const res = await detectProviders(exec, null, PROVIDERS.map((p) => p.id));
+      const ids = PROVIDERS.map((p) => p.id);
+      const perMachine = await Promise.all(
+        machinesList.map(async (machine) => ({ machine, ...(await detectProviders(exec, machine, ids)) })),
+      );
+      const reached = perMachine.filter((r) => r.ok);
+      const found = ids.filter((id) => reached.some((r) => r.found.includes(id)));
+      const res = {
+        ok: reached.length > 0,
+        found,
+        perMachine,
+        // A machine we couldn't ask might have any provider: then nothing is hidden.
+        complete: reached.length === perMachine.length,
+        error: reached.length ? null : perMachine.map((r) => r.error).filter(Boolean)[0] || "no machine answered",
+      };
       setShared(SHARED_DETECT_KEY, { ...res, busy: false, manual, at: Date.now() });
       // Nothing to suggest: don't show a banner, and don't probe again on startup.
       if (res.ok && !this.detectionPlan()?.changed) {
@@ -651,6 +680,7 @@ export default class AIUsageMonitor extends View {
     return planDetection({
       enabled: this.readPrefs().enabledProviders,
       found: d.found,
+      complete: d.complete !== false,
       order: PROVIDERS.map((p) => p.id),
       keep: this.readCustomAccounts().filter((a) => a.enabled !== false).map((a) => a.provider),
     });
@@ -677,25 +707,40 @@ export default class AIUsageMonitor extends View {
     const d = this.detectState();
     if (!d || this.detectHandled()) return null;
     const names = (ids) => ids.map((id) => getProvider(id).shortName).join(", ");
+    const where = (m) => (m ? m : "this computer");
+    const machinesText = (list) => {
+      const labels = (list || [null]).map(where);
+      return labels.length <= 2 ? labels.join(" and ") : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+    };
+    // Which machines each found provider is on, when there's more than one machine.
+    const foundOn = (id) => {
+      const per = (d.perMachine || []).filter((r) => r.ok && r.found.includes(id));
+      return d.perMachine?.length > 1 && per.length ? ` (${per.map((r) => where(r.machine)).join(", ")})` : "";
+    };
     let text;
     let plan = null;
     if (d.busy) {
-      text = "Looking for AI tools and API keys on this computer…";
+      text = `Looking for AI tools and API keys on ${machinesText(d.machines)}…`;
     } else if (!d.ok) {
-      text = `Couldn't check this computer for AI tools: ${d.error}`;
+      text = `Couldn't check for AI tools: ${d.error}`;
     } else {
+      const unreachable = (d.perMachine || []).filter((r) => !r.ok).map((r) => where(r.machine));
+      const checked = `Checked ${machinesText((d.perMachine || []).filter((r) => r.ok).map((r) => r.machine))}.`;
+      const skipped = unreachable.length
+        ? ` Couldn't reach ${unreachable.join(", ")}, so nothing will be hidden.`
+        : "";
       plan = this.detectionPlan();
       if (!plan?.changed) {
         if (!d.manual) return null;
         text = d.found.length
-          ? `Everything found on this computer is already shown (${names(d.found)}).`
-          : "No AI tools or API keys found on this computer. Use + to pick providers.";
+          ? `${checked} Everything found is already shown: ${d.found.map((id) => getProvider(id).shortName + foundOn(id)).join(", ")}.${skipped}`
+          : `${checked} No AI tools or API keys found.${skipped} Use + to pick providers.`;
         plan = null;
       } else {
-        const parts = [];
-        if (plan.add.length) parts.push(`Found ${names(plan.add)}.`);
-        if (plan.hide.length) parts.push(`Not found: ${names(plan.hide)}.`);
-        text = `${parts.join(" ")} Show only what's on this computer?`;
+        const parts = [checked];
+        if (plan.add.length) parts.push(`Found ${plan.add.map((id) => getProvider(id).shortName + foundOn(id)).join(", ")}.`);
+        if (plan.hide.length) parts.push(`Not found anywhere: ${names(plan.hide)}.`);
+        text = `${parts.join(" ")}${skipped} Show only what was found?`;
       }
     }
     const stop = (_e, cx) => cx.stop_propagation();

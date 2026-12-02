@@ -99,6 +99,8 @@ SUITES.detect = (assert) => {
   const e = planDetection({ enabled, found: [], order });
   assert(!e.changed && e.next.join() === enabled.join(), "nothing found -> nothing hidden");
   assert(!planDetection({ enabled, found: enabled, order }).changed, "all found and shown -> no change");
+  const part = planDetection({ enabled, found: ["claude", "cursor"], order, complete: false });
+  assert(part.add.join() === "cursor" && part.hide.length === 0, "a machine didn't answer -> add only, hide nothing");
   const ids = PROVIDERS.map((x) => x.id);
   assert(ids.every((id) => DETECT_SIGNALS[id]) && Object.keys(DETECT_SIGNALS).every((id) => ids.includes(id)),
     "every provider has detection signals, and no stray ids");

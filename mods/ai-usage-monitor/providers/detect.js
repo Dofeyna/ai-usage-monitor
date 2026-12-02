@@ -65,16 +65,17 @@ export async function detectProviders(exec, machine, providerIds) {
 /**
  * What a detection result would change. `enabled`: ids shown now; `found`: ids
  * detected; `order`: every provider id in display order; `keep`: ids that must
- * stay (they have a saved profile). Returns the ids to add and to hide, and the
- * resulting list. Hides nothing when nothing was found, so a failed or empty
- * probe never empties the bar.
+ * stay (they have a saved profile); `complete`: false when some machine couldn't
+ * be asked. Returns the ids to add and to hide, and the resulting list. Hides
+ * nothing when nothing was found or a machine didn't answer, so a failed or
+ * partial probe never hides a provider that may be in use.
  */
-export function planDetection({ enabled, found, order, keep = [] }) {
+export function planDetection({ enabled, found, order, keep = [], complete = true }) {
   const on = new Set(enabled);
   const hit = new Set(found);
   const keepSet = new Set(keep);
   const add = order.filter((id) => hit.has(id) && !on.has(id));
-  const hide = hit.size ? order.filter((id) => on.has(id) && !hit.has(id) && !keepSet.has(id)) : [];
+  const hide = hit.size && complete ? order.filter((id) => on.has(id) && !hit.has(id) && !keepSet.has(id)) : [];
   const next = order.filter((id) => (on.has(id) || hit.has(id)) && !hide.includes(id));
   return { add, hide, next, changed: add.length > 0 || hide.length > 0 };
 }
