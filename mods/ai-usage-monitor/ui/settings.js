@@ -48,6 +48,29 @@ export function renderProviderPicker(view, t) {
             .child("Show / hide providers"),
         )
         .child(
+          h_flex()
+            .gap(5)
+            .child(
+              div()
+                .id("provider-picker-detect")
+                .px(7)
+                .py(2)
+                .rounded(5)
+                .bg(t.raised)
+                .border(1)
+                .border_color(t.border)
+                .text_size(10)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  view.showProviderPicker = false;
+                  view.runDetection(cx, { manual: true });
+                })
+                .child("Detect installed"),
+            )
+            .child(
           div()
             .id("provider-picker-done")
             .px(7)
@@ -66,6 +89,7 @@ export function renderProviderPicker(view, t) {
               cx.notify();
             })
             .child("Done"),
+            ),
         ),
     )
     .child(

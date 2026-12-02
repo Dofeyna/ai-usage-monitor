@@ -8,10 +8,11 @@ A native Herdr cross-tab side panel, floating window, and auto-sizing bottom sta
 
 This mod runs programs, reads credentials and logs outside its own folder, and makes network requests. Here is exactly what it does. It has no telemetry and sends nothing to any server other than the providers' own usage endpoints and their public status pages.
 
-**Where it runs.** Provider checks run on the machine of the space you're looking at: your own computer, or a remote Herdr machine through Herdr's connection. Credentials are read and used on that machine; only usage numbers come back. Optional providers are off until you enable them with **`+`**, and a provider whose CLI or key isn't present is skipped.
+**Where it runs.** Provider checks run on the machine of the space you're looking at: your own computer, or a remote Herdr machine through Herdr's connection. Credentials are read and used on that machine; only usage numbers come back. Optional providers are off until you enable them with **`+`**, and a provider whose CLI or key isn't present is skipped. On first run the mod checks which AI tools and API keys exist on your computer and offers to show just those; it never changes your providers unless you click **Show these**.
 
 **Programs it runs**
 - `python3` (falls back to `/usr/bin/python3`): short inline scripts that make the HTTP requests and parse logs. Standard library only.
+- Auto-detect (first run, or **`+` → Detect installed**): one `python3` script that only checks whether the provider programs, credential files and folders, and API-key environment variables listed below *exist*. It doesn't open files, read keys or make network requests.
 - Read-only usage commands: `agy -p "/usage"` and `agy -p "/credits"` (`--output-format json`), `grok usage --json`, `grok whoami --format json`, and `codex app-server --stdio` (`account/rateLimits/read`). Codex handles its own login, and may refresh it, inside that process.
 - These CLIs talk to their own services with their own logins, as they do when you use them.
 - `security find-generic-password` (macOS Keychain, Claude only) and `gh auth token` (Copilot, if no Copilot token file is found).

@@ -36,6 +36,7 @@ import {
   summarizeLocalLlmSavings,
 } from "./providers/localLlmSavings.js";
 import { fetchProviderIncidents } from "./providers/statusPage.js";
+import { detectProviders, planDetection } from "./providers/detect.js";
 import {
   buildJsonReport,
   buildCsvReport,
@@ -102,6 +103,8 @@ const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
 const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
 const SHARED_COMMAND_CLAIM_KEY = "ai-usage-monitor.command-claim.v1";
+const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v1";
+const DETECT_HANDLED_KEY = "ai-usage-monitor:detect:handled";
 const COMMAND_CLAIM_WINDOW_MS = 2000;
 const BACKOFF_STEPS_MIN = [5, 10, 20, 30];
 const VALID_BAR_WINDOWS = new Set(BAR_WINDOWS.map((w) => w.id));
@@ -217,6 +220,8 @@ function buildCheckFixtures(now) {
       },
     },
     runningAgents: { claude: 2 },
+    // Detection found Cursor but not Antigravity or Grok: renders the detect banner.
+    detect: { ok: true, found: ["claude", "codex", "cursor"], busy: false, manual: false, at: now },
     activeSpaceProject: "app",
     history: {
       [claudeDefKey]: [
@@ -527,6 +532,149 @@ export default class AIUsageMonitor extends View {
     this.refreshAll(cx, false);
     this.syncBarLayout();
     this.syncBadge();
+    if (!this.detectHandled() && !this.detectState()) {
+      this.runDetection(cx);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Provider auto-detect (first run, and "Detect" in the provider picker)
+  // ---------------------------------------------------------------------------
+
+  /** Probes this computer for installed AI tools and API keys; one copy runs it. */
+  runDetection(cx, { manual = false } = {}) {
+    if (checking() || !this.claimCommand("detect")) return;
+    setShared(SHARED_DETECT_KEY, { busy: true, manual, at: Date.now() });
+    if (manual) this.setDetectHandled(false);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const res = await detectProviders(exec, null, PROVIDERS.map((p) => p.id));
+      setShared(SHARED_DETECT_KEY, { ...res, busy: false, manual, at: Date.now() });
+      // Nothing to suggest: don't show a banner, and don't probe again on startup.
+      if (res.ok && !this.detectionPlan()?.changed) {
+        if (!manual) this.setDetectHandled(true);
+      }
+      cx.notify();
+    });
+  }
+
+  /** Set once the first-run suggestion was applied, dismissed or had nothing to suggest. */
+  detectHandled() {
+    if (this.checkFixtures) return false;
+    return localStorage.getItem(DETECT_HANDLED_KEY) === "1";
+  }
+
+  setDetectHandled(on) {
+    if (on) localStorage.setItem(DETECT_HANDLED_KEY, "1");
+    else localStorage.removeItem(DETECT_HANDLED_KEY);
+  }
+
+  /** Latest detection state; a probe that never finished (app quit mid-run) counts as none. */
+  detectState() {
+    if (this.checkFixtures) return this.checkFixtures.detect;
+    const d = readSharedObject(SHARED_DETECT_KEY, null);
+    if (d?.busy && !(Date.now() - (d.at || 0) < 60000)) return null;
+    return d;
+  }
+
+  /** The change the latest detection suggests, or null without a successful result. */
+  detectionPlan() {
+    const d = this.detectState();
+    if (!d?.ok || !Array.isArray(d.found)) return null;
+    return planDetection({
+      enabled: this.readPrefs().enabledProviders,
+      found: d.found,
+      order: PROVIDERS.map((p) => p.id),
+      keep: this.readCustomAccounts().filter((a) => a.enabled !== false).map((a) => a.provider),
+    });
+  }
+
+  applyDetection(cx) {
+    const plan = this.detectionPlan();
+    if (!plan) return;
+    this.setDetectHandled(true);
+    const patch = { enabledProviders: plan.next };
+    if (plan.hide.includes(this.selectedId)) {
+      this.selectedId = "all";
+      patch.selectedId = "all";
+    }
+    this.updatePrefs(patch);
+    for (const id of plan.add) this.refreshProvider(id, cx, false);
+    if (plan.add.length) this.refreshIncidents(cx, true);
+    this.syncBarLayout();
+    this.syncBadge();
+    cx.notify();
+  }
+
+  renderDetectHint(t) {
+    const d = this.detectState();
+    if (!d || this.detectHandled()) return null;
+    const names = (ids) => ids.map((id) => getProvider(id).shortName).join(", ");
+    let text;
+    let plan = null;
+    if (d.busy) {
+      text = "Looking for AI tools and API keys on this computer…";
+    } else if (!d.ok) {
+      text = `Couldn't check this computer for AI tools: ${d.error}`;
+    } else {
+      plan = this.detectionPlan();
+      if (!plan?.changed) {
+        if (!d.manual) return null;
+        text = d.found.length
+          ? `Everything found on this computer is already shown (${names(d.found)}).`
+          : "No AI tools or API keys found on this computer. Use + to pick providers.";
+        plan = null;
+      } else {
+        const parts = [];
+        if (plan.add.length) parts.push(`Found ${names(plan.add)}.`);
+        if (plan.hide.length) parts.push(`Not found: ${names(plan.hide)}.`);
+        text = `${parts.join(" ")} Show only what's on this computer?`;
+      }
+    }
+    const stop = (_e, cx) => cx.stop_propagation();
+    const btn = (id, label, primary, onClick) =>
+      div()
+        .id(id)
+        .px(8)
+        .h(22)
+        .flex()
+        .items_center()
+        .rounded(6)
+        .border(1)
+        .border_color(primary ? t.accent : t.border)
+        .bg(primary ? t.solid : t.background)
+        .text_size(10.5)
+        .text_color(primary ? t.solid_foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(primary ? t.accent : t.hover))
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => onClick(cx))
+        .child(label);
+    const dismiss = (cx) => {
+      this.setDetectHandled(true);
+      cx.notify();
+    };
+    return h_flex()
+      .id("detect-hint")
+      .p(10)
+      .gap(8)
+      .items_center()
+      .justify_between()
+      .rounded(8)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.surface)
+      .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).child(text))
+      .when(!d.busy, (el) =>
+        el.child(
+          h_flex()
+            .gap(6)
+            .when(Boolean(plan), (row) =>
+              row.child(btn("detect-apply", "Show these", true, (cx) => this.applyDetection(cx))),
+            )
+            .child(btn("detect-dismiss", plan ? "Keep as is" : "OK", false, dismiss)),
+        ),
+      );
   }
 
   /** True for the first copy to claim `name` within a short window (shared across copies). */
@@ -2409,7 +2557,15 @@ export default class AIUsageMonitor extends View {
         ? renderOverviewView(this, t, machinesList, snapshots)
         : renderProviderView(this, t, provider, machinesList, entries, snapshots, errors);
     const setupHint = this.showSettings || isPanel ? null : this.renderLayoutSetupHint(t);
-    const bodyEl = setupHint ? v_flex().gap(10).child(setupHint).child(mainBodyEl) : mainBodyEl;
+    const detectHint = this.showSettings ? null : this.renderDetectHint(t);
+    const bodyEl =
+      setupHint || detectHint
+        ? v_flex()
+            .gap(10)
+            .when(Boolean(detectHint), (el) => el.child(detectHint))
+            .when(Boolean(setupHint), (el) => el.child(setupHint))
+            .child(mainBodyEl)
+        : mainBodyEl;
 
     const footerLeft = this.showSettings
       ? `Saves to ~/.config/herdr-app/${ACCOUNTS_FILENAME}`

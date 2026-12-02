@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the mod the way Herdr loads it, in every place it can be shown, and
-# runs the unit tests. Needs the Herdr desktop app (`herdr-app`) on PATH.
+# runs the unit tests (tests/unit). Needs the Herdr desktop app (`herdr-app`) on PATH.
 #
 #   ./scripts/check.sh            all modes + unit tests
 #   ./scripts/check.sh --canary   also prove a failing test is reported
@@ -48,6 +48,7 @@ run_unit() {
   local canary="$1" dir="$WORK/unit-$1"
   mkdir -p "$dir"
   cp "$ROOT/tests/unit/main.js" "$ROOT/tests/unit/mod.json" "$MOD/format.js" "$MOD/layoutSetup.js" "$dir/"
+  cp -R "$MOD/providers" "$dir/providers"
   local result="$dir/result.txt"
   python3 - "$dir/main.js" "$result" "$canary" <<'PY'
 import sys

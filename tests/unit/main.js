@@ -1,9 +1,11 @@
 // Unit tests for the mod's pure modules. Run with scripts/check.sh, which copies
-// format.js and layoutSetup.js next to this file and fills in RESULT_PATH.
+// format.js, layoutSetup.js and providers/ next to this file and fills in RESULT_PATH.
 // `herdr-app check` runs init() synchronously only, so every test here is sync.
 import { View, div } from "gpui-kit";
 import { writeTextFile } from "herdr";
 import * as L from "./layoutSetup.js";
+import { planDetection, DETECT_SIGNALS } from "./providers/detect.js";
+import { PROVIDERS } from "./providers/index.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
@@ -83,6 +85,23 @@ const SUITES = {
     assert(b({ fractions: [] }) === null && b({ fractions: [NaN, undefined] }) === null, "no data -> no badge");
     assert(b({ mode: "always", fractions: [1.4, -0.2] }) === "0%", "fractions clamped to 0..1");
   },
+};
+
+SUITES.detect = (assert) => {
+  const order = ["antigravity", "claude", "grok", "codex", "cursor", "ollama"];
+  const enabled = ["antigravity", "claude", "grok", "codex"];
+  const p = planDetection({ enabled, found: ["claude", "codex", "cursor"], order });
+  assert(p.changed && p.add.join() === "cursor", "adds found optional provider");
+  assert(p.hide.join() === "antigravity,grok", "hides defaults that weren't found");
+  assert(p.next.join() === "claude,codex,cursor", "result keeps display order");
+  const k = planDetection({ enabled, found: ["claude"], order, keep: ["grok"] });
+  assert(k.hide.join() === "antigravity,codex", "providers with a saved profile are never hidden");
+  const e = planDetection({ enabled, found: [], order });
+  assert(!e.changed && e.next.join() === enabled.join(), "nothing found -> nothing hidden");
+  assert(!planDetection({ enabled, found: enabled, order }).changed, "all found and shown -> no change");
+  const ids = PROVIDERS.map((x) => x.id);
+  assert(ids.every((id) => DETECT_SIGNALS[id]) && Object.keys(DETECT_SIGNALS).every((id) => ids.includes(id)),
+    "every provider has detection signals, and no stray ids");
 };
 
 export default class UnitTests extends View {
