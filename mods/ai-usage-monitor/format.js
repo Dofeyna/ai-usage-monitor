@@ -74,17 +74,19 @@ export function formatRelativeAge(timestampMs, now = Date.now()) {
 }
 
 export function healthLevel(fraction) {
-  const f = clampFraction(fraction);
-  if (f <= 0.15) return "critical";
-  if (f <= 0.4) return "warning";
-  return "healthy";
+  const pct = Math.round(clampFraction(fraction) * 100);
+  if (pct >= 100) return "full";
+  if (pct >= 40) return "good";
+  if (pct >= 10) return "warning";
+  return "critical";
 }
 
 export function healthColor(t, fraction) {
   const level = healthLevel(fraction);
-  if (level === "critical") return t.blocked;
+  if (level === "full") return t.done;
+  if (level === "good") return t.blue || "#3b82f6";
   if (level === "warning") return t.working;
-  return t.done;
+  return t.blocked;
 }
 
 export function windowLabel(windowKey, fallbackName) {

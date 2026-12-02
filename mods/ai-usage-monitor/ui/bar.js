@@ -304,8 +304,9 @@ export function renderBarView(view, t, machine, snapshots) {
             ? t.blocked
             : t.working
           : healthColor(t, bestFrac);
+        const bestPct = Math.round(clampFraction(bestFrac) * 100);
         const valColor =
-          bestFrac <= 0.4 ? healthColor(t, bestFrac) : isActive ? t.foreground : t.muted;
+          bestPct < 40 ? healthColor(t, bestFrac) : isActive ? t.foreground : t.muted;
         const hasReset = Boolean(g.summary.soonestReset && g.summary.soonestReset > view.now);
         const inlineReset =
           hasReset && (density === "detailed" || allLow)
