@@ -15,9 +15,20 @@ export function formatPercent(fraction) {
   return `${Math.round(pct)}%`;
 }
 
-export function parseResetTime(iso) {
-  if (!iso || typeof iso !== "string") return null;
-  const ms = Date.parse(iso);
+export function parseResetTime(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    // Heuristic: values under 1e12 are Unix seconds; otherwise milliseconds.
+    const ms = value < 1e12 ? value * 1000 : value;
+    return ms >= EPOCH_CUTOFF_MS ? ms : null;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    return parseResetTime(Number(trimmed));
+  }
+  const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms) || ms < EPOCH_CUTOFF_MS) return null;
   return ms;
 }
@@ -81,5 +92,27 @@ export function windowLabel(windowKey, fallbackName) {
   if (windowKey === "weekly") return "Weekly Window";
   if (windowKey === "daily") return "Daily Window";
   if (windowKey === "monthly") return "Monthly Window";
+  if (windowKey === "plan") return "Plan Usage Limit";
   return fallbackName || windowKey || "Quota";
+}
+
+export function windowKeyFromMinutes(mins) {
+  const n = Number(mins);
+  if (!Number.isFinite(n) || n <= 0) return "other";
+  if (n >= 240 && n <= 360) return "5h";
+  if (n >= 1320 && n <= 1560) return "daily";
+  if (n >= 9600 && n <= 10800) return "weekly";
+  if (n >= 40000 && n <= 46000) return "monthly";
+  if (n >= 1440 && n % 1440 === 0) return `${n / 1440}d`;
+  if (n >= 60 && n % 60 === 0) return `${n / 60}h`;
+  return `${n}m`;
+}
+
+export function formatAccountSummary(account) {
+  if (!account) return "";
+  const parts = [];
+  if (account.email) parts.push(account.email);
+  else if (account.label) parts.push(account.label);
+  if (account.plan) parts.push(account.plan);
+  return parts.join(" · ");
 }

@@ -1,17 +1,101 @@
-// Grok subscription usage provider (planned).
-// Implement fetch({ exec, home, readTextFile }) returning the normalized snapshot
-// shape documented in providers/index.js, then set `implemented: true`.
+import { clampFraction, formatPercent, parseResetTime } from "../format.js";
+import { parseJsonPayload, runCli } from "./runtime.js";
+
+function normalizeGrok(usagePayload, whoamiPayload, machine) {
+  if (usagePayload?.status && usagePayload.status !== "ok") {
+    throw new Error(usagePayload.error || `grok usage returned status ${usagePayload.status}`);
+  }
+
+  const now = Date.now();
+  const usedPct = Number(usagePayload?.usedPercent ?? 0);
+  const remainingFraction = clampFraction(1 - usedPct / 100);
+  const resetMs = parseResetTime(usagePayload?.resetsAt);
+  const plan = usagePayload?.plan || "Grok";
+  const period = usagePayload?.period || "plan";
+  const paygMode = usagePayload?.payAsYouGo?.mode || "disabled";
+
+  const userInfo = whoamiPayload?.userInfo || null;
+  const fullName = [userInfo?.firstName, userInfo?.lastName].filter(Boolean).join(" ").trim();
+  const account = {
+    email: userInfo?.email || null,
+    label: fullName || null,
+    plan,
+  };
+
+  const groups = [
+    {
+      id: "grok-plan",
+      name: `${plan} Plan`,
+      description: usagePayload?.partialFailure
+        ? `Partial data: ${usagePayload.partialFailure}`
+        : `Grok Build subscription quota`,
+      lowestRemaining: remainingFraction,
+      buckets: [
+        {
+          id: "grok-primary",
+          name: period === "plan" ? "Plan Usage Limit" : `${period} Usage Limit`,
+          window: period,
+          remainingFraction,
+          resetMs,
+          description: "",
+        },
+      ],
+    },
+  ];
+
+  const credits = {
+    label: "PLAN & PAYG",
+    display: plan,
+    sub: paygMode === "enabled" ? "Pay-as-you-go on" : "Pay-as-you-go off",
+  };
+
+  return {
+    providerId: "grok",
+    machine: machine || null,
+    account,
+    fetchedAt: now,
+    lowestRemaining: remainingFraction,
+    nextResetMs: resetMs && resetMs > now ? resetMs : null,
+    summary: formatPercent(remainingFraction),
+    note: "Fetched directly from `grok usage --json` and `grok whoami --format json` without starting an agent turn.",
+    credits,
+    groups,
+  };
+}
 
 export const grokProvider = {
   id: "grok",
+  code: "GRK",
   name: "Grok",
   shortName: "Grok",
-  subtitle: "xAI Subscription",
-  implemented: false,
-  commandHint: "Planned: Grok CLI / xAI usage source",
-  plannedNotes:
-    "Plug in your Grok CLI or xAI account usage fetcher in mods/ai-usage-monitor/providers/grok.js, then flip implemented to true.",
-  async fetch() {
-    throw new Error("Grok provider is not configured yet.");
+  subtitle: "xAI / Grok Build",
+  implemented: true,
+  commandHint: "grok usage --json & whoami",
+  async fetch({ exec, machine }) {
+    const [usageRes, whoamiRes] = await Promise.allSettled([
+      runCli(exec, machine, "grok", ["usage", "--json"], 25000),
+      runCli(exec, machine, "grok", ["whoami", "--format", "json"], 15000),
+    ]);
+
+    if (usageRes.status === "rejected") {
+      throw new Error(`Failed to run grok: ${usageRes.reason?.message || usageRes.reason}`);
+    }
+    if (usageRes.value.code !== 0) {
+      const msg = (usageRes.value.stderr || usageRes.value.stdout || "").trim();
+      throw new Error(msg || `grok usage exited with code ${usageRes.value.code}`);
+    }
+
+    const usagePayload = parseJsonPayload(usageRes.value.stdout, "grok usage");
+
+    let whoamiPayload = null;
+    if (whoamiRes.status === "fulfilled" && whoamiRes.value.code === 0) {
+      try {
+        whoamiPayload = parseJsonPayload(whoamiRes.value.stdout, "grok whoami");
+      } catch {
+        whoamiPayload = null;
+      }
+    }
+
+    return normalizeGrok(usagePayload, whoamiPayload, machine);
   },
 };

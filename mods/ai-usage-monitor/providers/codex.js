@@ -1,17 +1,248 @@
-// OpenAI Codex subscription usage provider (planned).
-// Implement fetch({ exec, home, readTextFile }) returning the normalized snapshot
-// shape documented in providers/index.js, then set `implemented: true`.
+import { clampFraction, formatPercent, parseResetTime, windowKeyFromMinutes } from "../format.js";
+import { parseJsonPayload, runPython } from "./runtime.js";
+
+// Queries Codex's official JSON-RPC app-server (`account/rateLimits/read`) over stdio
+// so Codex handles token refresh and backend auth itself without burning any tokens.
+const CODEX_FETCH_SCRIPT = `
+import base64, json, os, select, shutil, subprocess, sys, time
+
+def find_codex():
+    found = shutil.which("codex")
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    for p in (
+        os.path.join(home, ".local", "bin", "codex"),
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+    ):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+def read_account_info():
+    codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    auth_path = os.path.join(codex_home, "auth.json")
+    try:
+        with open(auth_path, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        idt = (d.get("tokens") or {}).get("id_token") or ""
+        parts = idt.split(".")
+        if len(parts) >= 2:
+            pad = parts[1] + "=" * (-len(parts[1]) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(pad))
+            plan = (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type")
+            return {
+                "email": claims.get("email") or None,
+                "label": claims.get("name") or None,
+                "plan": plan.title() if isinstance(plan, str) and plan else None,
+            }
+    except Exception:
+        pass
+    return {"email": None, "label": None, "plan": None}
+
+account = read_account_info()
+codex_bin = find_codex()
+if not codex_bin:
+    print(json.dumps({"ok": False, "error": "codex CLI not found in PATH or ~/.local/bin", "account": account}))
+    sys.exit(0)
+
+p = subprocess.Popen(
+    [codex_bin, "app-server", "--stdio"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+
+result = None
+error = None
+try:
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "ai-usage-monitor", "version": "0.2.0"}}},
+        {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
+    ]
+    for r in reqs:
+        p.stdin.write(json.dumps(r) + "\\n")
+    p.stdin.flush()
+
+    deadline = time.time() + 18.0
+    while time.time() < deadline:
+        ready, _, _ = select.select([p.stdout], [], [], 0.25)
+        if not ready:
+            if p.poll() is not None:
+                break
+            continue
+        line = p.stdout.readline()
+        if not line:
+            break
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception:
+            continue
+        if msg.get("id") == 2:
+            if "result" in msg:
+                result = msg["result"]
+            elif "error" in msg:
+                error = (msg["error"] or {}).get("message") or str(msg["error"])
+            break
+finally:
+    try:
+        p.terminate()
+        p.wait(timeout=1.5)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+if result is not None:
+    print(json.dumps({"ok": True, "result": result, "account": account}))
+else:
+    stderr_txt = ""
+    try:
+        stderr_txt = (p.stderr.read() or "").strip()[:240]
+    except Exception:
+        pass
+    print(json.dumps({"ok": False, "error": error or stderr_txt or "Timed out reading Codex rate limits", "account": account}))
+`;
+
+function titleCase(str) {
+  return String(str || "")
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+}
+
+function normalizeCodex(payload, machine) {
+  const result = payload?.result || {};
+  const now = Date.now();
+  const baseLimit = result.rateLimits || null;
+  const byId = result.rateLimitsByLimitId && typeof result.rateLimitsByLimitId === "object"
+    ? result.rateLimitsByLimitId
+    : baseLimit
+      ? { [baseLimit.limitId || "codex"]: baseLimit }
+      : {};
+
+  const planRaw = baseLimit?.planType || payload?.account?.plan || null;
+  const plan = planRaw ? titleCase(planRaw) : null;
+  const account = {
+    email: payload?.account?.email || null,
+    label: payload?.account?.label || null,
+    plan,
+    id: result.accountId || null,
+  };
+
+  let lowestRemaining = 1;
+  let nextResetMs = null;
+
+  const track = (frac, resetMs) => {
+    if (frac < lowestRemaining) lowestRemaining = frac;
+    if (resetMs && resetMs > now && (nextResetMs === null || resetMs < nextResetMs)) {
+      nextResetMs = resetMs;
+    }
+  };
+
+  const groups = Object.entries(byId).map(([limitKey, rl], idx) => {
+    const buckets = [];
+    for (const [slot, fallbackName] of [
+      ["primary", "5-Hour Window"],
+      ["secondary", "Weekly Window"],
+    ]) {
+      const b = rl?.[slot];
+      if (!b || typeof b !== "object") continue;
+      const usedPct = Number(b.usedPercent ?? 0);
+      const remainingFraction = clampFraction(1 - usedPct / 100);
+      const resetMs = parseResetTime(b.resetsAt);
+      const windowKey = windowKeyFromMinutes(b.windowDurationMins);
+      track(remainingFraction, resetMs);
+      buckets.push({
+        id: `${limitKey}-${slot}`,
+        name: fallbackName,
+        window: windowKey,
+        remainingFraction,
+        resetMs,
+        description: "",
+      });
+    }
+
+    const groupLowest = buckets.reduce((m, b) => Math.min(m, b.remainingFraction), 1);
+    const displayName = rl?.limitName || (limitKey === "codex" ? "Codex" : titleCase(limitKey));
+
+    return {
+      id: limitKey || `codex-${idx}`,
+      name: displayName,
+      description: rl?.normalModelSlug ? `Model: ${rl.normalModelSlug}` : plan ? `ChatGPT ${plan} rate limits` : "Codex rate limits",
+      lowestRemaining: groupLowest,
+      buckets,
+    };
+  });
+
+  let credits = null;
+  const rlCredits = baseLimit?.credits;
+  const resetCredits = result.rateLimitResetCredits;
+  if (rlCredits?.unlimited) {
+    credits = {
+      label: "CREDITS",
+      display: "Unlimited",
+      sub: plan ? `${plan} plan` : "Unlimited tier",
+    };
+  } else if (rlCredits?.hasCredits && Number(rlCredits.balance) > 0) {
+    credits = {
+      label: "CREDITS",
+      display: String(rlCredits.balance),
+      sub: plan ? `${plan} balance` : "Available balance",
+    };
+  } else if (typeof resetCredits?.availableCount === "number" && resetCredits.availableCount > 0) {
+    credits = {
+      label: "RESET CREDITS",
+      display: String(resetCredits.availableCount),
+      sub: `${plan ? `${plan} · ` : ""}Free full reset${resetCredits.availableCount === 1 ? "" : "s"}`,
+    };
+  } else {
+    credits = {
+      label: "PLAN",
+      display: plan || "Codex",
+      sub: "ChatGPT subscription",
+    };
+  }
+
+  return {
+    providerId: "codex",
+    machine: machine || null,
+    account,
+    fetchedAt: now,
+    lowestRemaining,
+    nextResetMs,
+    summary: formatPercent(lowestRemaining),
+    note: "Fetched via `codex app-server --stdio` (`account/rateLimits/read`), using Codex's own auth and automatic token refresh without burning tokens.",
+    credits,
+    groups,
+  };
+}
 
 export const codexProvider = {
   id: "codex",
+  code: "CDX",
   name: "Codex",
   shortName: "Codex",
-  subtitle: "OpenAI Subscription",
-  implemented: false,
-  commandHint: "Planned: Codex CLI usage & ~/.codex logs",
-  plannedNotes:
-    "Plug in your Codex CLI quota check or local ~/.codex session log reader in mods/ai-usage-monitor/providers/codex.js, then flip implemented to true.",
-  async fetch() {
-    throw new Error("Codex provider is not configured yet.");
+  subtitle: "OpenAI Codex CLI",
+  implemented: true,
+  commandHint: "codex app-server account/rateLimits/read",
+  async fetch({ exec, machine }) {
+    const res = await runPython(exec, machine, CODEX_FETCH_SCRIPT, [], 25000);
+    if (res.code !== 0) {
+      const msg = (res.stderr || res.stdout || "").trim();
+      throw new Error(msg || `Codex usage helper exited with code ${res.code}`);
+    }
+    const payload = parseJsonPayload(res.stdout, "codex rateLimits");
+    if (!payload.ok) {
+      throw new Error(payload.error || "Failed to fetch Codex rate limits");
+    }
+    return normalizeCodex(payload, machine);
   },
 };

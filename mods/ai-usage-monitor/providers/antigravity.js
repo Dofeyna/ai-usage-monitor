@@ -1,46 +1,7 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
+import { parseJsonPayload, runCli } from "./runtime.js";
 
 const WINDOW_ORDER = { "5h": 0, daily: 1, weekly: 2, monthly: 3 };
-
-function parseJsonPayload(stdout) {
-  const trimmed = (stdout ?? "").trim();
-  if (!trimmed) throw new Error("Empty output from agy");
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start >= 0 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
-    }
-    throw new Error("Could not parse JSON response from agy");
-  }
-}
-
-async function runAgy(exec, machine, args) {
-  const opts = { timeout: 30000 };
-  if (machine) opts.on = machine;
-
-  try {
-    const direct = await exec("agy", args, opts);
-    if (direct.code === 0) return direct;
-    // Exit 127 or missing binary on remote PATH: fall back to login shell + ~/.local/bin/agy.
-    if (direct.code !== 127) return direct;
-  } catch {
-    // Fall through to login-shell fallback below.
-  }
-
-  return exec(
-    "/bin/zsh",
-    [
-      "-lc",
-      'if command -v agy >/dev/null 2>&1; then exec agy "$@"; else exec "$HOME/.local/bin/agy" "$@"; fi',
-      "--",
-      ...args,
-    ],
-    opts,
-  );
-}
 
 function normalizeUsage(usagePayload, creditsPayload, machine) {
   if (usagePayload?.status && usagePayload.status !== "SUCCESS") {
@@ -92,7 +53,9 @@ function normalizeUsage(usagePayload, creditsPayload, machine) {
   const creditData = creditsPayload?.command?.data;
   if (creditData && typeof creditData.remaining_credits === "number") {
     credits = {
-      label: "AI Credits",
+      label: "AI CREDITS",
+      display: String(creditData.remaining_credits),
+      sub: creditData.remaining_credits === 0 ? "Overage pool" : "Available balance",
       remaining: creditData.remaining_credits,
       upgradeUrl: creditData.upgrade_uri || null,
     };
@@ -101,6 +64,7 @@ function normalizeUsage(usagePayload, creditsPayload, machine) {
   return {
     providerId: "antigravity",
     machine: machine || null,
+    account: null,
     fetchedAt: now,
     lowestRemaining,
     nextResetMs,
@@ -113,6 +77,7 @@ function normalizeUsage(usagePayload, creditsPayload, machine) {
 
 export const antigravityProvider = {
   id: "antigravity",
+  code: "AGY",
   name: "Antigravity",
   shortName: "Antigravity",
   subtitle: "Google AI Subscription",
@@ -120,8 +85,8 @@ export const antigravityProvider = {
   commandHint: 'agy -p "/usage" & "/credits"',
   async fetch({ exec, machine }) {
     const [usageRes, creditsRes] = await Promise.allSettled([
-      runAgy(exec, machine, ["-p", "/usage", "--output-format", "json"]),
-      runAgy(exec, machine, ["-p", "/credits", "--output-format", "json"]),
+      runCli(exec, machine, "agy", ["-p", "/usage", "--output-format", "json"]),
+      runCli(exec, machine, "agy", ["-p", "/credits", "--output-format", "json"]),
     ]);
 
     if (usageRes.status === "rejected") {
@@ -132,12 +97,12 @@ export const antigravityProvider = {
       throw new Error(msg || `agy /usage exited with code ${usageRes.value.code}`);
     }
 
-    const usagePayload = parseJsonPayload(usageRes.value.stdout);
+    const usagePayload = parseJsonPayload(usageRes.value.stdout, "agy");
 
     let creditsPayload = null;
     if (creditsRes.status === "fulfilled" && creditsRes.value.code === 0) {
       try {
-        creditsPayload = parseJsonPayload(creditsRes.value.stdout);
+        creditsPayload = parseJsonPayload(creditsRes.value.stdout, "agy");
       } catch {
         creditsPayload = null;
       }

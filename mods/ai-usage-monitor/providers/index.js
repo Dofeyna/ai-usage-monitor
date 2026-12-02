@@ -1,9 +1,17 @@
 /**
  * Multi-provider registry for AI Usage Monitor.
  *
- * Normalized UsageSnapshot returned by provider.fetch({ exec, home, readTextFile }):
+ * Normalized UsageSnapshot returned by provider.fetch({ exec, home, readTextFile, machine }):
  * {
  *   providerId: string,
+ *   machine: string | null,
+ *   account?: {
+ *     id?: string | null,
+ *     email?: string | null,
+ *     label?: string | null,
+ *     plan?: string | null,
+ *     orgName?: string | null,
+ *   } | null,
  *   fetchedAt: number,            // Unix ms
  *   lowestRemaining: number,      // 0..1
  *   nextResetMs: number | null,   // Earliest upcoming reset in Unix ms
@@ -11,7 +19,9 @@
  *   note?: string,                // Optional quota model explanation
  *   credits?: {
  *     label: string,
- *     remaining: number,
+ *     display: string,
+ *     sub?: string,
+ *     remaining?: number,
  *     upgradeUrl?: string | null,
  *   } | null,
  *   groups: Array<{
@@ -22,7 +32,7 @@
  *     buckets: Array<{
  *       id: string,
  *       name: string,
- *       window: string,           // "5h" | "daily" | "weekly" | "monthly" | ...
+ *       window: string,           // "5h" | "daily" | "weekly" | "monthly" | "plan" | ...
  *       remainingFraction: number,// 0..1
  *       resetMs: number | null,
  *       description?: string,
