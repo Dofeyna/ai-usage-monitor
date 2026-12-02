@@ -1,5 +1,5 @@
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState } from "gpui-base";
+import { v_flex, h_flex, HoverCard, InputState } from "gpui-base";
 import {
   exec,
   home,
@@ -1705,23 +1705,66 @@ export default class AIUsageMonitor extends View {
           .child(autoOn ? `${this.readPrefs().refreshIntervalMin}m` : "Off"),
       )
       .child(
-        div()
-          .id("copy-summary-btn")
-          .px(7)
-          .h(24)
-          .flex()
-          .items_center()
-          .rounded(6)
-          .border(1)
-          .border_color(Date.now() < this.copiedUntil ? t.done : t.border)
-          .bg(t.surface)
-          .text_size(10.5)
-          .text_color(Date.now() < this.copiedUntil ? t.done : t.muted)
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_mouse_down("left", stop)
-          .on_click((_e, cx) => this.copySummary(cx))
-          .child(Date.now() < this.copiedUntil ? "Copied" : "Copy"),
+        HoverCard.new("copy-summary-hover")
+          .anchor("top_right")
+          .open_delay(180)
+          .close_delay(120)
+          .trigger(
+            div()
+              .id("copy-summary-btn")
+              .size(24)
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .border(1)
+              .border_color(Date.now() < this.copiedUntil ? t.done : t.border)
+              .bg(t.surface)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => this.copySummary(cx))
+              .child(
+                Date.now() < this.copiedUntil
+                  ? svg("mods/ai-usage-monitor/icons/check.svg")
+                      .size(12)
+                      .text_color(t.done)
+                  : svg("mods/ai-usage-monitor/icons/copy.svg")
+                      .size(12)
+                      .text_color(t.muted),
+              ),
+          )
+          .content(
+            v_flex()
+              .w(232)
+              .px(10)
+              .py(8)
+              .gap(3)
+              .rounded(8)
+              .bg(t.popover)
+              .border(1)
+              .border_color(t.border)
+              .shadow_md()
+              .child(
+                div()
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(Date.now() < this.copiedUntil ? t.done : t.foreground)
+                  .child(
+                    Date.now() < this.copiedUntil
+                      ? "Copied to clipboard"
+                      : "Copy Status Summary",
+                  ),
+              )
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(t.muted)
+                  .child(
+                    "Copies live quotas, reset timers, local token ROI, and local LLM savings as plain text (no keys or prompts).",
+                  ),
+              ),
+          ),
       )
       .child(
         div()
@@ -1741,6 +1784,7 @@ export default class AIUsageMonitor extends View {
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => {
             this.showSettings = !this.showSettings;
+            if (this.showSettings) this.showProviderPicker = false;
             this.profileErrorMsg = null;
             this.profileStatusMsg = null;
             cx.notify();
@@ -1960,6 +2004,52 @@ export default class AIUsageMonitor extends View {
       );
   }
 
+  renderSettingsNavBar(t) {
+    const stop = (_e, cx) => cx.stop_propagation();
+    const backTarget =
+      this.selectedId === "all" ? "All" : getProvider(this.selectedId)?.shortName || "Overview";
+    return h_flex()
+      .id("settings-nav-bar")
+      .px(12)
+      .py(7)
+      .gap(8)
+      .items_center()
+      .justify_between()
+      .bg(t.surface)
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        div()
+          .id("settings-back-btn")
+          .h(26)
+          .px(9)
+          .flex()
+          .items_center()
+          .rounded(7)
+          .border(1)
+          .border_color(t.border)
+          .bg(t.background)
+          .text_size(11.5)
+          .font_medium()
+          .text_color(t.foreground)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).border_color(t.accent))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => {
+            this.showSettings = false;
+            cx.notify();
+          })
+          .child(`← Back to ${backTarget}`),
+      )
+      .child(
+        div()
+          .text_size(11)
+          .font_medium()
+          .text_color(t.dim)
+          .child("Settings & Profiles"),
+      );
+  }
+
   render(cx) {
     const t = theme();
     const snapshots = this.readSnapshots();
@@ -2000,8 +2090,14 @@ export default class AIUsageMonitor extends View {
       .bg(t.background)
       .text_color(t.foreground)
       .child(this.renderHeader(t, machinesList, snapshots))
-      .child(this.renderProviderTabs(t, machinesList, snapshots))
-      .when(this.showProviderPicker, (el) => el.child(renderProviderPicker(this, t)))
+      .child(
+        this.showSettings
+          ? this.renderSettingsNavBar(t)
+          : this.renderProviderTabs(t, machinesList, snapshots),
+      )
+      .when(!this.showSettings && this.showProviderPicker, (el) =>
+        el.child(renderProviderPicker(this, t)),
+      )
       .child(
         v_flex()
           .id("ai-usage-scroll")
