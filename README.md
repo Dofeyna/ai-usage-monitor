@@ -70,7 +70,10 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
   - **Bottom-Bar Window Selector (`Lowest` / `5h` / `7d`)** — Choose whether the bottom bar tracks each provider's lowest window, only 5-hour session limits, or only 7-day weekly caps.
   - Auto-resizes to fit available providers and **auto-hides** on spaces with no detected models so `⌘K commands` stays flush on the right.
   - **Active-agent highlight** — highlights whichever provider is running in your focused Herdr pane.
-  - **Low-quota & Reset-Ready Alerts** — shows an inline reset countdown + one-time sound when crossing below your threshold (`Off` / `10%` / `20%` / `30%`), and plays a gentle `"done"` chime when a depleted quota resets back to `≥ 90%`.
+  - **Low-quota & Reset-Ready Alerts** — shows an inline reset countdown when crossing below your threshold (`Off` / `10%` / `20%` / `30%`), with an optional one-time sound and a clickable notification: **click to start your healthiest other account in a new tab** (or open the panel). When a depleted quota resets to `≥ 90%`, a `"done"` chime and a notification offer to start that account again.
+  - **"Runs out before reset" forecast** — when your burn rate will empty a provider before its window resets, the bar shows `· out ~40m` in red and cards say `Empty in ~40m, resets in 2h`. Shown only when every account of that provider is on track to run dry.
+  - **Dock icon badge (macOS)** — the lowest bar percentage on Herdr's Dock icon (`When low` by default, or `Always` / `Off`), or `!` during a major provider outage.
+  - **Outage notifications** — one notification per major/critical incident on an enabled provider's status page.
   - **Read-only HoverCard** — shows all available providers & accounts stacked with 5h/7d windows, plan/account tags, credits, running-agent count, incident & 429 backoff badges, burn-rate pace, reset countdowns, and a host health footer (`CPU % · RAM % · Tailscale IP`).
 - **Smart `429` Backoff & `Retry-After` Respect** — Honors HTTP `Retry-After` headers and exponential backoff (`5m → 10m → 20m → 30m`) per `(machine, provider, profile)` when an upstream usage endpoint rate-limits polling. Keeps the last good snapshot visible with a calm countdown badge and a manual **Retry now** action instead of flashing red errors.
 - **Live Provider Outage / Incident Detection** — Passively polls official Statuspage JSON feeds (`status.anthropic.com`, `status.openai.com`, `www.githubstatus.com`, `status.cursor.com`) for enabled providers and surfaces `Degraded` / `Outage` alerts in Overview, provider tabs, bottom bar dots, and HoverCard.
@@ -89,7 +92,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - **Persistent Cross-Tab Side Panel (`Cmd+Shift+U`)** — Docked inside the `main-usage` layout beside your tabs so it stays open across every tab and space until you close it.
 - **Customizable Provider List (`+`) & Refresh Interval** — Click **`+`** at the end of the tab strip to enable any of the 15 providers (or hide any you don't use), and click the header interval pill to cycle `1m` / `5m` / `15m` / `Off`.
 - **Multi-Account & Multi-Machine Support** — Compare all connected Herdr machines (`all` mode in the header) and/or configure multiple local profiles (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, isolated `HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST`, `LMSTUDIO_HOST`).
-- **In-Panel Profile Manager & Settings** — Click **Profiles** in the header to toggle visible providers, choose bottom-bar style & window lane, configure alert thresholds, monthly plan ROI targets, sound alerts, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
+- **In-Panel Profile Manager & Settings** — Click **Profiles** in the header to toggle visible providers, choose bottom-bar style & window lane, configure alert thresholds, sound, notifications and the Dock badge, monthly plan ROI targets, and add/enable/remove profiles with Herdr's native folder picker (`pickFolder`) — no manual JSON editing required.
 - **One-Click Account Launch** — Click **Launch** on any account card (or switch suggestion) to open a new Herdr tab running that agent with its profile environment already exported.
 - **24-Hour Quota Timeline Sparkline, Daily Burn & Window Pacing Markers** — Persists rolling snapshots across restarts in `localStorage`, renders a 24-bar hourly timeline plus `Today -X%` burn total, and draws an expected-remaining pace tick on every rolling window bar (`5h`, `24h`, `7d`, `30d`).
 
@@ -137,7 +140,7 @@ Flags for `scripts/uninstall.sh`:
 
 - **Bottom Bar Glimpse** — Always visible on the bottom-right of `main-usage` when at least one provider is available on the active space's machine. Hover for the compact read-only breakdown and host health.
 - **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) — In `main-usage`: toggle the persistent **AI Usage** side panel (stays visible across all tabs). In any other layout: toggle the floating window.
-- **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, or New Tab.
+- **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, New Tab, Refresh All Providers, Copy Summary, or Settings & Profiles. (Refresh and Copy need the bar, panel or window to be showing.)
 - **Inside the panel**:
   - `0` — **All** overview dashboard
   - `1`–`9` — Switch between visible provider tabs

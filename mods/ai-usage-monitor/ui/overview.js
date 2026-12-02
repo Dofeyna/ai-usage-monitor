@@ -525,7 +525,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
                 el.child(
                   div()
                     .text_size(10)
-                    .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
+                    .text_color(pace.willDepleteBeforeReset ? t.blocked : t.dim)
                     .child(pace.label),
                 ),
               );

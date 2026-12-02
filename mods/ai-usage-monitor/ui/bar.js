@@ -9,6 +9,7 @@ import {
   formatAccountTag,
   formatCreditsTag,
   estimateBurnEta,
+  groupDepletionForecast,
   healthColor,
 } from "../format.js";
 import {
@@ -114,7 +115,7 @@ function renderHoverAccountRow(
         div()
           .pl(12)
           .text_size(9.5)
-          .text_color(pace.willDepleteBeforeReset ? t.working : t.dim)
+          .text_color(pace.willDepleteBeforeReset ? t.blocked : t.dim)
           .child(pace.label),
       ),
     );
@@ -280,6 +281,7 @@ export function renderBarView(view, t, machine, snapshots) {
   const density = prefs.barDensity;
   const activeAgentId = view.activeAgentProviderId();
   const incidents = view.readIncidentsMap();
+  const historyMap = view.readHistory();
   const shownGroups =
     density === "minimal"
       ? [view.selectMinimalBarGroup(groups, activeAgentId)].filter(Boolean)
@@ -308,8 +310,11 @@ export function renderBarView(view, t, machine, snapshots) {
         const valColor =
           bestPct < 40 ? healthColor(t, bestFrac) : isActive ? t.foreground : t.muted;
         const hasReset = Boolean(g.summary.soonestReset && g.summary.soonestReset > view.now);
-        const inlineReset =
-          hasReset && (density === "detailed" || allLow)
+        // Every account will run dry before its reset: say when, in place of the reset countdown.
+        const forecast = groupDepletionForecast(g.live, historyMap, view.now);
+        const inlineReset = forecast
+          ? `· out ~${formatDuration(forecast.etaMs)}`
+          : hasReset && (density === "detailed" || allLow)
             ? `· ${formatDuration(g.summary.soonestReset - view.now)}`
             : "";
 
@@ -328,7 +333,12 @@ export function renderBarView(view, t, machine, snapshots) {
           )
           .child(div().text_size(11).font_medium().text_color(valColor).child(g.summary.text))
           .when(Boolean(inlineReset), (el) =>
-            el.child(div().text_size(10).text_color(allLow ? dotColor : t.dim).child(inlineReset)),
+            el.child(
+              div()
+                .text_size(10)
+                .text_color(forecast ? t.blocked : allLow ? dotColor : t.dim)
+                .child(inlineReset),
+            ),
           );
       }),
     );

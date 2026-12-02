@@ -326,7 +326,7 @@ export function findSwitchSuggestion(liveItems, threshold = 0.2) {
 export function estimateBurnEta(history, currentRemaining, nextResetMs, now = Date.now()) {
   if (!Array.isArray(history) || history.length < 2) return null;
   const rem = clampFraction(currentRemaining);
-  if (rem <= 0) return { label: "depleted", willDepleteBeforeReset: true };
+  if (rem <= 0) return { label: "Depleted", etaMs: 0, willDepleteBeforeReset: true };
 
   // Walk backwards to find the earliest point in the current monotonic drop window (within 5h).
   const maxAgeMs = 5 * 3600 * 1000;
@@ -355,7 +355,25 @@ export function estimateBurnEta(history, currentRemaining, nextResetMs, now = Da
   const willDepleteBeforeReset = resetInMs !== null ? etaMs < resetInMs : false;
   return {
     etaMs,
+    resetInMs,
     willDepleteBeforeReset,
-    label: `~${formatDuration(etaMs)} at this pace`,
+    label: willDepleteBeforeReset
+      ? `Empty in ~${formatDuration(etaMs)}, resets in ${formatDuration(resetInMs)}`
+      : `~${formatDuration(etaMs)} at this pace`,
   };
+}
+
+/**
+ * Forecast for a bar group: the provider runs out before reset only if every
+ * live account does. Returns the longest-lasting account's ETA, or null.
+ */
+export function groupDepletionForecast(live, historyMap, now = Date.now()) {
+  if (!Array.isArray(live) || live.length === 0) return null;
+  let best = null;
+  for (const { entry, snap } of live) {
+    const pace = estimateBurnEta(historyMap?.[entry.key], snap?.lowestRemaining, snap?.nextResetMs, now);
+    if (!pace || !pace.willDepleteBeforeReset || !(pace.etaMs > 0)) return null;
+    if (!best || pace.etaMs > best.etaMs) best = pace;
+  }
+  return best;
 }

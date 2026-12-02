@@ -13,37 +13,75 @@
     {
       "title": "AI Usage: Toggle Side Panel (All Tabs)",
       "command": "layout.toggle",
-      "args": { "id": "ai-usage-panel" },
+      "args": {
+        "id": "ai-usage-panel"
+      },
       "group": "Usage",
       "words": "antigravity quota tokens credits claude grok codex subscription panel drawer"
     },
     {
       "title": "AI Usage: Toggle Floating Window",
       "command": "mod.open",
-      "args": { "name": "ai-usage-monitor" },
+      "args": {
+        "name": "ai-usage-monitor"
+      },
       "group": "Usage",
       "words": "antigravity quota tokens credits claude grok codex subscription overlay"
     },
     {
       "title": "AI Usage: Open Split Pane (Right)",
       "command": "pane.split",
-      "args": { "direction": "right", "mod": "ai-usage-monitor" },
+      "args": {
+        "direction": "right",
+        "mod": "ai-usage-monitor"
+      },
       "group": "Usage",
       "words": "antigravity quota tokens credits claude grok codex subscription"
     },
     {
       "title": "AI Usage: Open Split Pane (Down)",
       "command": "pane.split",
-      "args": { "direction": "down", "mod": "ai-usage-monitor" },
+      "args": {
+        "direction": "down",
+        "mod": "ai-usage-monitor"
+      },
       "group": "Usage",
       "words": "antigravity quota tokens credits claude grok codex subscription"
     },
     {
       "title": "AI Usage: Open in New Tab",
       "command": "tab.new",
-      "args": { "name": "AI Usage", "mod": "ai-usage-monitor" },
+      "args": {
+        "name": "AI Usage",
+        "mod": "ai-usage-monitor"
+      },
       "group": "Usage",
       "words": "antigravity quota tokens credits claude grok codex subscription"
+    },
+    {
+      "title": "AI Usage: Refresh All Providers",
+      "command": "ai-usage-monitor.refresh",
+      "group": "Usage",
+      "words": "reload quota usage update sync"
+    },
+    {
+      "title": "AI Usage: Copy Summary",
+      "command": "ai-usage-monitor.copy",
+      "group": "Usage",
+      "words": "clipboard quota usage status text"
+    },
+    {
+      "title": "AI Usage: Settings & Profiles",
+      "command": "tab.new",
+      "args": {
+        "name": "AI Usage Settings",
+        "mod": "ai-usage-monitor",
+        "props": {
+          "settings": true
+        }
+      },
+      "group": "Usage",
+      "words": "preferences alerts badge notifications profiles accounts bar panel setup"
     }
   ]
 }

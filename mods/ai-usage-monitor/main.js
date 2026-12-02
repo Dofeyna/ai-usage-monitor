@@ -16,6 +16,7 @@ import {
   layouts,
   notify,
   playSound,
+  setBadge,
   theme,
   props,
   run,
@@ -52,12 +53,15 @@ import {
   clampFraction,
   formatDuration,
   formatRelativeAge,
+  findSwitchSuggestion,
   formatTokensCompact,
+  groupDepletionForecast,
   healthColor,
 } from "./format.js";
 import * as fs from "fs/promises";
 import {
   USAGE_LAYOUT,
+  PANEL_BLOCK_ID,
   PREV_LAYOUT_STORAGE_KEY,
   layoutHasAnchors,
   usageBlocksIn,
@@ -71,6 +75,7 @@ import { renderProviderView } from "./ui/providerView.js";
 import {
   ALERT_THRESHOLDS,
   BAR_DENSITIES,
+  BADGE_MODES,
   BAR_WINDOWS,
   MONTHLY_BUDGET_PRESETS,
   renderProviderPicker,
@@ -93,6 +98,8 @@ const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
 
 const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
+const SHARED_COMMAND_CLAIM_KEY = "ai-usage-monitor.command-claim.v1";
+const COMMAND_CLAIM_WINDOW_MS = 2000;
 const BACKOFF_STEPS_MIN = [5, 10, 20, 30];
 const VALID_BAR_WINDOWS = new Set(BAR_WINDOWS.map((w) => w.id));
 const VALID_LOCAL_BASELINES = new Set(LOCAL_BASELINE_OPTIONS.map((o) => o.id));
@@ -422,8 +429,9 @@ export default class AIUsageMonitor extends View {
     this.selectedId = p?.provider || prefs.selectedId || "all";
     this.localMachineOverride = p?.machine ?? null;
     this.showInfo = false;
-    this.showSettings = false;
+    this.showSettings = Boolean(p?.settings);
     this.showProviderPicker = false;
+    this.lastBadge = undefined;
     this.draftProvider = "claude";
     this.draftMachine = "local";
     this.profileStatusMsg = null;
@@ -472,8 +480,13 @@ export default class AIUsageMonitor extends View {
         if (cmd === "focus" && !this.isBarMode()) {
           this.handle.focus();
         } else if (cmd === "refresh") {
-          this.refreshAccountsConfig(cx, true);
-          this.refreshAll(cx, true);
+          // Every shown copy gets palette commands: let one of them act.
+          if (this.claimCommand("refresh")) {
+            this.refreshAccountsConfig(cx, true);
+            this.refreshAll(cx, true);
+          }
+        } else if (cmd === "copy") {
+          if (this.claimCommand("copy")) this.copySummary(cx);
         }
         cx.notify();
       }
@@ -490,6 +503,7 @@ export default class AIUsageMonitor extends View {
         return;
       }
       this.syncBarLayout();
+      this.syncBadge();
       cx.notify();
     });
 
@@ -509,6 +523,16 @@ export default class AIUsageMonitor extends View {
     this.refreshAccountsConfig(cx, true);
     this.refreshAll(cx, false);
     this.syncBarLayout();
+    this.syncBadge();
+  }
+
+  /** True for the first copy to claim `name` within a short window (shared across copies). */
+  claimCommand(name) {
+    const now = Date.now();
+    const prev = readSharedObject(SHARED_COMMAND_CLAIM_KEY, {});
+    if (typeof prev[name] === "number" && now - prev[name] < COMMAND_CLAIM_WINDOW_MS) return false;
+    setShared(SHARED_COMMAND_CLAIM_KEY, { ...prev, [name]: now });
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -554,6 +578,8 @@ export default class AIUsageMonitor extends View {
       localLlmBaseline,
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
+      alertToast: raw.alertToast !== false,
+      badgeMode: BADGE_MODES.includes(raw.badgeMode) ? raw.badgeMode : "low",
       monthlyBudgetUsd,
       enabledProviders,
     };
@@ -875,28 +901,10 @@ export default class AIUsageMonitor extends View {
     setShared(SHARED_ERRORS_KEY, next);
   }
 
-  maybeAlertLowQuota(key, prevSnap, nextSnap) {
-    const prefs = this.readPrefs();
-    const threshold = prefs.alertThreshold;
-    if (!threshold || threshold <= 0 || !prefs.alertSound) return;
-    if (!prevSnap || !nextSnap) return;
-    const prevRem = clampFraction(prevSnap.lowestRemaining);
-    const nextRem = clampFraction(nextSnap.lowestRemaining);
-
-    let sound = null;
-    let tag = null;
-    if (prevRem > threshold && nextRem <= threshold) {
-      sound = "blocked";
-      tag = "low";
-    } else if (prevRem <= threshold && nextRem >= 0.9) {
-      sound = "done";
-      tag = "reset";
-    }
-    if (!sound) return;
-
-    const alertId = `${key}::${tag}::${threshold}::${nextSnap.nextResetMs || "none"}`;
+  /** Records alertId once (shared across copies, pruned after 7 days). False if already sent. */
+  claimAlert(alertId) {
     const alerted = readSharedObject(SHARED_ALERTS_KEY, {});
-    if (alerted[alertId]) return;
+    if (alerted[alertId]) return false;
     const now = Date.now();
     const pruned = {};
     for (const [k, ts] of Object.entries(alerted)) {
@@ -904,10 +912,147 @@ export default class AIUsageMonitor extends View {
     }
     pruned[alertId] = now;
     setShared(SHARED_ALERTS_KEY, pruned);
+    return true;
+  }
+
+  /** Toast click target: the side panel when this layout has it, else the floating window. */
+  openPanelAction() {
+    return usageBlocksIn(layout()).panel
+      ? { name: "layout.show", args: { id: PANEL_BLOCK_ID } }
+      : { name: "mod.open", args: { name: "ai-usage-monitor" } };
+  }
+
+  entryDisplayName(provider, entry) {
+    return entry?.label ? `${provider.shortName} (${entry.label})` : provider.shortName;
+  }
+
+  maybeAlertLowQuota(entry, prevSnap, nextSnap) {
+    const prefs = this.readPrefs();
+    const threshold = prefs.alertThreshold;
+    if (!threshold || threshold <= 0) return;
+    if (!prefs.alertSound && !prefs.alertToast) return;
+    if (!prevSnap || !nextSnap) return;
+    const prevRem = clampFraction(prevSnap.lowestRemaining);
+    const nextRem = clampFraction(nextSnap.lowestRemaining);
+
+    let tag = null;
+    if (prevRem > threshold && nextRem <= threshold) tag = "low";
+    else if (prevRem <= threshold && nextRem >= 0.9) tag = "reset";
+    if (!tag) return;
+
+    const alertId = `${entry.key}::${tag}::${threshold}::${nextSnap.nextResetMs || "none"}`;
+    if (!this.claimAlert(alertId)) return;
+
+    if (prefs.alertSound) {
+      try {
+        playSound(tag === "low" ? "blocked" : "done");
+      } catch {
+        // Ignore if sound playback is unavailable.
+      }
+    }
+    if (!prefs.alertToast) return;
+
+    const provider = getProvider(entry.providerId);
+    if (!provider) return;
+    const name = this.entryDisplayName(provider, entry);
+    const pct = Math.round(nextRem * 100);
     try {
-      playSound(sound);
+      if (tag === "low") {
+        const resetIn =
+          nextSnap.nextResetMs && nextSnap.nextResetMs > Date.now()
+            ? `Resets in ${formatDuration(nextSnap.nextResetMs - Date.now())}.`
+            : "";
+        const suggestion = findSwitchSuggestion(
+          this.allLiveItems(this.targetMachines(), this.readSnapshots()),
+          threshold,
+        );
+        const alt = suggestion?.alternatives?.[0];
+        const altArgs = alt ? this.launchArgs(alt.provider, alt.entry) : null;
+        if (altArgs) {
+          const altName = this.entryDisplayName(alt.provider, alt.entry);
+          const altPct = Math.round(clampFraction(alt.snap.lowestRemaining) * 100);
+          notify({
+            title: `${name} is at ${pct}%`,
+            body: `${resetIn} Click to start ${altName} (${altPct}% left) in a new tab.`.trim(),
+            level: "warning",
+            action: { name: "tab.new", args: altArgs },
+          });
+        } else {
+          notify({
+            title: `${name} is at ${pct}%`,
+            body: resetIn || "Running low.",
+            level: "warning",
+            action: this.openPanelAction(),
+          });
+        }
+      } else {
+        const args = this.launchArgs(provider, entry);
+        notify({
+          title: `${name} has reset: ${pct}% available`,
+          body: args ? "Click to start it in a new tab." : "Quota is back.",
+          level: "success",
+          action: args ? { name: "tab.new", args } : this.openPanelAction(),
+        });
+      }
     } catch {
-      // Ignore if sound playback is unavailable.
+      // Notifications are best-effort.
+    }
+  }
+
+  /** Toast once per provider incident (major/critical only; minor ones stay as badges). */
+  maybeAlertIncidents(prev, next) {
+    const prefs = this.readPrefs();
+    if (!prefs.alertToast) return;
+    for (const [pid, inc] of Object.entries(next || {})) {
+      const ind = inc?.indicator;
+      if (ind !== "major" && ind !== "critical") continue;
+      if (prev?.[pid]?.indicator === ind) continue;
+      const provider = getProvider(pid);
+      if (!provider) continue;
+      if (!this.claimAlert(`incident::${pid}::${ind}::${inc.description || ""}`)) continue;
+      try {
+        notify({
+          title: `${provider.name || provider.shortName}: ${ind === "critical" ? "outage" : "major incident"}`,
+          body: inc.description || "Upstream status page reports a problem.",
+          level: "error",
+          action: this.openPanelAction(),
+        });
+      } catch {
+        // Notifications are best-effort.
+      }
+    }
+  }
+
+  /** Dock badge (macOS): lowest bar percentage, or "!" for a major incident. Only set on change. */
+  syncBadge() {
+    if (checking()) return;
+    const prefs = this.readPrefs();
+    let text = null;
+    if (prefs.badgeMode !== "off") {
+      const groups = this.barProviderGroups(this.activeSpaceMachine(), this.readSnapshots());
+      let lowest = null;
+      for (const g of groups) {
+        const frac = clampFraction(g.summary.maxFrac);
+        if (lowest === null || frac < lowest) lowest = frac;
+      }
+      const low = lowest !== null && prefs.alertThreshold > 0 && lowest <= prefs.alertThreshold;
+      if (lowest !== null && (prefs.badgeMode === "always" || low)) {
+        text = `${Math.round(lowest * 100)}%`;
+      } else {
+        const visible = new Set(this.visibleProviders().map((p) => p.id));
+        const incidents = this.readIncidentsMap();
+        const major = Object.entries(incidents).some(
+          ([pid, inc]) => visible.has(pid) && (inc?.indicator === "major" || inc?.indicator === "critical"),
+        );
+        if (major) text = "!";
+      }
+    }
+    if (text === this.lastBadge) return;
+    this.lastBadge = text;
+    try {
+      setBadge(text);
+    } catch {
+      // setBadge is a no-op off macOS; ignore older hosts without it.
     }
   }
 
@@ -1069,8 +1214,14 @@ export default class AIUsageMonitor extends View {
   }
 
   launchAccount(provider, entry) {
+    const args = this.launchArgs(provider, entry);
+    if (args) run("tab.new", args);
+  }
+
+  /** tab.new arguments that start this account's CLI with its profile env, or null. */
+  launchArgs(provider, entry) {
     const argv = buildLaunchArgv(provider, entry);
-    if (!argv) return;
+    if (!argv) return null;
     const allSpaces = spaces() || [];
     const activeSpace = allSpaces.find((s) => s.active);
     let targetSpace = activeSpace;
@@ -1078,10 +1229,9 @@ export default class AIUsageMonitor extends View {
       targetSpace =
         allSpaces.find((s) => (s.machine ?? null) === (entry.machine ?? null)) || activeSpace;
     }
-    const label = entry.label ? `${provider.shortName} (${entry.label})` : provider.shortName;
-    const args = { name: label, argv };
+    const args = { name: this.entryDisplayName(provider, entry), argv };
     if (targetSpace?.id) args.space = targetSpace.id;
-    run("tab.new", args);
+    return args;
   }
 
   barProviderGroups(machine, snapshots) {
@@ -1127,11 +1277,13 @@ export default class AIUsageMonitor extends View {
         ? [this.selectMinimalBarGroup(groups, activeId)].filter(Boolean)
         : groups;
 
+    const historyMap = this.readHistory();
     let total = 22;
     for (const g of shown) {
       const hasReset = Boolean(g.summary.soonestReset && g.summary.soonestReset > this.now);
       const showInlineReset =
-        hasReset && (density === "detailed" || (threshold > 0 && g.summary.maxFrac <= threshold));
+        Boolean(groupDepletionForecast(g.live, historyMap, this.now)) ||
+        (hasReset && (density === "detailed" || (threshold > 0 && g.summary.maxFrac <= threshold)));
       const isMulti = g.live.length > 1;
       const isActive = g.provider.id === activeId;
       total += showInlineReset ? 136 : isMulti ? 94 : 76;
@@ -1255,7 +1407,7 @@ export default class AIUsageMonitor extends View {
         this.now = Date.now();
         this.writeSnapshot(entry.key, snapshot);
         this.recordHistory(entry.key, snapshot);
-        this.maybeAlertLowQuota(entry.key, prevSnap, snapshot);
+        this.maybeAlertLowQuota(entry, prevSnap, snapshot);
         this.writeBackoff(entry.key, null);
         this.writeError(entry.key, null);
       } catch (err) {
@@ -1293,6 +1445,7 @@ export default class AIUsageMonitor extends View {
       } finally {
         this.loading[entry.key] = false;
         this.syncBarLayout();
+        this.syncBadge();
         cx.notify();
       }
     });
@@ -1384,6 +1537,8 @@ export default class AIUsageMonitor extends View {
         if (next && Object.keys(next).length > 0) {
           const prev = readSharedObject(SHARED_INCIDENTS_KEY, {});
           setShared(SHARED_INCIDENTS_KEY, { ...prev, ...next });
+          this.maybeAlertIncidents(prev, next);
+          this.syncBadge();
         }
       } catch {
         // Public status feeds are best-effort.

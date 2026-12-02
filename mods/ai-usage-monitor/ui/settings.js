@@ -8,6 +8,8 @@ import { USAGE_LAYOUT } from "../layoutSetup.js";
 
 export const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 export const BAR_DENSITIES = ["minimal", "compact", "detailed"];
+export const BADGE_MODES = ["off", "low", "always"];
+const BADGE_MODE_LABELS = { off: "Off", low: "When low", always: "Always" };
 export const BAR_WINDOWS = [
   { id: "min", label: "Lowest" },
   { id: "5h", label: "5h" },
@@ -503,6 +505,74 @@ export function renderSettingsView(view, t) {
                   cx.notify();
                 })
                 .child(prefs.alertSound ? "Sound On" : "Sound Off"),
+            ),
+        )
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(
+              div().text_size(11.5).text_color(t.muted).child("Notifications (low, reset, outage)"),
+            )
+            .child(
+              div()
+                .id("toggle-alert-toast")
+                .px(9)
+                .h(24)
+                .flex()
+                .items_center()
+                .rounded(6)
+                .border(1)
+                .border_color(prefs.alertToast ? t.accent : t.border)
+                .bg(prefs.alertToast ? t.selected : t.background)
+                .text_size(11)
+                .text_color(prefs.alertToast ? t.foreground : t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => {
+                  view.updatePrefs({ alertToast: !prefs.alertToast });
+                  cx.notify();
+                })
+                .child(prefs.alertToast ? "Toasts On" : "Toasts Off"),
+            ),
+        )
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(div().text_size(11.5).text_color(t.muted).child("Dock icon badge"))
+            .child(
+              h_flex()
+                .gap(5)
+                .children(
+                  BADGE_MODES.map((mode) => {
+                    const active = prefs.badgeMode === mode;
+                    return div()
+                      .id(`badge-mode-${mode}`)
+                      .px(8)
+                      .h(24)
+                      .flex()
+                      .items_center()
+                      .rounded(6)
+                      .border(1)
+                      .border_color(active ? t.accent : t.border)
+                      .bg(active ? t.selected : t.background)
+                      .text_size(11)
+                      .text_color(active ? t.foreground : t.muted)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(active ? t.selected : t.hover))
+                      .on_mouse_down("left", stop)
+                      .on_click((_e, cx) => {
+                        view.updatePrefs({ badgeMode: mode });
+                        view.syncBadge();
+                        cx.notify();
+                      })
+                      .child(BADGE_MODE_LABELS[mode]);
+                  }),
+                ),
             ),
         ),
     )
