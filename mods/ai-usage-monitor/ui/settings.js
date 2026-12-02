@@ -278,7 +278,18 @@ export function renderSettingsView(view, t) {
                 .text_color(t.foreground)
                 .child("Visible Providers"),
             )
-            .child(div().text_size(10).text_color(t.dim).child("Also via + in tab bar")),
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(div().text_size(10).text_color(t.dim).child("Also via + in tab bar · drag tabs to reorder"))
+                .child(
+                  settingsButton("settings-reset-order", "Reset order", t, {
+                    disabled: view.readPrefs().providerOrder.length === 0,
+                    onClick: (cx) => view.resetProviderOrder(cx),
+                  }),
+                ),
+            ),
         )
         .child(
           h_flex()

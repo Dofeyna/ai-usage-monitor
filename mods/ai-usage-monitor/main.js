@@ -892,6 +892,12 @@ export default class AIUsageMonitor extends View {
     return [...PROVIDERS].sort((a, b) => rank(a.id) - rank(b.id));
   }
 
+  resetProviderOrder(cx) {
+    this.updatePrefs({ providerOrder: [] });
+    this.syncBarLayout();
+    cx.notify();
+  }
+
   /** Moves provider `id` to where `targetId` is (before it when moving left, after when right). */
   moveProvider(id, targetId) {
     const ids = this.orderedProviders().map((p) => p.id);
