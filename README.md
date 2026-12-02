@@ -74,7 +74,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - Nothing here is read until you choose **Turn on for this computer** or **All machines** (on the overview card, or **Settings → Privacy → Token stats from agent logs**). Turning it off forgets the stats it kept.
 
 **Network requests**
-- Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider.
+- Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider, over HTTPS to that provider's listed hosts only; redirects are refused (so a key is never forwarded to another host), and Kimi / Z.ai / MiniMax use one region you choose (`*_REGION`, default global) with no fallback to the other. Profile keys are references (`{"file"}`, `{"fromEnv"}`, `{"keychain"}`) resolved on the machine that uses them, never passed in a command line.
 - Public status pages (no credentials sent): `status.anthropic.com`, `status.openai.com`, `www.githubstatus.com`, `status.cursor.com`.
 - Local model servers: Ollama `127.0.0.1:11434` and LM Studio `127.0.0.1:1234`, or `OLLAMA_HOST` / `LMSTUDIO_HOST`.
 
@@ -140,7 +140,19 @@ Account emails are never shown unless you turn on **Settings → Privacy → Sho
 ```
 
 - `machine`: `"local"` (or omit), a remote Herdr machine name, or `"*"` for every machine.
-- `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST` / `LMSTUDIO_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok). Arbitrary `"env": { ... }` overrides are also supported.
+- `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST` / `LMSTUDIO_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok).
+- `env` sets extra variables for that profile. Settings (`CLAUDE_CONFIG_DIR`, `MOONSHOT_REGION`, …) can be plain text. **Keys and tokens can't**: any name containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH`, `COOKIE`, `SESSION` or `CREDENTIAL` must be a reference, resolved on the machine that uses it at run time, so the value never appears in Herdr's state or in a command line:
+
+```json
+"env": {
+  "OPENROUTER_API_KEY": { "file": "~/.openrouter/work_key" },
+  "DEEPSEEK_API_KEY": { "fromEnv": "DEEPSEEK_WORK_KEY" },
+  "ZAI_API_KEY": { "keychain": "zai-work" }
+}
+```
+
+  A plain-text key in `env` is ignored, and **Profiles** names it so you can move it to a file (and rotate it if the file was ever shared).
+- **Regions:** Kimi, Z.ai and MiniMax use their global endpoint unless you set `MOONSHOT_REGION`, `ZAI_REGION` or `MINIMAX_REGION` to `cn`. A key is only ever sent to the one region you chose.
 
 ## Install from a clone (optional)
 

@@ -6,7 +6,7 @@ import { writeTextFile } from "herdr";
 import * as L from "./layoutSetup.js";
 import { planDetection, providersFromAgents, DETECT_SIGNALS } from "./providers/detect.js";
 import { PROVIDERS } from "./providers/index.js";
-import { formatEntryTitle } from "./providers/accounts.js";
+import { formatEntryTitle, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap } from "./format.js";
 
@@ -158,6 +158,32 @@ SUITES.privacy = (assert) => {
   const json = buildJsonReport({ liveItems: items, localTokens: tokens, now });
   assert(!/janes-mac|Jane work|secret-repo|jane\.doe|example\.com/.test(json), "json export: no names or emails by default");
   assert(/janes-mac/.test(buildCsvReport({ liveItems: items, now, redact: false })), "export with real names when turned on");
+};
+
+SUITES.credentials = (assert) => {
+  const c = cleanProfileEnv({
+    OPENROUTER_API_KEY: "sk-plain-secret",
+    DEEPSEEK_API_KEY: { file: "~/.deepseek/work_key" },
+    MOONSHOT_API_KEY: { fromEnv: "MOONSHOT_WORK_KEY" },
+    ZAI_API_KEY: { keychain: "zai-work" },
+    CLAUDE_CONFIG_DIR: "~/.claude-work",
+    BAD_REF: { file: "a", fromEnv: "b" },
+  });
+  assert(c.refused.join() === "OPENROUTER_API_KEY,BAD_REF", "plain-text secret and ambiguous reference refused");
+  assert(c.env.DEEPSEEK_API_KEY.file === "~/.deepseek/work_key" && c.env.MOONSHOT_API_KEY.fromEnv === "MOONSHOT_WORK_KEY" && c.env.ZAI_API_KEY.keychain === "zai-work", "references kept");
+  assert(c.env.CLAUDE_CONFIG_DIR === "~/.claude-work" && !("OPENROUTER_API_KEY" in c.env), "settings kept, secret value gone");
+
+  const file = JSON.stringify({ accounts: [{ id: "work", provider: "openrouter", machine: "local", env: { OPENROUTER_API_KEY: "sk-plain-secret", OPENROUTER_REGION: "x" } }] });
+  const parsed = parseAccountsConfig(file, { includeDisabled: true });
+  assert(!JSON.stringify(parsed).includes("sk-plain-secret") && parsed[0].envRefused.join() === "OPENROUTER_API_KEY", "loaded profiles never hold the plain secret");
+  const saved = serializeAccountsConfig(parsed, file);
+  assert(saved.includes("sk-plain-secret"), "saving profiles keeps the person's plain value in the file (no silent deletion)");
+
+  const provider = { id: "openrouter", launchCmd: ["openrouter-cli"] };
+  const argv = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: { file: "~/.openrouter/work_key" } } });
+  assert(argv && argv[2].includes("cat \"$REAL_HOME/\"'.openrouter/work_key'") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
+  const argv2 = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: "sk-plain-secret" } });
+  assert(!JSON.stringify(argv2).includes("sk-plain-secret"), "launch never exports a plain-text secret");
 };
 
 export default class UnitTests extends View {

@@ -1,4 +1,4 @@
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Passively checks official public Statuspage v2 JSON feeds for enabled providers
 // so upstream incidents/outages are surfaced alongside quota readings.
@@ -10,7 +10,9 @@ export const STATUS_FEEDS = {
   cursor: "https://status.cursor.com/api/v2/status.json",
 };
 
-const STATUS_CHECK_SCRIPT = `
+const STATUS_CHECK_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"status.anthropic.com", "status.openai.com", "www.githubstatus.com", "status.cursor.com"}
+
 import concurrent.futures, json, sys, urllib.request
 
 urls = json.loads(sys.argv[1])
@@ -21,7 +23,7 @@ def fetch_one(url):
         headers={"Accept": "application/json", "User-Agent": "ai-usage-monitor/1.0"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with safe_urlopen(req, timeout=5) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             st = body.get("status") or {}
             ind = str(st.get("indicator") or "none").lower()

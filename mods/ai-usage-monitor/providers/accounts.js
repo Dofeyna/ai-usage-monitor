@@ -48,6 +48,50 @@ function normalizeMachine(value) {
   return String(value);
 }
 
+// ---------------------------------------------------------------------------
+// Profile env: plain values for settings, references for secrets
+// ---------------------------------------------------------------------------
+
+/** Env names that hold credentials. Their values must be references, never plain text. */
+export function isSecretEnvName(name) {
+  return /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|SESSION|AUTH)/i.test(String(name));
+}
+
+const REF_KINDS = ["file", "fromEnv", "keychain"];
+export const ENV_REF_PREFIX = "@@ai-usage-ref:";
+
+/** A `{ file }`, `{ fromEnv }` or `{ keychain }` reference, or null. */
+export function envRef(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const kinds = REF_KINDS.filter((k) => typeof value[k] === "string" && value[k].trim());
+  return kinds.length === 1 ? { kind: kinds[0], target: value[kinds[0]].trim() } : null;
+}
+
+/**
+ * Splits a profile's env into what may be used and the names that were
+ * refused: a secret-looking name with a plain value (it stays in the file but
+ * is never used, shared or passed on), or a value that is neither text nor a
+ * reference. Returns { env, refused }.
+ */
+export function cleanProfileEnv(raw) {
+  const env = {};
+  const refused = [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { env: null, refused };
+  for (const [k, v] of Object.entries(raw)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
+    const ref = envRef(v);
+    if (ref) {
+      env[k] = { [ref.kind]: ref.target };
+    } else if ((typeof v === "string" || typeof v === "number") && String(v) !== "") {
+      if (isSecretEnvName(k)) refused.push(k);
+      else env[k] = String(v);
+    } else if (v !== null && v !== undefined && v !== "") {
+      refused.push(k);
+    }
+  }
+  return { env: Object.keys(env).length ? env : null, refused };
+}
+
 export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
   if (!rawText || !rawText.trim()) return [];
   const parsed = JSON.parse(rawText);
@@ -68,8 +112,7 @@ export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
     if (!VALID_PROVIDERS.has(provider)) continue;
 
     const configDir = item.configDir ? String(item.configDir).trim() : null;
-    const env =
-      item.env && typeof item.env === "object" && !Array.isArray(item.env) ? item.env : null;
+    const { env, refused: envRefused } = cleanProfileEnv(item.env);
     const label = item.label ? String(item.label).trim() : basename(configDir) || null;
     const id = item.id
       ? slugify(item.id, `acct-${i + 1}`)
@@ -83,6 +126,7 @@ export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
       label,
       configDir,
       env,
+      envRefused,
       enabled,
     });
   }
@@ -90,7 +134,19 @@ export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
   return out;
 }
 
-export function serializeAccountsConfig(accounts) {
+/**
+ * `previousText`: the file as it is now. Plain-text secrets found there are
+ * written back untouched (they are never loaded), so saving profiles from the
+ * UI doesn't silently delete them; the Profiles view asks you to move them.
+ */
+export function serializeAccountsConfig(accounts, previousText = null) {
+  let previous = [];
+  try {
+    const parsed = previousText ? JSON.parse(previousText) : null;
+    previous = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.accounts) ? parsed.accounts : [];
+  } catch {
+    previous = [];
+  }
   const clean = (accounts || []).map((a) => {
     const rec = {
       id: a.id || slugify(a.label || a.configDir, "profile"),
@@ -99,7 +155,18 @@ export function serializeAccountsConfig(accounts) {
     if (a.label) rec.label = a.label;
     rec.machine = a.machine === null || a.machine === undefined ? "local" : a.machine;
     if (a.configDir) rec.configDir = a.configDir;
-    if (a.env && Object.keys(a.env).length > 0) rec.env = a.env;
+    const env = { ...(a.env || {}) };
+    const old = previous.find(
+      (p) =>
+        p &&
+        String(p.provider || "").toLowerCase() === a.provider &&
+        String(p.id || "") === String(a.id) &&
+        normalizeMachine(p.machine === "*" ? "*" : p.machine) === (a.machine === "*" ? "*" : normalizeMachine(a.machine)),
+    );
+    for (const k of a.envRefused || []) {
+      if (old?.env && k in old.env && !(k in env)) env[k] = old.env[k];
+    }
+    if (Object.keys(env).length > 0) rec.env = env;
     if (a.enabled === false) rec.enabled = false;
     return rec;
   });
@@ -126,7 +193,7 @@ export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePat
   if (!appHomePath) throw new Error("Herdr app home path is unavailable");
   const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;
   const expected = await readTextFile(filePath).catch(() => null);
-  const nextText = serializeAccountsConfig(allAccounts);
+  const nextText = serializeAccountsConfig(allAccounts, expected);
   await writeTextFile(filePath, nextText, expected);
   return {
     accounts: parseAccountsConfig(nextText, { includeDisabled: false }),
@@ -240,7 +307,9 @@ export function buildLaunchArgv(provider, entry) {
   }
 
   const envPairs = Object.entries(env).filter(
-    ([k, v]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && v !== null && v !== undefined && v !== "",
+    ([k, v]) =>
+      /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) &&
+      (envRef(v) || ((typeof v === "string" || typeof v === "number") && String(v) !== "" && !isSecretEnvName(k))),
   );
   if (envPairs.length === 0) {
     return [...provider.launchCmd];
@@ -251,6 +320,16 @@ export function buildLaunchArgv(provider, entry) {
   const rest = provider.launchCmd.slice(1).map(shQuote).join(" ");
   const exports = envPairs
     .map(([k, v]) => {
+      // A reference is resolved by the tab's own shell, so the secret never
+      // appears in the tab's command line.
+      const ref = envRef(v);
+      if (ref) {
+        const t = ref.target;
+        const path = t === "~" ? `"$REAL_HOME"` : t.startsWith("~/") ? `"$REAL_HOME/"${shQuote(t.slice(2))}` : shQuote(t);
+        if (ref.kind === "file") return `export ${k}="$(cat ${path})"`;
+        if (ref.kind === "fromEnv") return `export ${k}="$(printenv ${shQuote(t)})"`;
+        return `export ${k}="$(security find-generic-password -w -s ${shQuote(t)})"`;
+      }
       const s = String(v);
       if (s === "~") return `export ${k}="$REAL_HOME"`;
       if (s.startsWith("~/")) return `export ${k}="$REAL_HOME/"${shQuote(s.slice(2))}`;

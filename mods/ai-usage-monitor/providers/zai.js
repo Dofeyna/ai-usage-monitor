@@ -1,9 +1,11 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Queries Z.ai / Zhipu GLM Coding Plan's official read-only quota endpoint
 // using ZAI_API_KEY / ZHIPU_API_KEY (or ~/.zai/api_key).
-const ZAI_FETCH_SCRIPT = `
+const ZAI_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"api.z.ai", "open.bigmodel.cn"}
+
 import json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
@@ -26,11 +28,9 @@ if not api_key:
     print(json.dumps({"ok": False, "error": "ZAI_API_KEY not found (set env or ~/.zai/api_key)."}))
     sys.exit(0)
 
-base = (os.environ.get("ZAI_BASE_URL") or "").strip().rstrip("/")
-urls = [f"{base}/api/monitor/usage/quota/limit"] if base else [
-    "https://api.z.ai/api/monitor/usage/quota/limit",
-    "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
-]
+# One region per key: set ZAI_REGION=cn for a China-region key. No fallback to the
+# other region, so the key is only ever sent to the endpoint you chose.
+urls = [pick_region("ZAI", {"global": "https://api.z.ai", "cn": "https://open.bigmodel.cn"}, "/api/monitor/usage/quota/limit")]
 
 last_err = "Z.ai quota API failed"
 for url in urls:
@@ -43,13 +43,13 @@ for url in urls:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with safe_urlopen(req, timeout=12) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             if body.get("success") is True or "data" in body:
                 print(json.dumps({"ok": True, "data": body.get("data") or body}))
                 sys.exit(0)
     except urllib.error.HTTPError as e:
-        last_err = f"Z.ai API returned HTTP {e.code}"
+        last_err = f"Z.ai API returned HTTP {e.code}" + (f" (key for the other region? set ZAI_REGION)" if e.code in (401, 403) else "")
     except Exception as e:
         last_err = str(e)
 

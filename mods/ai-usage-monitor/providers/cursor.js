@@ -1,9 +1,11 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Reads Cursor's local access token (read-only from state.vscdb) and queries
 // Cursor's /api/usage endpoint for monthly fast/premium request quotas.
-const CURSOR_FETCH_SCRIPT = `
+const CURSOR_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"www.cursor.com"}
+
 import base64, json, os, sqlite3, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
@@ -77,7 +79,7 @@ if user_id:
 url = f"https://www.cursor.com/api/usage?user={user_id}" if user_id else "https://www.cursor.com/api/usage"
 req = urllib.request.Request(url, headers=headers)
 try:
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with safe_urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         print(json.dumps({"ok": True, "email": email, "data": data}))
 except urllib.error.HTTPError as e:

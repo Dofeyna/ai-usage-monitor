@@ -1,9 +1,11 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Queries MiniMax Coding Plan's official read-only /v1/api/openplatform/coding_plan/remains
 // endpoint using MINIMAX_API_KEY (or ~/.minimax/api_key).
-const MINIMAX_FETCH_SCRIPT = `
+const MINIMAX_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"api.minimax.io", "www.minimaxi.com"}
+
 import json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
@@ -26,11 +28,9 @@ if not api_key:
     print(json.dumps({"ok": False, "error": "MINIMAX_API_KEY not found (set env or ~/.minimax/api_key)."}))
     sys.exit(0)
 
-base = (os.environ.get("MINIMAX_BASE_URL") or "").strip().rstrip("/")
-urls = [f"{base}/v1/api/openplatform/coding_plan/remains"] if base else [
-    "https://api.minimax.io/v1/api/openplatform/coding_plan/remains",
-    "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains",
-]
+# One region per key: set MINIMAX_REGION=cn for a China-region key. No fallback to the
+# other region, so the key is only ever sent to the endpoint you chose.
+urls = [pick_region("MINIMAX", {"global": "https://api.minimax.io", "cn": "https://www.minimaxi.com"}, "/v1/api/openplatform/coding_plan/remains")]
 
 last_err = "MiniMax Coding Plan API failed"
 for url in urls:
@@ -43,14 +43,14 @@ for url in urls:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with safe_urlopen(req, timeout=12) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             if body.get("model_remains") or (body.get("base_resp") or {}).get("status_code") == 0:
                 print(json.dumps({"ok": True, "data": body}))
                 sys.exit(0)
             last_err = (body.get("base_resp") or {}).get("status_msg") or last_err
     except urllib.error.HTTPError as e:
-        last_err = f"MiniMax API returned HTTP {e.code}"
+        last_err = f"MiniMax API returned HTTP {e.code}" + (f" (key for the other region? set MINIMAX_REGION)" if e.code in (401, 403) else "")
     except Exception as e:
         last_err = str(e)
 

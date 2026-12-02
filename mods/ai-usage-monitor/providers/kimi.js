@@ -1,9 +1,11 @@
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Queries Moonshot / Kimi's official /v1/users/me/balance endpoint using
 // MOONSHOT_API_KEY (or ~/.moonshot/api_key). Supports global (.ai) and CN (.cn).
-const KIMI_FETCH_SCRIPT = `
+const KIMI_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"api.moonshot.ai", "api.moonshot.cn"}
+
 import json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
@@ -26,11 +28,9 @@ if not api_key:
     print(json.dumps({"ok": False, "error": "MOONSHOT_API_KEY not found (set env or ~/.moonshot/api_key)."}))
     sys.exit(0)
 
-base = (os.environ.get("MOONSHOT_BASE_URL") or "").strip().rstrip("/")
-endpoints = [f"{base}/v1/users/me/balance"] if base else [
-    "https://api.moonshot.ai/v1/users/me/balance",
-    "https://api.moonshot.cn/v1/users/me/balance",
-]
+# One region per key: set MOONSHOT_REGION=cn for a China-region key. No fallback to the
+# other region, so the key is only ever sent to the endpoint you chose.
+endpoints = [pick_region("MOONSHOT", {"global": "https://api.moonshot.ai", "cn": "https://api.moonshot.cn"}, "/v1/users/me/balance")]
 
 last_err = "Moonshot balance API failed"
 for url in endpoints:
@@ -43,14 +43,14 @@ for url in endpoints:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with safe_urlopen(req, timeout=10) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             if body.get("status") is True or "data" in body:
                 cur = "USD" if ".ai/" in url else "CNY"
                 print(json.dumps({"ok": True, "currency": cur, "data": body.get("data") or {}}))
                 sys.exit(0)
     except urllib.error.HTTPError as e:
-        last_err = f"Moonshot API returned HTTP {e.code}"
+        last_err = f"Moonshot API returned HTTP {e.code}" + (f" (key for the other region? set MOONSHOT_REGION)" if e.code in (401, 403) else "")
     except Exception as e:
         last_err = str(e)
 

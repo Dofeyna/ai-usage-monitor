@@ -1,9 +1,11 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Queries GitHub Copilot's internal user quota endpoint using an existing Copilot
 // OAuth token (~/.config/github-copilot/apps.json, hosts.json, or `gh auth token`).
-const COPILOT_FETCH_SCRIPT = `
+const COPILOT_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"api.github.com"}
+
 import json, os, shutil, subprocess, sys, urllib.request, urllib.error
 
 def read_json(path):
@@ -63,7 +65,7 @@ for tok in ordered:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with safe_urlopen(req, timeout=12) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             print(json.dumps({"ok": True, "data": data}))
             sys.exit(0)

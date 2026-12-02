@@ -1,10 +1,12 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Runs locally or on a remote Herdr machine so OAuth tokens never leave the host.
 // Reads the freshest accessToken from macOS Keychain or ~/.claude/.credentials.json
 // without consuming refresh tokens.
-const CLAUDE_FETCH_SCRIPT = `
+const CLAUDE_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"api.anthropic.com"}
+
 import hashlib, json, os, subprocess, sys, urllib.request, urllib.error
 
 def read_json(path):
@@ -108,7 +110,7 @@ for c in ordered:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with safe_urlopen(req, timeout=15) as resp:
             usage = json.loads(resp.read().decode("utf-8"))
             account["plan"] = format_plan(c.get("subscriptionType"), c.get("rateLimitTier")) or account["plan"]
             print(json.dumps({"ok": True, "usage": usage, "account": account}))

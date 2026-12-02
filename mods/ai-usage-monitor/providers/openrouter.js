@@ -1,9 +1,11 @@
 import { clampFraction, formatPercent } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Queries OpenRouter's read-only /api/v1/credits and /api/v1/auth/key endpoints.
 // Discovers OPENROUTER_API_KEY from env or ~/.openrouter/api_key (or profile configDir).
-const OPENROUTER_FETCH_SCRIPT = `
+const OPENROUTER_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"openrouter.ai"}
+
 import json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
@@ -35,7 +37,7 @@ def get_json(url):
             "User-Agent": "ai-usage-monitor/1.0",
         },
     )
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with safe_urlopen(req, timeout=12) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 credits_data = None

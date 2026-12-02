@@ -1,9 +1,11 @@
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Queries OpenAI's official read-only /v1/organization/costs endpoint (month-to-date USD spend)
 // using OPENAI_ADMIN_KEY (or ~/.openai/admin_key). Optional OPENAI_MONTHLY_BUDGET sets a progress bar cap.
-const OPENAI_API_FETCH_SCRIPT = `
+const OPENAI_API_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"api.openai.com"}
+
 import datetime, json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
@@ -41,7 +43,7 @@ req = urllib.request.Request(
     },
 )
 try:
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with safe_urlopen(req, timeout=12) as resp:
         body = json.loads(resp.read().decode("utf-8"))
         total_usd = 0.0
         for bucket in body.get("data") or []:

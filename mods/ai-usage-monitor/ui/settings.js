@@ -924,6 +924,21 @@ export function renderSettingsView(view, t) {
         .when(Boolean(configError), (el) =>
           el.child(div().text_size(11).text_color(t.blocked).child(configError)),
         )
+        .children(
+          (allAccounts || [])
+            .filter((a) => (a.envRefused || []).length > 0)
+            .map((a) =>
+              div()
+                .id(`env-refused-${a.provider}-${a.id}`)
+                .text_size(11)
+                .text_color(t.blocked)
+                .child(
+                  `${getProvider(a.provider).shortName} · ${a.label || a.id}: ${a.envRefused.join(", ")} ` +
+                    `is a plain-text secret in ${ACCOUNTS_FILENAME} and is ignored. Move it to a file and use ` +
+                    `{"file": "~/path/to/key"} (or {"fromEnv": "VAR"} / {"keychain": "service"}), then delete the plain value.`,
+                ),
+            ),
+        )
         .when(allAccounts.length === 0, (el) =>
           el.child(
             div()

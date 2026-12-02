@@ -1,9 +1,11 @@
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 
 // Queries DeepSeek's official read-only /user/balance endpoint using DEEPSEEK_API_KEY
 // or ~/.deepseek/api_key (zero tokens consumed).
-const DEEPSEEK_FETCH_SCRIPT = `
+const DEEPSEEK_FETCH_SCRIPT = `${SAFE_HTTP_PY}
+ALLOWED_HOSTS = {"api.deepseek.com"}
+
 import json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
@@ -35,7 +37,7 @@ req = urllib.request.Request(
     },
 )
 try:
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with safe_urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         print(json.dumps({"ok": True, "data": data}))
 except urllib.error.HTTPError as e:
