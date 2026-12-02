@@ -32,12 +32,29 @@ export const DETECT_SIGNALS = {
   },
 };
 
+// Programs are looked up the way a terminal finds them: the PATH of the
+// person's login shell (where npm, nvm, bun, mise and the like add their
+// folders), plus common install folders, not just the bare PATH Herdr gives us.
 const DETECT_SCRIPT = `
-import json, os, shutil, sys
+import glob, json, os, re, shutil, subprocess, sys
 signals = json.loads(sys.argv[1])
 home = os.path.expanduser("~")
-extra = [os.path.join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"]
-search = os.pathsep.join([os.environ.get("PATH", "")] + extra)
+
+def login_shell_path():
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    try:
+        out = subprocess.run([shell, "-lic", 'printf "__PATH__%s__PATH__" "$PATH"'],
+                             capture_output=True, text=True, timeout=8, stdin=subprocess.DEVNULL).stdout
+        m = re.search(r"__PATH__(.*?)__PATH__", out, re.S)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+extra = [os.path.join(home, p) for p in (".local/bin", ".bun/bin", ".npm-global/bin", ".volta/bin",
+         ".cargo/bin", ".asdf/shims", ".local/share/mise/shims", ".yarn/bin", "Library/pnpm", ".deno/bin")]
+extra += sorted(glob.glob(os.path.join(home, ".nvm/versions/node/*/bin")), reverse=True)
+extra += ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+search = os.pathsep.join([login_shell_path(), os.environ.get("PATH", "")] + extra)
 found = []
 for pid, s in signals.items():
     hit = any(shutil.which(b, path=search) for b in s.get("bins", []))
@@ -48,18 +65,43 @@ for pid, s in signals.items():
 print(json.dumps({"ok": True, "found": found}))
 `;
 
-/** Runs the probe on `machine` (null = this computer). Resolves { ok, found, error }. */
-export async function detectProviders(exec, machine, providerIds) {
+/** Provider ids whose program is among Herdr's installed agents (`knownAgents`). */
+export function providersFromAgents(agents, providerIds) {
+  const installed = new Set();
+  for (const a of agents || []) {
+    if (!a?.installed || !Array.isArray(a.run) || !a.run[0]) continue;
+    installed.add(String(a.run[0]).split("/").pop());
+  }
+  return providerIds.filter((id) => (DETECT_SIGNALS[id]?.bins || []).some((b) => installed.has(b)));
+}
+
+/**
+ * Runs the probe on `machine` (null = this computer) and merges Herdr's own
+ * installed-agent check, which asks the same shell agents start in.
+ * Resolves { ok, found, error }; ok when either source answered.
+ */
+export async function detectProviders(exec, machine, providerIds, knownAgents = null) {
   const signals = {};
   for (const id of providerIds) if (DETECT_SIGNALS[id]) signals[id] = DETECT_SIGNALS[id];
-  try {
-    const res = await runPython(exec, machine, DETECT_SCRIPT, [JSON.stringify(signals)], 15000);
-    const payload = parseJsonPayload(res.stdout, "provider detection");
-    if (!payload?.ok || !Array.isArray(payload.found)) throw new Error("unexpected detection output");
-    return { ok: true, found: payload.found.filter((id) => id in signals), error: null };
-  } catch (e) {
-    return { ok: false, found: [], error: String(e?.message || e) };
-  }
+  const ids = Object.keys(signals);
+  const [probe, agents] = await Promise.all([
+    (async () => {
+      const res = await runPython(exec, machine, DETECT_SCRIPT, [JSON.stringify(signals)], 20000);
+      const payload = parseJsonPayload(res.stdout, "provider detection");
+      if (!payload?.ok || !Array.isArray(payload.found)) throw new Error("unexpected detection output");
+      return payload.found;
+    })().then(
+      (found) => ({ ok: true, found }),
+      (e) => ({ ok: false, error: String(e?.message || e) }),
+    ),
+    (async () => (knownAgents ? providersFromAgents(await knownAgents(machine ? { on: machine } : {}), ids) : null))().then(
+      (found) => ({ ok: found !== null, found: found || [] }),
+      () => ({ ok: false, found: [] }),
+    ),
+  ]);
+  if (!probe.ok && !agents.ok) return { ok: false, found: [], error: probe.error || "detection failed" };
+  const hit = new Set([...(probe.ok ? probe.found : []), ...agents.found]);
+  return { ok: true, found: ids.filter((id) => hit.has(id)), error: null };
 }
 
 /**

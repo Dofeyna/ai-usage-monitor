@@ -4,7 +4,7 @@
 import { View, div } from "gpui-kit";
 import { writeTextFile } from "herdr";
 import * as L from "./layoutSetup.js";
-import { planDetection, DETECT_SIGNALS } from "./providers/detect.js";
+import { planDetection, providersFromAgents, DETECT_SIGNALS } from "./providers/detect.js";
 import { PROVIDERS } from "./providers/index.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident } from "./format.js";
 
@@ -101,6 +101,14 @@ SUITES.detect = (assert) => {
   assert(!planDetection({ enabled, found: enabled, order }).changed, "all found and shown -> no change");
   const part = planDetection({ enabled, found: ["claude", "cursor"], order, complete: false });
   assert(part.add.join() === "cursor" && part.hide.length === 0, "a machine didn't answer -> add only, hide nothing");
+  const agents = [
+    { run: ["/home/me/.nvm/versions/node/v22/bin/codex", "--no-daemon"], installed: true },
+    { run: ["agy"], installed: true },
+    { run: ["grok"], installed: false },
+    { run: ["agent"], installed: true },
+  ];
+  assert(providersFromAgents(agents, ["antigravity", "claude", "grok", "codex", "cursor"]).join() === "antigravity,codex",
+    "knownAgents: installed agents map to providers by program name");
   const ids = PROVIDERS.map((x) => x.id);
   assert(ids.every((id) => DETECT_SIGNALS[id]) && Object.keys(DETECT_SIGNALS).every((id) => ids.includes(id)),
     "every provider has detection signals, and no stray ids");

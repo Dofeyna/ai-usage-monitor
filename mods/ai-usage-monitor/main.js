@@ -27,6 +27,7 @@ import {
   checking,
   window,
   watchFolder,
+  knownAgents,
 } from "herdr";
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
@@ -633,7 +634,10 @@ export default class AIUsageMonitor extends View {
     cx.spawn(async (cx) => {
       const ids = PROVIDERS.map((p) => p.id);
       const perMachine = await Promise.all(
-        machinesList.map(async (machine) => ({ machine, ...(await detectProviders(exec, machine, ids)) })),
+        machinesList.map(async (machine) => ({
+          machine,
+          ...(await detectProviders(exec, machine, ids, knownAgents)),
+        })),
       );
       const reached = perMachine.filter((r) => r.ok);
       const found = ids.filter((id) => reached.some((r) => r.found.includes(id)));
