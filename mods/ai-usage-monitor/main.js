@@ -189,12 +189,13 @@ export default class AIUsageMonitor extends View {
     });
 
     // If the user switches to a space on another machine, sync uncached data promptly.
-    cx.timer.every(10 * 1000, (cx) => {
+    cx.timer.every(1000, (cx) => {
       if (window()?.visible === false) return;
       const current = this.targetMachine();
       if (current !== this.lastMachine) {
         this.lastMachine = current;
         this.refreshAll(cx, false);
+        cx.notify();
       }
     });
 
@@ -224,6 +225,14 @@ export default class AIUsageMonitor extends View {
   writeSnapshot(key, snapshot) {
     const prev = readSharedObject(SHARED_SNAPSHOTS_KEY, {});
     setShared(SHARED_SNAPSHOTS_KEY, { ...prev, [key]: snapshot });
+  }
+
+  deleteSnapshot(key) {
+    const prev = readSharedObject(SHARED_SNAPSHOTS_KEY, {});
+    if (!(key in prev)) return;
+    const next = { ...prev };
+    delete next[key];
+    setShared(SHARED_SNAPSHOTS_KEY, next);
   }
 
   readErrors() {
@@ -256,6 +265,10 @@ export default class AIUsageMonitor extends View {
   }
 
   targetMachine() {
+    if (this.isBarMode()) {
+      const activeSpace = spaces().find((s) => s.active);
+      return activeSpace ? (activeSpace.machine ?? null) : null;
+    }
     const mode = this.machineMode();
     if (mode === "local") return null;
     if (mode && mode !== "auto") return mode;
@@ -308,7 +321,8 @@ export default class AIUsageMonitor extends View {
       if (this.loading[key]) continue;
       const snap = snaps[key];
       const last = Math.max(this.lastPollAt[key] || 0, snap?.fetchedAt || 0);
-      if (force || !snap || now - last >= AUTO_POLL_MS) {
+      const polledRecently = last > 0 && now - last < AUTO_POLL_MS;
+      if (force || !polledRecently) {
         this.refreshProvider(p.id, cx);
       }
     }
@@ -332,7 +346,11 @@ export default class AIUsageMonitor extends View {
         this.writeSnapshot(key, snapshot);
         this.writeError(key, null);
       } catch (err) {
-        this.writeError(key, err?.message || String(err));
+        const msg = err?.message || String(err);
+        if (/not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in/i.test(msg)) {
+          this.deleteSnapshot(key);
+        }
+        this.writeError(key, msg);
       } finally {
         this.loading[key] = false;
         cx.notify();
@@ -407,9 +425,9 @@ export default class AIUsageMonitor extends View {
     return parts.join(" · ");
   }
 
-  renderHoverCardContent(t, machine, snapshots, errors) {
+  renderHoverCardContent(t, machine, snapshots, available) {
     let newestAt = 0;
-    for (const p of PROVIDERS) {
+    for (const p of available) {
       const snap = snapshots[cacheKey(machine, p.id)];
       if (snap?.fetchedAt && snap.fetchedAt > newestAt) newestAt = snap.fetchedAt;
     }
@@ -446,25 +464,14 @@ export default class AIUsageMonitor extends View {
         v_flex()
           .gap(7)
           .children(
-            PROVIDERS.map((p) => {
-              const key = cacheKey(machine, p.id);
-              const snap = snapshots[key];
-              const err = errors[key];
-              const isLoad = Boolean(this.loading[key]);
-              const frac = snap ? clampFraction(snap.lowestRemaining) : 0;
-              const barColor = snap ? healthColor(t, frac) : t.dim;
-              const detailLeft = snap
-                ? this.compactBucketLine(snap)
-                : isLoad
-                  ? "Syncing…"
-                  : err
-                    ? "Unavailable"
-                    : "Waiting…";
-              const detailRight = snap?.nextResetMs
+            available.map((p) => {
+              const snap = snapshots[cacheKey(machine, p.id)];
+              const frac = clampFraction(snap.lowestRemaining);
+              const barColor = healthColor(t, frac);
+              const detailLeft = this.compactBucketLine(snap);
+              const detailRight = snap.nextResetMs
                 ? `resets ${formatDuration(snap.nextResetMs - this.now)}`
-                : snap
-                  ? "fresh"
-                  : "";
+                : "fresh";
 
               return v_flex()
                 .id(`hover-row-${p.id}`)
@@ -491,8 +498,8 @@ export default class AIUsageMonitor extends View {
                       div()
                         .text_size(11.5)
                         .font_semibold()
-                        .text_color(snap ? barColor : t.dim)
-                        .child(snap ? snap.summary : isLoad ? "…" : "—"),
+                        .text_color(barColor)
+                        .child(snap.summary),
                     ),
                 )
                 .child(
@@ -503,16 +510,25 @@ export default class AIUsageMonitor extends View {
                     .gap(8)
                     .text_size(10)
                     .child(div().text_color(t.muted).truncate().child(detailLeft))
-                    .when(Boolean(detailRight), (el) =>
-                      el.child(div().flex_none().text_color(t.dim).child(detailRight)),
-                    ),
+                    .child(div().flex_none().text_color(t.dim).child(detailRight)),
                 );
             }),
           ),
       );
   }
 
-  renderBar(t, machine, snapshots, errors) {
+  renderBar(t, machine, snapshots) {
+    const available = PROVIDERS.filter((p) => Boolean(snapshots[cacheKey(machine, p.id)]));
+
+    if (available.length === 0) {
+      return h_flex()
+        .id("ai-usage-bar-root")
+        .size_full()
+        .bg(t.chrome)
+        .border_t(1)
+        .border_color(t.border);
+    }
+
     const trigger = h_flex()
       .id("ai-usage-bar-trigger")
       .h(27)
@@ -521,21 +537,11 @@ export default class AIUsageMonitor extends View {
       .items_center()
       .justify_end()
       .children(
-        PROVIDERS.map((p) => {
-          const key = cacheKey(machine, p.id);
-          const snap = snapshots[key];
-          const isLoad = Boolean(this.loading[key]);
-          const dotColor = snap
-            ? healthColor(t, snap.lowestRemaining)
-            : isLoad
-              ? t.accent
-              : t.dim;
-          const valColor = snap
-            ? snap.lowestRemaining <= 0.4
-              ? healthColor(t, snap.lowestRemaining)
-              : t.muted
-            : t.dim;
-          const valText = snap ? snap.summary : isLoad ? "…" : "—";
+        available.map((p) => {
+          const snap = snapshots[cacheKey(machine, p.id)];
+          const dotColor = healthColor(t, snap.lowestRemaining);
+          const valColor =
+            snap.lowestRemaining <= 0.4 ? healthColor(t, snap.lowestRemaining) : t.muted;
 
           return h_flex()
             .id(`bar-item-${p.id}`)
@@ -543,7 +549,7 @@ export default class AIUsageMonitor extends View {
             .items_center()
             .child(div().size(5).rounded_full().flex_none().bg(dotColor))
             .child(div().text_size(11).text_color(t.dim).child(p.code))
-            .child(div().text_size(11).font_medium().text_color(valColor).child(valText));
+            .child(div().text_size(11).font_medium().text_color(valColor).child(snap.summary));
         }),
       );
 
@@ -562,7 +568,7 @@ export default class AIUsageMonitor extends View {
           .open_delay(120)
           .close_delay(180)
           .trigger(trigger)
-          .content(this.renderHoverCardContent(t, machine, snapshots, errors)),
+          .content(this.renderHoverCardContent(t, machine, snapshots, available)),
       );
   }
 
@@ -1123,7 +1129,7 @@ export default class AIUsageMonitor extends View {
     const errors = this.readErrors();
 
     if (this.isBarMode()) {
-      return this.renderBar(t, machine, snapshots, errors);
+      return this.renderBar(t, machine, snapshots);
     }
 
     const provider = getProvider(this.selectedId);
