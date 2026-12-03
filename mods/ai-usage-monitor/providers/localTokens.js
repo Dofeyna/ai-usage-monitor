@@ -8,24 +8,116 @@ import { parseJsonPayload, runPython } from "./runtime.js";
 // - Per-project today & 7d breakdown (matched against the active Herdr space folder)
 /** Python helpers shared by the log readers: reference API prices, cost, timestamps. */
 export const PRICING_PY = `
-# Per-million-token reference API pricing (USD): (input, cache_read, cache_write, output)
-def model_rates(model):
+# Per-million-token reference API pricing (USD): (input, cache_read, cache_write, output).
+# Standard (non-batch) list prices, checked 2026-12-03 against platform.claude.com/docs/en/about-claude/pricing,
+# developers.openai.com/api/docs/pricing and aistudio.google.com/docs/pricing. cache_write is the shortest
+# cache tier (Claude 5m, OpenAI 30m); Gemini bills cache storage instead, so writes count as input.
+import re as _re
+
+CLAUDE_RATES = {
+    # family: [(min version, rates)], newest first; a version picks the first entry at or below it
+    "fable": [(5.2, (8.0, 0.2, 10.0, 40.0)), (5.1, (10.0, 0.25, 12.5, 50.0)), (0.0, (10.0, 1.0, 12.5, 50.0))],
+    "opus": [(5.5, (4.0, 0.2, 5.0, 20.0)), (4.5, (5.0, 0.5, 6.25, 25.0)), (0.0, (15.0, 1.5, 18.75, 75.0))],
+    "sonnet": [(5.5, (2.0, 0.1, 2.5, 10.0)), (5.0, (2.0, 0.2, 2.5, 10.0)), (0.0, (3.0, 0.3, 3.75, 15.0))],
+    "haiku": [(5.5, (0.1, 0.01, 0.125, 0.5)), (4.5, (1.0, 0.1, 1.25, 5.0)), (3.5, (0.8, 0.08, 1.0, 4.0)),
+              (0.0, (0.25, 0.03, 0.3, 1.25))],
+}
+CLAUDE_RATES["mythos"] = CLAUDE_RATES["fable"]
+HAIKU_55_LONG = (0.5, 0.05, 0.625, 2.5)  # Haiku 5.5 prompts over 100k tokens
+
+# (version, tier, rates, has long-context tier above 272k: 2x input/cache, 1.5x output)
+OPENAI_RATES = [
+    (6.2, "astra", (8.0, 0.4, 10.0, 40.0), True),
+    (6.2, "sol", (2.0, 0.1, 2.5, 10.0), True),
+    (6.1, "sol", (2.0, 0.1, 2.5, 10.0), True),
+    (6.1, "terra", (1.0, 0.05, 1.25, 5.0), True),
+    (6.0, "astra", (10.0, 1.0, 12.5, 50.0), True),
+    (6.0, "sol", (2.0, 0.2, 2.5, 10.0), True),
+    (6.0, "luna", (0.1, 0.01, 0.125, 0.5), True),
+    (5.6, "sol", (5.0, 0.5, 6.25, 30.0), True),
+    (5.6, "terra", (2.0, 0.2, 2.5, 12.0), True),
+    (5.6, "luna", (0.2, 0.02, 0.25, 1.2), True),
+    (5.5, "", (5.0, 0.5, 5.0, 30.0), True),
+    (5.5, "pro", (30.0, 30.0, 30.0, 180.0), True),
+    (5.4, "", (2.5, 0.25, 2.5, 15.0), True),
+    (5.4, "pro", (30.0, 30.0, 30.0, 180.0), True),
+    (5.4, "mini", (0.75, 0.075, 0.75, 4.5), False),
+    (5.4, "nano", (0.2, 0.02, 0.2, 1.25), False),
+    (5.3, "", (1.75, 0.175, 1.75, 14.0), False),  # gpt-5.3-codex
+    (5.2, "", (1.75, 0.175, 1.75, 14.0), False),
+    (5.2, "pro", (21.0, 21.0, 21.0, 168.0), False),
+    (5.0, "", (1.25, 0.125, 1.25, 10.0), False),
+    (5.0, "pro", (15.0, 15.0, 15.0, 120.0), False),
+    (5.0, "mini", (0.25, 0.025, 0.25, 2.0), False),
+    (5.0, "nano", (0.05, 0.005, 0.05, 0.4), False),
+]
+
+GEMINI_FLASH_2026 = (0.75, 0.075, 0.75, 3.75)
+GEMINI_FLASH_2027 = (1.5, 0.15, 1.5, 7.5)  # Gemini 3.6 / 3.8 Flash from 2027-01-01
+GEMINI_FLASH_RISE = 1798761600.0  # 2027-01-01T00:00:00Z
+
+def _ver(m, pattern):
+    hit = _re.search(pattern, m)
+    if not hit:
+        return None
+    major = int(hit.group(1))
+    minor = hit.group(2)
+    return major + (int(minor) / 10.0 if minor else 0.0)
+
+def _long(rates):
+    return (rates[0] * 2, rates[1] * 2, rates[2] * 2, rates[3] * 1.5)
+
+def model_rates(model, prompt=0, ts=0.0):
     m = (model or "").lower()
-    if "opus" in m:
-        return (15.0, 1.5, 18.75, 75.0)
-    if "haiku" in m:
-        return (0.8, 0.08, 1.0, 4.0)
-    if "claude" in m or "sonnet" in m:
-        return (3.0, 0.3, 3.75, 15.0)
-    if "flash" in m:
-        return (0.15, 0.0375, 0.15, 0.6)
-    if "gemini" in m or "neon" in m or "carbon" in m:
-        return (1.25, 0.3125, 1.25, 10.0)
+    for fam, table in CLAUDE_RATES.items():
+        if fam not in m:
+            continue
+        # claude-opus-5-5, claude-opus-4-1-20250805, claude-3-5-sonnet-20241022
+        v = _ver(m, fam + r"[-_. ]?(\\d)(?!\\d)(?:[-_.](\\d)(?!\\d))?")
+        if v is None:
+            v = _ver(m, r"claude-(\\d)(?:[-.](\\d)(?!\\d))?-" + fam)
+        if v is None:
+            v = 99.0
+        for min_v, rates in table:
+            if v >= min_v:
+                if fam == "haiku" and min_v == 5.5 and prompt > 100_000:
+                    return HAIKU_55_LONG
+                return rates
+    if "gemini" in m or any(k in m for k in ("neon", "carbon", "argon", "hydrogen")):
+        if "carbon" in m or "argon" in m:
+            return (4.0, 0.2, 4.0, 20.0)
+        if "hydrogen" in m:
+            return (1.5, 0.075, 1.5, 7.5)
+        if "neon" in m:
+            return (3.0, 0.15, 3.0, 15.0)
+        if "live" in m:
+            return (0.75, 0.75, 0.75, 4.5)
+        v = _ver(m, r"gemini-(\\d)(?:\\.(\\d))?") or 4.0
+        if "flash-lite" in m or "flash-8b" in m:
+            return (0.3, 0.03, 0.3, 2.5) if v >= 3.5 else (0.25, 0.025, 0.25, 1.5)
+        if "flash" in m:
+            if v >= 3.6:
+                return GEMINI_FLASH_2027 if (ts or time.time()) >= GEMINI_FLASH_RISE else GEMINI_FLASH_2026
+            return (0.5, 0.05, 0.5, 3.0)
+        if "pro" in m:
+            return (4.0, 0.4, 4.0, 18.0) if prompt > 200_000 else (2.0, 0.2, 2.0, 12.0)
+        return (3.0, 0.15, 3.0, 15.0)  # unknown Gemini 4 model: Neon
+    v = _ver(m, r"gpt-(\\d)(?:\\.(\\d))?")
+    if v is not None and v >= 5:
+        tier = ""
+        for t in ("astra", "sol", "terra", "luna", "pro", "mini", "nano"):
+            if t in m:
+                tier = t
+                break
+        rows = [r for r in OPENAI_RATES if r[1] == tier] or [r for r in OPENAI_RATES if r[1] == ""]
+        older = [r for r in rows if r[0] <= v + 1e-9]
+        row = max(older, key=lambda r: r[0]) if older else min(rows, key=lambda r: r[0])
+        return _long(row[2]) if row[3] and prompt > 272_000 else row[2]
     if "o3" in m or "o1" in m:
         return (10.0, 2.5, 10.0, 40.0)
     if "mini" in m or "nano" in m:
         return (0.25, 0.025, 0.25, 2.0)
-    if "codex" in m or "gpt-5" in m or "gpt-4" in m:
+    if "codex" in m or "gpt-4" in m:
         return (2.5, 0.25, 2.5, 10.0)
     return (3.0, 0.3, 3.75, 15.0)
 
@@ -35,8 +127,9 @@ def short_model(model):
         m = m[:25] + "…"
     return m
 
-def calc_cost(model, inp, cache_read, cache_write, out):
-    r_in, r_cr, r_cw, r_out = model_rates(model)
+def calc_cost(model, inp, cache_read, cache_write, out, ts=0.0):
+    # Prices apply per request; the prompt size picks long-context tiers.
+    r_in, r_cr, r_cw, r_out = model_rates(model, inp + cache_read + cache_write, ts)
     return (inp * r_in + cache_read * r_cr + cache_write * r_cw + out * r_out) / 1_000_000.0
 
 def parse_ts(val):
@@ -105,7 +198,7 @@ def record_turn(prov_id, ts, model, inp, cr, cw, out, proj):
         return
     if str(model or "").startswith("<"):
         return
-    cost = calc_cost(model, inp, cr, cw, out)
+    cost = calc_cost(model, inp, cr, cw, out, ts)
     if ts >= month_start:
         add_to(providers_out[prov_id]["month"], inp, cr, cw, out, cost)
     if ts >= week_start:

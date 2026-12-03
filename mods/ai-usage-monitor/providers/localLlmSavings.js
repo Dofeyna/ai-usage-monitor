@@ -2,20 +2,21 @@ import { parseJsonPayload, runPython } from "./runtime.js";
 
 // Reference cloud API pricing (USD per 1M tokens) used to calculate how much
 // running local LLMs (Ollama, LM Studio, or local models via coding agents)
-// saved compared to equivalent cloud API usage.
+// saved compared to equivalent cloud API usage. Each tier is the current model of
+// that line at standard list prices (checked 2026-12-03); ids stay stable for saved prefs.
 export const CLOUD_BENCHMARKS = [
-  { id: "opus", label: "Claude Opus", shortLabel: "Opus", inPerM: 15.0, outPerM: 75.0 },
-  { id: "sonnet", label: "Claude Sonnet", shortLabel: "Sonnet", inPerM: 3.0, outPerM: 15.0 },
-  { id: "gpt5", label: "GPT-5 / Codex", shortLabel: "GPT-5", inPerM: 2.5, outPerM: 10.0 },
-  { id: "gemini", label: "Gemini Pro", shortLabel: "Gemini", inPerM: 1.25, outPerM: 10.0 },
-  { id: "mini", label: "Mini / Flash", shortLabel: "Mini", inPerM: 0.25, outPerM: 1.0 },
+  { id: "opus", label: "Claude Opus 5.5", shortLabel: "Opus", inPerM: 4.0, outPerM: 20.0 },
+  { id: "sonnet", label: "Claude Sonnet 5.5", shortLabel: "Sonnet", inPerM: 2.0, outPerM: 10.0 },
+  { id: "gpt5", label: "GPT-6.2 Sol / Codex", shortLabel: "GPT", inPerM: 2.0, outPerM: 10.0 },
+  { id: "gemini", label: "Gemini 4 Neon", shortLabel: "Gemini", inPerM: 3.0, outPerM: 15.0 },
+  { id: "mini", label: "Haiku 5.5 / GPT-6 Luna", shortLabel: "Mini", inPerM: 0.1, outPerM: 0.5 },
 ];
 
 export const LOCAL_BASELINE_OPTIONS = [
   { id: "auto", label: "Auto" },
   { id: "sonnet", label: "Sonnet" },
   { id: "opus", label: "Opus" },
-  { id: "gpt5", label: "GPT-5" },
+  { id: "gpt5", label: "GPT" },
   { id: "gemini", label: "Gemini" },
 ];
 
@@ -35,17 +36,13 @@ export function autoMatchCloudBenchmark(modelName) {
   ) {
     return BENCHMARK_MAP.sonnet;
   }
-  // Compact edge models -> Mini / Flash tier
+  // Compact and 7B-9B models (Gemma, Phi, ...) -> Mini tier
   if (
-    /\b(0\.5b|1b|1\.5b|2b|3b|4b)\b|tiny|nano|smollm/.test(m)
+    /\b(0\.5b|1b|1\.5b|2b|3b|4b|7b|8b|9b)\b|tiny|nano|smollm|gemma|phi/.test(m)
   ) {
     return BENCHMARK_MAP.mini;
   }
-  // 7B-9B / Gemma / Phi -> Gemini Pro tier
-  if (/gemma|phi|\b(7b|8b|9b)\b/.test(m)) {
-    return BENCHMARK_MAP.gemini;
-  }
-  // General mid-size (12B-24B Llama/Mistral/Qwen) -> GPT-5 / Codex tier
+  // General mid-size (12B-24B Llama/Mistral/Qwen) -> GPT / Codex tier
   return BENCHMARK_MAP.gpt5;
 }
 
@@ -443,7 +440,7 @@ export async function fetchLocalLlmUsage({ exec, machine }) {
  * Aggregates raw local LLM token counters across one or more machines and
  * computes both per-model cloud savings (against auto-matched or user-chosen
  * cloud baseline) and a 4-way cloud model comparison matrix (Opus, Sonnet,
- * GPT-5, Gemini).
+ * GPT, Gemini).
  */
 export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFilter = null } = {}) {
   const merged = new Map();

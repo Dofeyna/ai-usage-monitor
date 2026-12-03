@@ -40,7 +40,7 @@ def bucket():
 
 def add(b, model, inp, cr, cw, out, ts):
     b["input"] += inp; b["cacheRead"] += cr; b["cacheWrite"] += cw; b["output"] += out
-    b["costUsd"] += calc_cost(model, inp, cr, cw, out)
+    b["costUsd"] += calc_cost(model, inp, cr, cw, out, ts)
     b["turns"] += 1
     if ts >= b["lastAt"]:
         b["lastAt"] = ts

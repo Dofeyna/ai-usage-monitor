@@ -112,7 +112,7 @@ Account emails are never shown unless you turn on **Settings → Privacy → Sho
 - **Agent tabs:** every agent tab with its status, and (with token stats on) the tokens, API-equivalent cost, model and turns of its current session, sub-agents included. Click a row to go to that tab. Provider tabs show just their own agents.
 - Provider tabs with per-window bars, pace markers, and a 24-hour quota timeline with today's burn.
 - **Local tokens & ROI** (opt-in; Claude Code, Codex, Antigravity logs, updated about 10 seconds after an agent writes): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, this repo's cost, top models and repos, and ROI against a `$20` / `$100` / `$200` plan.
-- **Local LLM savings** (Ollama, LM Studio, OpenCode, local models in Claude Code / Codex): tokens per local model and what they'd have cost on Opus, Sonnet, GPT-5 or Gemini.
+- **Local LLM savings** (Ollama, LM Studio, OpenCode, local models in Claude Code / Codex): tokens per local model and what they'd have cost on Opus, Sonnet, GPT or Gemini at current API prices.
 - **JSON / CSV export** to `~/Downloads` and a plain-text **Copy** summary.
 
 **Accounts, machines & settings**
