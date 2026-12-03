@@ -1,6 +1,6 @@
 # AI Usage Monitor
 
-A native Herdr cross-tab side panel, floating window, and auto-sizing bottom status-bar glimpse for monitoring AI subscription quotas, API balances, local model VRAM, local token ROI & cache efficiency, upstream provider incidents, parallel-agent activity, rolling window pacing markers, burn-rate ETAs, daily burn, and host health across **15 providers** (**Antigravity**, **Claude Code**, **Grok**, **Codex** by default, plus opt-in **GitHub Copilot**, **Cursor**, **OpenRouter**, **DeepSeek**, **Kimi/Moonshot**, **Z.ai (GLM)**, **MiniMax**, **Vercel AI Gateway**, **OpenAI API**, **Ollama**, and **LM Studio**) — with multi-machine and multi-account support and zero tokens burned.
+See how much of every AI coding quota you have left — Claude Code, Codex, Grok, Antigravity, Copilot, Cursor and 9 more — in a Herdr bottom bar, side panel and floating window. It covers several accounts and Herdr machines, warns before you run out, and checking burns zero tokens.
 
 ![AI Usage Monitor](preview.png)
 
