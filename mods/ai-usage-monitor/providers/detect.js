@@ -92,7 +92,7 @@ export async function detectProviders(exec, machine, providerIds, knownAgents = 
       return payload.found;
     })().then(
       (found) => ({ ok: true, found }),
-      (e) => ({ ok: false, error: String(e?.message || e) }),
+      () => ({ ok: false, error: "Could not detect providers on this machine." }),
     ),
     (async () => (knownAgents ? providersFromAgents(await knownAgents(machine ? { on: machine } : {}), ids) : null))().then(
       (found) => ({ ok: found !== null, found: found || [] }),

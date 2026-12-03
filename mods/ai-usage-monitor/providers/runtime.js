@@ -1,4 +1,4 @@
-import { cleanProfileEnv, envRef, ENV_REF_PREFIX } from "./accounts.js";
+import { CHECK_CREDENTIAL_SH, cleanProfileEnv, envRef, ENV_REF_PREFIX } from "./accounts.js";
 
 // Shared local/remote command execution helpers for Herdr mods.
 
@@ -88,6 +88,7 @@ export async function runCli(exec, machine, binary, args, timeout = 30000, env =
 
   // Resolve binary BEFORE applying any HOME override so ~/.local/bin stays discoverable.
   const shellCmd =
+    CHECK_CREDENTIAL_SH +
     `REAL_HOME="$HOME"; ` +
     `BIN="$1"; shift; ` +
     `RESOLVED=""; ` +
@@ -100,9 +101,9 @@ export async function runCli(exec, machine, binary, args, timeout = 30000, env =
     `i=0; while [ "$i" -lt "$ENV_COUNT" ]; do ` +
     `  K="$1"; V="$2"; shift 2; ` +
     `  case "$V" in "~") V="$REAL_HOME" ;; "~/"*) V="$REAL_HOME/\${V#~/}" ;; ` +
-    `    "${ENV_REF_PREFIX}file:"*) P="\${V#${ENV_REF_PREFIX}file:}"; case "$P" in "~/"*) P="$REAL_HOME/\${P#~/}" ;; esac; V="$(cat -- "$P")" ;; ` +
-    `    "${ENV_REF_PREFIX}fromEnv:"*) V="$(printenv -- "\${V#${ENV_REF_PREFIX}fromEnv:}")" ;; ` +
-    `    "${ENV_REF_PREFIX}keychain:"*) V="$(security find-generic-password -w -s "\${V#${ENV_REF_PREFIX}keychain:}")" ;; ` +
+    `    "${ENV_REF_PREFIX}file:"*) P="\${V#${ENV_REF_PREFIX}file:}"; case "$P" in "~/"*) P="$REAL_HOME/\${P#~/}" ;; esac; V="$(cat -- "$P" 2>/dev/null)" || V=""; require_credential "$K" "$V" ;; ` +
+    `    "${ENV_REF_PREFIX}fromEnv:"*) V="$(printenv -- "\${V#${ENV_REF_PREFIX}fromEnv:}" 2>/dev/null)" || V=""; require_credential "$K" "$V" ;; ` +
+    `    "${ENV_REF_PREFIX}keychain:"*) V="$(security find-generic-password -w -s "\${V#${ENV_REF_PREFIX}keychain:}" 2>/dev/null)" || V=""; require_credential "$K" "$V" ;; ` +
     `  esac; ` +
     `  export "$K=$V"; ` +
     `  i=$((i + 1)); ` +
@@ -155,10 +156,12 @@ export async function runPython(exec, machine, script, args = [], timeout = 2500
     `            elif kind == "fromEnv": v = os.environ.get(target, "")\n` +
     `            elif kind == "keychain":\n` +
     `                import subprocess\n` +
-    `                v = subprocess.run(["security", "find-generic-password", "-w", "-s", target], capture_output=True, text=True, timeout=10).stdout.strip()\n` +
+    `                v = subprocess.run(["security", "find-generic-password", "-w", "-s", target], capture_output=True, text=True, timeout=10, check=True).stdout.strip()\n` +
     `            else: v = ""\n` +
     `        except Exception: v = ""\n` +
-    `        if not v: continue\n` +
+    `        if not v.strip():\n` +
+    `            print("Credential reference unavailable: " + k, file=sys.stderr)\n` +
+    `            sys.exit(78)\n` +
     `    os.environ[k] = v\n` +
     `sys.argv = [sys.argv[0]] + sys.argv[2 + 2 * n:]\n` +
     `exec(compile(sys.argv.pop(1), "<provider>", "exec"), {"__name__": "__main__"})\n`;

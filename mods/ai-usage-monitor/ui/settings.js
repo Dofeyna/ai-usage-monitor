@@ -334,7 +334,7 @@ export function renderPrivacyCard(view, t) {
     .child(
       choiceRow(
         t,
-        "Exports include real names",
+        "Reports and copied summaries include real names",
         "privacy-export",
         onOff,
         prefs.exportDetails ? "on" : "off",

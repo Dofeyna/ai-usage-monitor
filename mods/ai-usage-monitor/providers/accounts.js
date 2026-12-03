@@ -65,8 +65,23 @@ const PROFILE_CREDENTIALS = new Set([
   "MINIMAX_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_ADMIN_KEY",
 ]);
 
+/** Diagnostic text safe to retain in Herdr shared state. */
+export function describeProviderError(message) {
+  const reference = /^Credential reference unavailable: ([A-Z_]+)$/.exec(message.trim())?.[1];
+  if (PROFILE_CREDENTIALS.has(reference)) return `Credential reference unavailable: ${reference}`;
+  if (/\b401\b|not authenticated|not signed in|not logged in/i.test(message)) return "Provider sign-in or credentials required.";
+  if (/\b403\b|forbidden|access denied/i.test(message)) return "Provider denied access to usage data.";
+  if (/not found|enoent|no such file|not enabled|not running|not configured/i.test(message)) return "Provider unavailable or not configured.";
+  if (/timed? ?out|timeout/i.test(message)) return "Provider did not respond in time.";
+  return "Could not refresh provider usage.";
+}
+
 const REF_KINDS = ["file", "fromEnv", "keychain"];
 export const ENV_REF_PREFIX = "@@ai-usage-ref:";
+
+// Shared by terminal launches and the CLI runner. The variable name is validated
+// before it is passed here; neither the reference target nor its value is reported.
+export const CHECK_CREDENTIAL_SH = 'require_credential() { case "$2" in *[![:space:]]*) return 0 ;; esac; printf "Credential reference unavailable: %s\n" "$1" >&2; exit 78; }; ';
 
 /** A `{ file }`, `{ fromEnv }` or `{ keychain }` reference, or null. */
 export function envRef(value) {
@@ -169,8 +184,8 @@ export async function loadAccountsConfig(readTextFile, appHomePath) {
       allAccounts: parseAccountsConfig(text, { includeDisabled: true }),
       error: null,
     };
-  } catch (err) {
-    return { accounts: [], allAccounts: [], error: err?.message || String(err) };
+  } catch {
+    return { accounts: [], allAccounts: [], error: `Could not read ${ACCOUNTS_FILENAME}. Check the file and its permissions.` };
   }
 }
 
@@ -307,9 +322,10 @@ export function buildLaunchArgv(provider, entry) {
       if (ref) {
         const t = ref.target;
         const path = t === "~" ? `"$REAL_HOME"` : t.startsWith("~/") ? `"$REAL_HOME/"${shQuote(t.slice(2))}` : shQuote(t);
-        if (ref.kind === "file") return `export ${k}="$(cat -- ${path})"`;
-        if (ref.kind === "fromEnv") return `export ${k}="$(printenv -- ${shQuote(t)})"`;
-        return `export ${k}="$(security find-generic-password -w -s ${shQuote(t)})"`;
+        const lookup = ref.kind === "file" ? `cat -- ${path}`
+          : ref.kind === "fromEnv" ? `printenv -- ${shQuote(t)}`
+          : `security find-generic-password -w -s ${shQuote(t)}`;
+        return `VALUE="$(${lookup} 2>/dev/null)" || VALUE=""; require_credential ${k} "$VALUE"; export ${k}="$VALUE"; unset VALUE`;
       }
       const s = String(v);
       if (s === "~") return `export ${k}="$REAL_HOME"`;
@@ -319,6 +335,7 @@ export function buildLaunchArgv(provider, entry) {
     .join("; ");
 
   const script =
+    CHECK_CREDENTIAL_SH +
     `REAL_HOME="$HOME"; ` +
     `BIN="$(command -v ${shQuote(bin)} || echo "$REAL_HOME/.local/bin/${bin}")"; ` +
     `${exports}; ` +

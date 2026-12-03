@@ -46,6 +46,8 @@ import {
   buildJsonReport,
   buildCsvReport,
   exportReportFile,
+  copyReportText,
+  makeNamer,
 } from "./providers/exportReport.js";
 import {
   ACCOUNTS_FILENAME,
@@ -54,6 +56,7 @@ import {
   saveAccountsConfig,
   resolveProviderEntries,
   buildLaunchArgv,
+  describeProviderError,
 } from "./providers/accounts.js";
 import {
   clampFraction,
@@ -106,7 +109,7 @@ const SHARED_LOG_REVISION = "ai-usage-monitor.log-revision.v1";
 const SHARED_SNAPSHOTS_KEY = "ai-usage-monitor.snapshots.v4";
 const LAYOUT_HINT_DISMISSED_KEY = "ai-usage-monitor:layout:hint-dismissed";
 const SHARED_PREFS_KEY = "ai-usage-monitor.prefs.v4";
-const SHARED_ERRORS_KEY = "ai-usage-monitor.errors.v4";
+const SHARED_ERRORS_KEY = "ai-usage-monitor.errors.v5";
 const SHARED_HISTORY_KEY = "ai-usage-monitor.history.v2";
 const LOCAL_HISTORY_KEY = "ai-usage-monitor.history.24h.v1";
 const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
@@ -124,7 +127,7 @@ const STORED_ACCOUNT_FIELDS = new Set(["label", "plan", "email"]);
 const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
 const SHARED_COMMAND_CLAIM_KEY = "ai-usage-monitor.command-claim.v1";
-const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v2";
+const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v3";
 const SHARED_AGENT_SPEND_KEY = "ai-usage-monitor.agent-spend.v1";
 const SHARED_LIMITS_KEY = "ai-usage-monitor.agent-limits.v2";
 const SHARED_SWITCH_DISMISS_KEY = "ai-usage-monitor.switch-dismissed.v1";
@@ -564,6 +567,15 @@ export default class AIUsageMonitor extends View {
     if (Object.keys(readSharedObject("ai-usage-monitor.agent-limits.v1", {})).length) {
       setShared("ai-usage-monitor.agent-limits.v1", {});
     }
+    if (Object.keys(readSharedObject("ai-usage-monitor.errors.v4", {})).length) {
+      setShared("ai-usage-monitor.errors.v4", {});
+    }
+    const priceCache = this.readPriceCache();
+    if (priceCache.error && priceCache.error !== "Could not refresh API prices.") {
+      setShared(SHARED_PRICES_KEY, { ...priceCache, error: "Could not refresh API prices." });
+    }
+    const detection = readSharedObject("ai-usage-monitor.detect.v2", {});
+    if (Object.keys(detection).length) setShared("ai-usage-monitor.detect.v2", {});
     this.purgeDisallowedLogStats();
     if (!this.readPrefs().showEmails) this.scrubStoredIdentities();
 
@@ -1524,9 +1536,10 @@ export default class AIUsageMonitor extends View {
 
   writeError(key, message) {
     const prev = readSharedObject(SHARED_ERRORS_KEY, {});
-    if (prev[key] === message) return;
+    const diagnostic = message ? describeProviderError(message) : null;
+    if ((prev[key] ?? null) === diagnostic) return;
     const next = { ...prev };
-    if (message) next[key] = message;
+    if (diagnostic) next[key] = diagnostic;
     else delete next[key];
     setShared(SHARED_ERRORS_KEY, next);
   }
@@ -2431,7 +2444,7 @@ export default class AIUsageMonitor extends View {
         } else {
           this.writeBackoff(entry.key, null);
           if (
-            /not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in|not enabled|not running|not configured/i.test(
+            /credential reference unavailable|not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in|not enabled|not running|not configured/i.test(
               msg,
             )
           ) {
@@ -2571,8 +2584,8 @@ export default class AIUsageMonitor extends View {
           setShared(SHARED_PRICES_KEY, { fetchedAt: at, checkedAt: at, etag: res.etag, count: res.count, prices: res.prices, error: null });
           if (JSON.stringify(res.prices) !== JSON.stringify(cache.prices || null)) this.repriceLocalStats(cx);
         }
-      } catch (e) {
-        setShared(SHARED_PRICES_KEY, { ...cache, checkedAt: Date.now(), error: String(e?.message || e).slice(0, 200) });
+      } catch {
+        setShared(SHARED_PRICES_KEY, { ...cache, checkedAt: Date.now(), error: "Could not refresh API prices." });
       } finally {
         this.loadingPrices = false;
         cx.notify();
@@ -2711,8 +2724,11 @@ export default class AIUsageMonitor extends View {
     const snapshots = this.readSnapshots();
     const liveItems = this.allLiveItems(machinesList, snapshots);
     const lines = ["AI Usage Monitor"];
+    const redact = !this.readPrefs().exportDetails;
+    const name = makeNamer(redact);
     for (const { provider, entry, snap } of liveItems) {
-      const label = entry.label ? ` (${entry.label})` : "";
+      const profile = entry.label && !(redact && entry.isDefault) ? name("profile", entry.label) : "";
+      const label = profile ? ` (${profile})` : "";
       const reset =
         snap.nextResetMs && snap.nextResetMs > this.now
           ? ` · resets in ${formatDuration(snap.nextResetMs - this.now)}`
@@ -2735,11 +2751,7 @@ export default class AIUsageMonitor extends View {
     const text = lines.join("\n");
     cx.spawn(async (cx) => {
       try {
-        const cmd =
-          window()?.platform === "macos"
-            ? "pbcopy"
-            : "if command -v wl-copy >/dev/null 2>&1; then wl-copy; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard; fi";
-        await exec("/bin/sh", ["-lc", `printf '%s' "$1" | ${cmd}`, "--", text], { timeout: 3000 });
+        await copyReportText(exec, writeTextFile, home(), window()?.platform, text);
         this.copiedUntil = Date.now() + 2000;
         cx.notify();
         await cx.sleep(2100);

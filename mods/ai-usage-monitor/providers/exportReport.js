@@ -211,24 +211,43 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
   return `${rows.map((r) => r.map(csvCell).join(",")).join("\n")}\n`;
 }
 
+async function withPrivateTextFile(exec, writeTextFile, directory, content, useFile) {
+  const setup = await exec("/bin/sh", [
+    "-c", 'umask 077 && mkdir -p "$1" && mktemp -d "$1/.ai-usage-output.XXXXXXXX"', "--", directory,
+  ], { timeout: 5000 });
+  const tempDir = setup.stdout?.trim();
+  const prefix = `${directory}/.ai-usage-output.`;
+  if (setup.code !== 0 || !tempDir?.startsWith(prefix) || !/^[A-Za-z0-9]{8}$/.test(tempDir.slice(prefix.length))) {
+    throw new Error("Could not create a private output directory");
+  }
+
+  const staging = `${tempDir}/content`;
+  try {
+    await writeTextFile(staging, content, null);
+    return await useFile(staging);
+  } finally {
+    await exec("/bin/sh", ["-c", 'rm -f "$1/content"; rmdir "$1"', "--", tempDir], { timeout: 5000 }).catch(() => {});
+  }
+}
+
+export async function copyReportText(exec, writeTextFile, homeDir, platform, content) {
+  if (!homeDir || !homeDir.startsWith("/")) throw new Error("Home directory is unavailable");
+  const command = platform === "macos"
+    ? 'pbcopy < "$1"'
+    : 'if command -v wl-copy >/dev/null 2>&1; then wl-copy < "$1"; elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard < "$1"; else exit 127; fi';
+  await withPrivateTextFile(exec, writeTextFile, homeDir, content, async (staging) => {
+    const result = await exec("/bin/sh", ["-c", command, "--", staging], { timeout: 3000 });
+    if (result.code !== 0) throw new Error("Could not copy summary");
+  });
+}
+
 export async function exportReportFile(exec, writeTextFile, homeDir, format, content, now = Date.now()) {
   if (!homeDir || !homeDir.startsWith("/")) throw new Error("Home directory is unavailable");
   const stamp = new Date(now).toISOString().slice(0, 10);
   const ext = format === "csv" ? "csv" : "json";
   const directory = `${homeDir}/Downloads`;
   const filename = `ai-usage-report-${stamp}.${ext}`;
-  const setup = await exec("/bin/sh", [
-    "-c", 'umask 077 && mkdir -p "$1" && mktemp -d "$1/.ai-usage-export.XXXXXXXX"', "--", directory,
-  ], { timeout: 5000 });
-  const tempDir = setup.stdout?.trim();
-  const prefix = `${directory}/.ai-usage-export.`;
-  if (setup.code !== 0 || !tempDir?.startsWith(prefix) || !/^[A-Za-z0-9]{8}$/.test(tempDir.slice(prefix.length))) {
-    throw new Error("Could not create a private export directory");
-  }
-
-  const staging = `${tempDir}/report`;
-  try {
-    await writeTextFile(staging, content, null);
+  return withPrivateTextFile(exec, writeTextFile, directory, content, async (staging) => {
     const result = await runPython(exec, null, `
 import os, sys
 source, target = sys.argv[1:]
@@ -237,7 +256,5 @@ os.replace(source, target)
 `, [staging, `${directory}/${filename}`], 5000);
     if (result.code !== 0) throw new Error("Could not publish the report");
     return `~/Downloads/${filename}`;
-  } finally {
-    await exec("/bin/sh", ["-c", 'rm -f "$1/report"; rmdir "$1"', "--", tempDir], { timeout: 5000 }).catch(() => {});
-  }
+  });
 }

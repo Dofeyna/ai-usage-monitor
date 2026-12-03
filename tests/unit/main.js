@@ -9,7 +9,7 @@ import { PROVIDERS } from "./providers/index.js";
 import { spendKind } from "./providers/agentSpend.js";
 import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
 import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
-import { formatEntryTitle, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
+import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
 import { machineName, setKnownMachines, redactText, stripIdentity, accountIdentity } from "./format.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken } from "./format.js";
@@ -196,6 +196,9 @@ SUITES.privacy = (assert) => {
 };
 
 SUITES.credentials = (assert) => {
+  assert(describeProviderError("HTTP 403: private response text") === "Provider denied access to usage data.", "provider response bodies are discarded");
+  assert(describeProviderError("Credential reference unavailable: OPENROUTER_API_KEY") === "Credential reference unavailable: OPENROUTER_API_KEY", "known credential names remain actionable");
+  assert(describeProviderError("Credential reference unavailable: POTENTIAL_SECRET") === "Could not refresh provider usage.", "arbitrary diagnostic content is discarded");
   const c = cleanProfileEnv({
     OPENROUTER_API_KEY: "sk-plain-secret",
     DEEPSEEK_API_KEY: { file: "~/.deepseek/work_key" },
