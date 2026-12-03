@@ -46,7 +46,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`: when you click **JSON** or **CSV**, readable only by you (`0600`). Reports hold plans, quota percentages and token totals; machine, profile and project names are replaced with `machine-1`, `profile-1`, `project-1` unless you turn on **Settings → Privacy → Exports include real names**. They contain no tokens, keys, emails or message text, and CSV cells that a spreadsheet would run as formulas are defused.
 - Herdr's own shared state and `localStorage`: cached usage readings, 24-hour history (older points are dropped at startup) and your preferences. **Settings → Privacy → Clear cached data** forgets all of it except your preferences and profiles.
 
-Account emails are never shown unless you turn on **Settings → Privacy → Show account emails**; accounts show their profile label or plan instead.
+Who you are stays off screen unless you turn on **Settings → Privacy → Show names, emails & addresses**. Until then accounts show their profile label or plan (never an email, account name or login), other machines show as `Remote 1`, `Remote 2`…, the Tailscale address is hidden, and IP addresses, emails and home folder names are masked in error messages. Readings are stored without emails, names, organization names or account ids.
 
 ## What you see
 
@@ -72,7 +72,7 @@ Inside the full-height container (`background` fill, `foreground` text; `rounded
   - Compact clickable cards for every live account with progress bar, `5h`/`7d` + credits, `N running` parallel-agent badge, incident/backoff badges, reset countdown, burn-rate ETA, and one-click **Launch** button.
   - **Local Tokens & API-Equivalent ROI Card** (Claude Code + Codex + Antigravity logs): Today / 7d / MTD totals, cache hit %, optional Monthly Plan ROI progress bar, active Herdr space repo highlight (`This repo (<name>) today`), Top Models (7d), Top Repos (7d), and **JSON** / **CSV** export buttons writing to `~/Downloads/`.
   - **Local LLM Savings Card** (LM Studio conversations/server logs, Ollama server logs, and local models via Claude Code / Codex / OpenCode): Today / 7d / MTD local tokens consumed (`in / out`), per-local-model dollar savings vs auto-matched or chosen cloud baseline (`Auto` / `Sonnet` / `Opus` / `GPT-5` / `Gemini`), and a clickable 4-way cloud comparison strip (`Opus`, `Sonnet`, `GPT-5`, `Gemini`). Also rendered inside the `Ollama` and `LM Studio` provider tabs.
-  - **Host Health** summary card (`CPU`, `RAM`, `Tailscale IP`) per machine in scope.
+  - **Host Health** summary card (`CPU`, `RAM`, Tailscale; the IP only with names shown) per machine in scope.
 - **Provider detail body** (single-account or stacked multi-account cards):
   - Upstream incident strip and calm `429` rate-limit backoff banner (retains cached reading + **Retry now** button).
   - Summary cards (`LOWEST QUOTA` / `BEST AVAILABLE`, plan/credits, `NEXT RESET`).

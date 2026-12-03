@@ -155,7 +155,8 @@ function normalizeCopilot(data, machine) {
     providerId: "copilot",
     machine: machine || null,
     account: {
-      label: data?.login || null,
+      label: null,
+      name: data?.login || null,
       email: null,
       plan,
     },

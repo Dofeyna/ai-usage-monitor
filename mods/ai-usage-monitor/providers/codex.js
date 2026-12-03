@@ -132,7 +132,8 @@ function normalizeCodex(payload, machine) {
   const plan = planRaw ? titleCase(planRaw) : null;
   const account = {
     email: payload?.account?.email || null,
-    label: payload?.account?.label || null,
+    label: null,
+    name: payload?.account?.label || null,
     plan,
     id: result.accountId || null,
   };

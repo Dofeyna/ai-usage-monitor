@@ -12,6 +12,8 @@ import {
   estimateBurnEta,
   findSwitchSuggestion,
   healthColor,
+  machineName,
+  redactText,
 } from "../format.js";
 import {
   renderStatCard,
@@ -157,7 +159,7 @@ function renderAccountCard(
         div()
           .text_size(11.5)
           .text_color(t.muted)
-          .child(`Fetching ${provider.shortName} on ${entry.machine || "this computer"}…`),
+          .child(`Fetching ${provider.shortName} on ${entry.machine ? machineName(entry.machine) : "this computer"}…`),
       ),
     )
     .when(Boolean(snap), (el) =>
@@ -440,9 +442,9 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
                   .text_size(11.5)
                   .font_semibold()
                   .text_color(t.blocked)
-                  .child(`Could not refresh ${provider.name} on ${machine || "this computer"}`),
+                  .child(`Could not refresh ${provider.name} on ${machine ? machineName(machine) : "this computer"}`),
               )
-              .child(div().text_size(11).text_color(t.muted).child(error)),
+              .child(div().text_size(11).text_color(t.muted).child(redactText(error))),
           )
           .child(
             div()
@@ -484,7 +486,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
             div()
               .text_size(12.5)
               .text_color(t.muted)
-              .child(`Fetching ${provider.name} usage on ${machine || "this computer"}…`),
+              .child(`Fetching ${provider.name} usage on ${machine ? machineName(machine) : "this computer"}…`),
           ),
       ),
     )
@@ -514,7 +516,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
                     .truncate()
                     .child(
                       [entry.label, accountText].filter(Boolean).join(" · ") ||
-                        `${provider.name} · ${machine || "This computer"}`,
+                        `${provider.name} · ${machineName(machine)}`,
                     ),
                 )
                 .when(Boolean(runBadge), (el2) => el2.child(runBadge))

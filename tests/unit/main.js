@@ -11,6 +11,7 @@ import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
 import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
 import { formatEntryTitle, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
+import { machineName, setKnownMachines, redactText, stripIdentity, accountIdentity } from "./format.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
@@ -18,6 +19,24 @@ const CANARY = "__CANARY__" === "1";
 const MAIN = JSON.stringify({"id": "root", "type": "row", "titlebar": "none", "traffic_lights": [12, 16], "background": "canvas", "terminal_padding": [14, 12], "divider": {"width": 1, "color": "border"}, "children": [{"id": "sidebar", "type": "column", "size": {"px": 268}, "min": 44, "max": 480, "background": "chrome", "resizable": false, "children": [{"id": "brand", "type": "block", "size": {"px": 46}, "window_drag": true, "content": {"mod": "workspace-chrome"}}, {"id": "sidebar-lists", "type": "column", "children": [{"id": "spaces", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "spaces"}}, {"id": "agents", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "agents"}}]}, {"id": "sidebar-footer", "type": "block", "size": {"px": 69}, "content": {"mod": "workspace-chrome", "props": {"footer": true}}}]}, {"id": "work", "type": "column", "resizable": false, "children": [{"id": "tabs", "type": "block", "size": {"px": 42}, "window_drag": true, "content": {"mod": "tabs"}}, {"id": "work-body", "type": "row", "padding": 8, "gap": 8, "children": [{"id": "main", "type": "block", "content": {"tab": "active", "pane": {"gap": 8, "radius": 10, "background": "background", "lone": true, "border": {"width": 1, "color": "border"}, "focus": {"width": 1, "color": "accent"}, "header": {"content": {"mod": "pane"}, "height": 30, "position": "top", "reveal": "always"}}}}, {"id": "panel", "type": "column", "hidden": true, "size": {"px": 368}, "min": 280, "max": 900, "children": [{"id": "panel-body", "type": "stack", "active": "files", "children": [{"id": "files", "type": "block", "content": {"mod": "files"}}, {"id": "changes", "type": "block", "content": {"mod": "changes"}}]}]}]}, {"id": "status", "type": "block", "size": {"px": 28}, "content": {"mod": "workspace-status"}}]}]});
 
 const SUITES = {
+  anonymous(assert) {
+    setShowEmails(false);
+    setKnownMachines(["100.64.0.1", "devbox"]);
+    assert(machineName(null) === "This computer" && machineName("100.64.0.1") === "Remote 1" && machineName("devbox") === "Remote 2", "hidden: machines become Remote N");
+    const acct = { email: "a.person@example.com", name: "A Person", plan: "Plus", label: null };
+    assert(formatAccountTag(acct) === "Plus" && formatAccountSummary(acct) === "Plus", "hidden: tag and summary show only the plan");
+    assert(formatEntryTitle({ machine: "100.64.0.1" }, { account: acct }, true) === "Remote 1", "hidden: entry title has no name or IP");
+    assert(formatAccountTag({ name: "somelogin", plan: "Individual" }) === "Individual", "hidden: a login is not shown");
+    assert(formatAccountSummary({ label: "API Active", plan: "Pay as you go" }) === "API Active · Pay as you go", "status labels still show");
+    const r = redactText("ssh 100.64.0.1: denied for a.person@example.com in /Users/someone/.codex at 13:10:05");
+    assert(!/100\.64|example\.com|someone/.test(r) && r.includes("13:10:05"), "hidden: error text masks IPs, emails, home folders");
+    assert(redactText("timeout on devbox") === "timeout on Remote 2", "hidden: machine names in errors");
+    const st = stripIdentity(acct);
+    assert(!st.email && !("name" in st) && !("orgName" in { ...stripIdentity({ ...acct, orgName: "x" }) }) && st.plan === "Plus", "stored accounts keep only label and plan");
+    setShowEmails(true);
+    assert(machineName("devbox") === "devbox" && accountIdentity(acct) === "a.person" && redactText("100.64.0.1") === "100.64.0.1", "shown: names, handles and addresses");
+    setShowEmails(false);
+  },
   prices(assert) {
     const now = Date.UTC(2026, 11, 3, 12);
     assert(PRICE_LIST_URL.startsWith("https://models.dev/"), "price list is fetched over HTTPS from models.dev");

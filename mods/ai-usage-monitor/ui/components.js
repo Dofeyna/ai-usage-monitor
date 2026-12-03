@@ -12,6 +12,8 @@ import {
   computeWindowPace,
   healthColor,
   windowLabel,
+  machineName,
+  identitiesShown,
 } from "../format.js";
 import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
 
@@ -54,7 +56,7 @@ export function formatHealthLine(health) {
     parts.push(`RAM ${health.mem.pct}%${gb}`);
   }
   if (health.tailscale?.ip) {
-    parts.push(`TS ${health.tailscale.ip}`);
+    parts.push(identitiesShown() ? `TS ${health.tailscale.ip}` : "TS on");
   }
   return parts.join(" · ");
 }
@@ -187,7 +189,7 @@ export function renderSwitchBanner(view, t, suggestion, multiMachine) {
   if (!suggestion) return null;
   const { low, alternatives } = suggestion;
   const lowTitle = `${low.provider.shortName}${
-    low.entry.label ? ` ${low.entry.label}` : multiMachine ? ` (${low.entry.machine || "local"})` : ""
+    low.entry.label ? ` ${low.entry.label}` : multiMachine ? ` (${machineName(low.entry.machine)})` : ""
   }`;
   const resetPart =
     low.snap.nextResetMs && low.snap.nextResetMs > view.now
@@ -196,7 +198,7 @@ export function renderSwitchBanner(view, t, suggestion, multiMachine) {
   const altDesc = alternatives
     .map((a) => {
       const name = `${a.provider.shortName}${
-        a.entry.label ? ` ${a.entry.label}` : multiMachine ? ` (${a.entry.machine || "local"})` : ""
+        a.entry.label ? ` ${a.entry.label}` : multiMachine ? ` (${machineName(a.entry.machine)})` : ""
       }`;
       return `${name} ${a.snap.summary}`;
     })

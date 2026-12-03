@@ -132,7 +132,8 @@ function normalizeOpenRouter(payload, machine) {
     providerId: "openrouter",
     machine: machine || null,
     account: {
-      label: k.label || null,
+      label: null,
+      name: k.label || null,
       email: null,
       plan: k.is_free_tier ? "Free Tier" : "API Credits",
     },

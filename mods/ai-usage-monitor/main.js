@@ -72,6 +72,9 @@ import {
   reorderIds,
   setShowEmails,
   pruneHistoryMap,
+  machineName,
+  setKnownMachines,
+  stripIdentity,
 } from "./format.js";
 import * as fs from "fs/promises";
 import {
@@ -112,6 +115,8 @@ const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
 const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
 // models.dev list prices: { fetchedAt, checkedAt, etag, count, prices, error }
 const SHARED_PRICES_KEY = "ai-usage-monitor.prices.v1";
+// What a stored reading keeps of its account while identities are hidden (see stripIdentity).
+const STORED_ACCOUNT_FIELDS = new Set(["label", "plan", "email"]);
 
 const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
@@ -553,6 +558,7 @@ export default class AIUsageMonitor extends View {
     writeLocalHistory(persisted);
     const existingSharedHist = pruneHistoryMap(readSharedObject(SHARED_HISTORY_KEY, {}));
     setShared(SHARED_HISTORY_KEY, Object.keys(existingSharedHist).length ? existingSharedHist : persisted);
+    if (!this.checkFixtures && !this.readPrefs().showEmails) this.scrubStoredIdentities();
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -789,7 +795,7 @@ export default class AIUsageMonitor extends View {
     const d = this.detectState();
     if (!d || this.detectHandled()) return null;
     const names = (ids) => ids.map((id) => getProvider(id).shortName).join(", ");
-    const where = (m) => (m ? m : "this computer");
+    const where = (m) => (m ? machineName(m) : "this computer");
     const machinesText = (list) => {
       const labels = (list || [null]).map(where);
       return labels.length <= 2 ? labels.join(" and ") : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
@@ -1163,6 +1169,31 @@ export default class AIUsageMonitor extends View {
     cx.notify();
   }
 
+  /** Settings -> Privacy: hiding scrubs stored readings; showing fetches them again. */
+  setShowIdentities(on, cx) {
+    this.updatePrefs({ showEmails: on });
+    if (on) {
+      this.refreshAll(cx, true);
+    } else {
+      this.scrubStoredIdentities();
+    }
+    cx.notify();
+  }
+
+  /** Drops emails and account names from stored readings (identities hidden). */
+  scrubStoredIdentities() {
+    const snaps = readSharedObject(SHARED_SNAPSHOTS_KEY, {});
+    let changed = false;
+    const next = {};
+    for (const [k, v] of Object.entries(snaps)) {
+      if (v?.account && Object.keys(v.account).some((f) => !STORED_ACCOUNT_FIELDS.has(f) || (f === "email" && v.account.email))) {
+        next[k] = { ...v, account: stripIdentity(v.account) };
+        changed = true;
+      } else next[k] = v;
+    }
+    if (changed) setShared(SHARED_SNAPSHOTS_KEY, next);
+  }
+
   updatePrefs(patch) {
     const next = { ...this.readPrefs(), ...patch };
     setShared(SHARED_PREFS_KEY, next);
@@ -1347,6 +1378,10 @@ export default class AIUsageMonitor extends View {
   }
 
   writeSnapshot(key, snapshot) {
+    // While identities are hidden, emails and account names are never stored.
+    if (snapshot?.account && !this.readPrefs().showEmails) {
+      snapshot = { ...snapshot, account: stripIdentity(snapshot.account) };
+    }
     const prev = readSharedObject(SHARED_SNAPSHOTS_KEY, {});
     setShared(SHARED_SNAPSHOTS_KEY, { ...prev, [key]: snapshot });
   }
@@ -2006,7 +2041,7 @@ export default class AIUsageMonitor extends View {
   machineLabel(machinesList) {
     const mode = this.machineMode();
     if (mode === "all") return `all (${machinesList.length})`;
-    const host = machinesList[0] || "local";
+    const host = machineName(machinesList[0]);
     return mode === "auto" ? `auto · ${host}` : host;
   }
 
@@ -3337,6 +3372,7 @@ export default class AIUsageMonitor extends View {
 
   render(cx) {
     setShowEmails(this.readPrefs().showEmails);
+    setKnownMachines(this.availableMachines());
     const t = theme();
     const snapshots = this.readSnapshots();
     const errors = this.readErrors();

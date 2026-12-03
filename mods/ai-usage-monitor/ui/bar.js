@@ -11,6 +11,7 @@ import {
   estimateBurnEta,
   groupDepletionForecast,
   healthColor,
+  machineName,
 } from "../format.js";
 import {
   compactBucketLine,
@@ -135,7 +136,7 @@ function renderHoverCardContent(view, t, machine, groups, activeAgentId) {
       if (snap?.fetchedAt && snap.fetchedAt > newestAt) newestAt = snap.fetchedAt;
     }
   }
-  const meta = [machine || "local", newestAt ? formatRelativeAge(newestAt, view.now) : null]
+  const meta = [machineName(machine), newestAt ? formatRelativeAge(newestAt, view.now) : null]
     .filter(Boolean)
     .join(" · ");
 

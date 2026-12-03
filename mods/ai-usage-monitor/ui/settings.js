@@ -6,6 +6,7 @@ import { ACCOUNTS_FILENAME } from "../providers/accounts.js";
 import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
 import { PRICE_SOURCES, priceSourceSummary } from "../providers/priceList.js";
 import { USAGE_LAYOUT } from "../layoutSetup.js";
+import { machineName } from "../format.js";
 
 export const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 export const BAR_DENSITIES = ["minimal", "compact", "detailed"];
@@ -296,15 +297,12 @@ export function renderPrivacyCard(view, t) {
     .child(
       choiceRow(
         t,
-        "Show account emails",
+        "Show names, emails & addresses",
         "privacy-emails",
         onOff,
         prefs.showEmails ? "on" : "off",
-        (id, cx) => {
-          view.updatePrefs({ showEmails: id === "on" });
-          cx.notify();
-        },
-        "Off: accounts show their profile label or plan, never your email.",
+        (id, cx) => view.setShowIdentities(id === "on", cx),
+        "Off: accounts show their profile label or plan, never your email, name or login; other machines show as Remote 1, 2…; no IP addresses.",
       ),
     )
     .child(
@@ -775,7 +773,7 @@ export function renderSettingsView(view, t) {
                         view.draftMachine = m;
                         cx.notify();
                       })
-                      .child(m === "*" ? "all hosts" : m);
+                      .child(m === "*" ? "all hosts" : machineName(m));
                   }),
                 ),
             ),
@@ -941,7 +939,7 @@ export function renderSettingsView(view, t) {
                         div()
                           .text_size(10)
                           .text_color(t.dim)
-                          .child(acc.machine === "*" ? "all hosts" : acc.machine || "local"),
+                          .child(acc.machine === "*" ? "all hosts" : machineName(acc.machine)),
                       ),
                   )
                   .when(Boolean(acc.configDir), (el) =>

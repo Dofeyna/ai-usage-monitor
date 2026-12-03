@@ -15,6 +15,7 @@ import {
   findSwitchSuggestion,
   switchAlternatives,
   healthColor,
+  machineName,
 } from "../format.js";
 import {
   compactBucketLine,
@@ -340,7 +341,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
       : "";
 
   const healthRows = machinesList
-    .map((m) => ({ host: m || "local", line: formatHealthLine(healthMap[m || "local"]) }))
+    .map((m, i) => ({ id: m || "local", host: machineName(m), line: formatHealthLine(healthMap[m || "local"]) }))
     .filter((x) => Boolean(x.line));
   const localTokens = view.aggregateLocalTokens(machinesList);
   const localLlmSavings = view.aggregateLocalLlmSavings(machinesList);
@@ -365,7 +366,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
             "ov-active",
             "LIVE ACCOUNTS",
             String(liveItems.length),
-            multiMachine ? `Across ${machinesList.length} hosts` : machinesList[0] || "This computer",
+            multiMachine ? `Across ${machinesList.length} hosts` : machineName(machinesList[0]),
             t.foreground,
           ),
         )
@@ -573,7 +574,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
           .children(
             healthRows.map((hr) =>
               h_flex()
-                .id(`ov-health-${hr.host}`)
+                .id(`ov-health-${hr.id}`)
                 .items_center()
                 .justify_between()
                 .gap(8)

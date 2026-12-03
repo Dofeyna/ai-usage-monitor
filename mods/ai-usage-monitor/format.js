@@ -110,11 +110,52 @@ export function windowKeyFromMinutes(mins) {
   return `${n}m`;
 }
 
-// Account emails are hidden unless the person turns them on in Settings ->
-// Privacy. The view sets this before each render.
+// Who you are is hidden unless the person turns it on in Settings -> Privacy:
+// account emails, account names and logins (account.name), remote machine names
+// (often an IP or hostname) and the Tailscale address. The view sets this before
+// each render.
 let showEmails = false;
+let knownMachines = [];
 export function setShowEmails(on) {
   showEmails = Boolean(on);
+}
+export function identitiesShown() {
+  return showEmails;
+}
+/** Machines in a stable order, so hidden ones keep their "Remote N" number. */
+export function setKnownMachines(list) {
+  knownMachines = (list || []).filter((m) => m && m !== "local" && m !== "*");
+}
+
+/** A machine as shown: "This computer", its name, or "Remote N" while identities are hidden. */
+export function machineName(machine) {
+  if (!machine || machine === "local") return "This computer";
+  if (machine === "*") return "All machines";
+  if (showEmails) return String(machine);
+  let i = knownMachines.indexOf(machine);
+  if (i < 0) {
+    knownMachines.push(machine);
+    i = knownMachines.length - 1;
+  }
+  return `Remote ${i + 1}`;
+}
+
+/**
+ * Text from elsewhere (an error from a remote machine) as shown while identities are
+ * hidden: machine names become "Remote N", and IP addresses, emails and home
+ * folder names are masked.
+ */
+export function redactText(text) {
+  let s = String(text ?? "");
+  if (showEmails || !s) return s;
+  for (const m of [...knownMachines].sort((a, b) => b.length - a.length)) {
+    if (m) s = s.split(m).join(machineName(m));
+  }
+  return s
+    .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "<email>")
+    .replace(/\b\d{1,3}(\.\d{1,3}){3}\b/g, "<ip>")
+    .replace(/\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b/gi, "<ip>")
+    .replace(/\/(Users|home)\/[^/\s"']+/g, "~");
 }
 
 /** The part of an email before "@", or null when emails are hidden. */
@@ -122,10 +163,27 @@ export function emailHandle(email) {
   return showEmails && email ? String(email).split("@")[0] : null;
 }
 
+/** The account's email handle or name (login, full name), or null while hidden. */
+export function accountIdentity(account, full = false) {
+  if (!showEmails || !account) return null;
+  if (account.email) return full ? String(account.email) : emailHandle(account.email);
+  return account.name ? String(account.name) : null;
+}
+
+/**
+ * The account as stored while identities are hidden: only its status label and
+ * plan. Emails, names, logins, organization names and account ids are dropped.
+ */
+export function stripIdentity(account) {
+  if (!account || typeof account !== "object") return account;
+  return { label: account.label ?? null, plan: account.plan ?? null, email: null };
+}
+
 export function formatAccountSummary(account) {
   if (!account) return "";
   const parts = [];
-  if (showEmails && account.email) parts.push(account.email);
+  const who = accountIdentity(account, true);
+  if (who) parts.push(who);
   else if (account.label) parts.push(account.label);
   if (account.plan) parts.push(account.plan);
   return parts.join(" · ");
@@ -133,7 +191,7 @@ export function formatAccountSummary(account) {
 
 export function formatAccountTag(account) {
   if (!account) return "";
-  const handle = emailHandle(account.email);
+  const handle = accountIdentity(account);
   if (account.plan && handle) return `${account.plan} · ${handle}`;
   if (account.plan) return account.plan;
   if (handle) return handle;

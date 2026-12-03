@@ -88,14 +88,14 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`: when you click **JSON** or **CSV**, readable only by you (`0600`). Reports hold plans, quota percentages and token totals; machine, profile and project names are replaced with `machine-1`, `profile-1`, `project-1` unless you turn on **Settings → Privacy → Exports include real names**. They contain no tokens, keys, emails or message text, and CSV cells that a spreadsheet would run as formulas are defused.
 - Herdr's own shared state and `localStorage`: cached usage readings, 24-hour history (older points are dropped at startup) and your preferences. **Settings → Privacy → Clear cached data** forgets all of it except your preferences and profiles.
 
-Account emails are never shown unless you turn on **Settings → Privacy → Show account emails**; accounts show their profile label or plan instead.
+Who you are stays off screen unless you turn on **Settings → Privacy → Show names, emails & addresses**. Until then accounts show their profile label or plan (never an email, account name or login), other machines show as `Remote 1`, `Remote 2`…, the Tailscale address is hidden, and IP addresses, emails and home folder names are masked in error messages. Readings are stored without emails, names, organization names or account ids.
 
 ## Features
 
 **Bottom bar & hover card**
 - Auto-sizing pills beside Herdr's status bar; hides itself on spaces with no detected providers.
 - Density `Minimal` / `Compact` / `Detailed` and window lane `Lowest` / `5h` / `7d`.
-- Hover card: every account with 5h/7d windows, plan, credits, running agents, incident and backoff badges, burn pace, reset countdowns, and host health (`CPU · RAM · Tailscale IP`).
+- Hover card: every account with 5h/7d windows, plan, credits, running agents, incident and backoff badges, burn pace, reset countdowns, and host health (`CPU · RAM · Tailscale`; the IP only with names shown).
 
 **Alerts** (every one can be turned off in **Settings → Alerts & notifications**)
 - **What:** running low (`10%` / `20%` / `30%`, or `Off`), quota reset, provider outages, an agent hitting a usage limit, and switch suggestions, each with its own switch.

@@ -18,7 +18,8 @@ function normalizeGrok(usagePayload, whoamiPayload, machine) {
   const fullName = [userInfo?.firstName, userInfo?.lastName].filter(Boolean).join(" ").trim();
   const account = {
     email: userInfo?.email || null,
-    label: fullName || null,
+    label: null,
+    name: fullName || null,
     plan,
   };
 

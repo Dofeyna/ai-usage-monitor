@@ -4,7 +4,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run } from "herdr";
-import { formatResetClock, formatTokensCompact } from "../format.js";
+import { formatResetClock, formatTokensCompact, machineName } from "../format.js";
 import { getProvider } from "../providers/index.js";
 
 function statusColor(t, status, limited) {
@@ -54,7 +54,7 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
     const s = spend[a.address];
     const L = limits[a.address];
     const name = (a.providerId && getProvider(a.providerId)?.shortName) || a.programName;
-    const place = [multiMachine ? a.machine || "this computer" : null, a.where].filter(Boolean).join(" · ");
+    const place = [multiMachine ? (a.machine ? machineName(a.machine) : "this computer") : null, a.where].filter(Boolean).join(" · ");
     const right = s
       ? `${formatTokensCompact(s.tokens)} tok · $${s.costUsd.toFixed(2)}`
       : a.kind && view.logsAllowed(a.machine)
