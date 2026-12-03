@@ -301,18 +301,15 @@ export function computeWindowPace(windowKey, remainingFraction, resetMs, now = D
   return { expectedRemaining, expectedPct, deltaPct, status, label };
 }
 
-export function findSwitchSuggestion(liveItems, threshold = 0.2) {
-  if (!Array.isArray(liveItems) || liveItems.length < 2 || !threshold || threshold <= 0) {
-    return null;
-  }
-  const lowItems = liveItems
-    .filter((x) => x.snap && clampFraction(x.snap.lowestRemaining) <= threshold)
-    .sort((a, b) => clampFraction(a.snap.lowestRemaining) - clampFraction(b.snap.lowestRemaining));
+/** What dismissing a switch suggestion is tied to: the account and its current reset. */
+export function switchDismissToken(item) {
+  return String(item?.snap?.nextResetMs || "none");
+}
 
-  if (lowItems.length === 0) return null;
-  const low = lowItems[0];
-
-  const alternatives = liveItems
+/** Healthy accounts to move to from `low`: another account of the same provider first, then the most quota. */
+export function switchAlternatives(liveItems, low, max = 2) {
+  if (!Array.isArray(liveItems) || !low) return [];
+  return liveItems
     .filter(
       (x) =>
         x.entry.key !== low.entry.key &&
@@ -321,16 +318,32 @@ export function findSwitchSuggestion(liveItems, threshold = 0.2) {
         !x.provider.optional,
     )
     .sort((a, b) => {
-      // Prioritize another healthy account of the same provider first, then highest quota.
       const sameA = a.provider.id === low.provider.id ? 1 : 0;
       const sameB = b.provider.id === low.provider.id ? 1 : 0;
       if (sameA !== sameB) return sameB - sameA;
       return clampFraction(b.snap.lowestRemaining) - clampFraction(a.snap.lowestRemaining);
     })
-    .slice(0, 2);
+    .slice(0, max);
+}
 
-  if (alternatives.length === 0) return null;
-  return { low, alternatives };
+/**
+ * The lowest account at or below `threshold` with somewhere to switch to.
+ * `dismissed` maps account keys to the switchDismissToken they were dismissed
+ * at: those are skipped until their quota resets (the token changes).
+ */
+export function findSwitchSuggestion(liveItems, threshold = 0.2, dismissed = {}) {
+  if (!Array.isArray(liveItems) || liveItems.length < 2 || !threshold || threshold <= 0) {
+    return null;
+  }
+  const lowItems = liveItems
+    .filter((x) => x.snap && clampFraction(x.snap.lowestRemaining) <= threshold)
+    .filter((x) => dismissed?.[x.entry.key] !== switchDismissToken(x))
+    .sort((a, b) => clampFraction(a.snap.lowestRemaining) - clampFraction(b.snap.lowestRemaining));
+  for (const low of lowItems) {
+    const alternatives = switchAlternatives(liveItems, low);
+    if (alternatives.length) return { low, alternatives };
+  }
+  return null;
 }
 
 export function estimateBurnEta(history, currentRemaining, nextResetMs, now = Date.now()) {
@@ -447,4 +460,96 @@ export function pruneHistoryMap(map, now = Date.now(), maxAgeMs = 26 * 3600 * 10
     if (kept.length) out[key] = kept;
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Usage-limit messages in an agent's terminal
+// ---------------------------------------------------------------------------
+
+/** Phrases agents print when a usage or rate limit stops them (not their prose about limits). */
+const LIMIT_PATTERNS = [
+  /usage limit (?:reached|hit)/i,
+  /\b(?:5-hour|five-hour|session|weekly|opus|sonnet|daily|monthly)\s+limit reached/i,
+  /you'?ve (?:hit|reached) your (?:usage |rate )?limit/i,
+  /limit will reset/i,
+  /\brate limit (?:reached|exceeded)/i,
+  /\bquota exceeded/i,
+  /\bresource[_ ]exhausted/i,
+  /\bout of (?:credits|quota)\b/i,
+];
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+/** "2h 5m", "4 days 2 hours", "45 minutes" → ms, or null. */
+function parseRelative(text) {
+  const m = text.match(/\b(?:in|after)\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,]*(?:and\s+)?)+)/i);
+  if (!m) return null;
+  let ms = 0;
+  for (const [, n, unit] of m[1].matchAll(/(\d+)\s*([a-z]+)/gi)) {
+    const u = unit.toLowerCase();
+    const k = u.startsWith("d") ? 86400e3 : u.startsWith("h") ? 3600e3 : u.startsWith("m") ? 60e3 : 1e3;
+    ms += Number(n) * k;
+  }
+  return ms > 0 ? ms : null;
+}
+
+/** "3pm", "Mon 9am", "Dec 5, 9am", "Dec 5th, 2026 3:05 PM", "15:00" after a reset word → epoch ms, or null. */
+function parseClock(text, now) {
+  const at = text.match(/\b(?:resets?|reset at|try again at|available (?:again )?at)\b\s*(?:at\s+|on\s+)?([^()\n]{1,60})/i);
+  if (!at) return null;
+  const s = at[1].toLowerCase();
+  const time = s.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/) || s.match(/\b(\d{1,2}):(\d{2})\b/);
+  if (!time) return null;
+  let hour = Number(time[1]);
+  const minute = Number(time[2] || 0);
+  if (time[3]) {
+    if (hour === 12) hour = 0;
+    if (time[3] === "pm") hour += 12;
+  }
+  if (hour > 23 || minute > 59) return null;
+  const base = new Date(now);
+  const d = new Date(base.getFullYear(), base.getMonth(), base.getDate(), hour, minute, 0, 0);
+  const dateText = s.slice(0, time.index) + " " + s.slice(time.index + time[0].length);
+  const md =
+    dateText.match(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b/) ||
+    dateText.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/);
+  const wd = dateText.match(/\b(sun|mon|tue|wed|thu|fri|sat)[a-z]*\b/);
+  if (md) {
+    const [monTxt, dayTxt] = /\d/.test(md[1]) ? [md[2], md[1]] : [md[1], md[2]];
+    const year = dateText.match(/\b(20\d\d)\b/);
+    d.setFullYear(year ? Number(year[1]) : base.getFullYear(), MONTHS.indexOf(monTxt), Number(dayTxt));
+    if (!year && d.getTime() < now - 86400e3) d.setFullYear(d.getFullYear() + 1);
+  } else if (wd) {
+    let add = (WEEKDAYS.indexOf(wd[1]) - d.getDay() + 7) % 7;
+    if (add === 0 && d.getTime() <= now - 60e3) add = 7;
+    d.setDate(d.getDate() + add);
+  } else if (d.getTime() <= now - 60e3) {
+    d.setDate(d.getDate() + 1);
+  }
+  return d.getTime();
+}
+
+/**
+ * Looks at the bottom of an agent's screen for a usage-limit message. Only the
+ * last `tailLines` non-empty lines count, so the agent quoting such a message
+ * earlier in its conversation doesn't trigger it. Returns { resetAt, line }
+ * (resetAt: epoch ms, or null when the message gives no time), or null.
+ */
+export function parseLimitNotice(screen, now = Date.now(), tailLines = 15) {
+  const lines = String(screen || "")
+    .split("\n")
+    .map((l) => l.replace(/\s+$/, ""))
+    .filter((l) => l.trim());
+  const tail = lines.slice(-tailLines);
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (!LIMIT_PATTERNS.some((re) => re.test(tail[i]))) continue;
+    const text = tail.slice(i, i + 3).join(" ");
+    const epoch = text.match(/\|(\d{10})\b/);
+    const rel = parseRelative(text);
+    const resetAt = epoch ? Number(epoch[1]) * 1000 : rel ? now + rel : parseClock(text, now);
+    const line = tail[i].replace(/[│╭╮╰╯─⎿●⏺]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
+    return { resetAt: resetAt || null, line };
+  }
+  return null;
 }

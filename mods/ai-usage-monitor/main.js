@@ -28,6 +28,7 @@ import {
   window,
   watchFolder,
   knownAgents,
+  hc,
 } from "herdr";
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
@@ -39,6 +40,7 @@ import {
 } from "./providers/localLlmSavings.js";
 import { fetchProviderIncidents } from "./providers/statusPage.js";
 import { detectProviders, planDetection } from "./providers/detect.js";
+import { fetchAgentSpend, spendKind } from "./providers/agentSpend.js";
 import {
   buildJsonReport,
   buildCsvReport,
@@ -56,6 +58,7 @@ import {
   clampFraction,
   formatDuration,
   formatRelativeAge,
+  formatResetClock,
   findSwitchSuggestion,
   formatTokensCompact,
   groupDepletionForecast,
@@ -63,6 +66,8 @@ import {
   badgeText,
   isMajorIncident,
   quotaAlertTag,
+  parseLimitNotice,
+  switchDismissToken,
   reorderIds,
   setShowEmails,
   pruneHistoryMap,
@@ -109,6 +114,9 @@ const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
 const SHARED_COMMAND_CLAIM_KEY = "ai-usage-monitor.command-claim.v1";
 const SHARED_DETECT_KEY = "ai-usage-monitor.detect.v2";
+const SHARED_AGENT_SPEND_KEY = "ai-usage-monitor.agent-spend.v1";
+const SHARED_LIMITS_KEY = "ai-usage-monitor.agent-limits.v1";
+const SHARED_SWITCH_DISMISS_KEY = "ai-usage-monitor.switch-dismissed.v1";
 const DETECT_HANDLED_KEY = "ai-usage-monitor:detect:handled";
 const LOGS_CONSENT_DISMISSED_KEY = "ai-usage-monitor:local-logs:asked";
 // Token & cost stats read agent conversation logs: off until the person turns it on.
@@ -116,6 +124,22 @@ export const LOCAL_LOG_MODES = ["off", "local", "all"];
 const COMMAND_CLAIM_WINDOW_MS = 2000;
 // Live token stats: rescan local logs this long after the last write burst.
 const LOG_WATCH_SETTLE_MS = 10000;
+/** How often agent tabs are checked for a usage-limit message, and resumed. */
+const AGENT_SCAN_MS = 5000;
+const AGENT_SPEND_MS = 60000;
+/** Typed into a rate-limited agent once its limit resets (when resuming is on). */
+const RESUME_TEXT = "continue";
+/** After the reset time: a minute's grace before resuming, then at most this many tries. */
+const RESUME_GRACE_MS = 60000;
+const RESUME_MAX_TRIES = 2;
+/** Which preference turns each kind of alert on or off. */
+const ALERT_EVENT_PREFS = {
+  low: "alertLowQuota",
+  reset: "alertReset",
+  incident: "alertIncidents",
+  limit: "alertRateLimit",
+  resumed: "alertRateLimit",
+};
 // A watch that can't start (folder missing, too many folders) is retried this often.
 const LOG_WATCH_RETRY_MS = 10 * 60 * 1000;
 // Agent log folders under home; the timer still covers remote machines.
@@ -234,6 +258,25 @@ function buildCheckFixtures(now) {
       },
     },
     runningAgents: { claude: 2 },
+    agents: [
+      { address: "t1", status: "working", seq: 4, tab: "tb1", where: "api / 1", machine: null, providerId: "claude", programName: "Claude Code", kind: "claude" },
+      { address: "t2", status: "done", seq: 7, tab: "tb2", where: "api / 2", machine: null, providerId: "codex", programName: "Codex", kind: "codex" },
+    ],
+    agentSpend: {
+      t1: { tokens: 18400000, costUsd: 23.41, model: "claude-opus-5-5", turns: 96 },
+      t2: { tokens: 403699, costUsd: 0.43, model: "gpt-6.2-sol", turns: 9 },
+    },
+    limits: {
+      t2: {
+        providerId: "codex",
+        name: "Codex",
+        where: "api / 2",
+        resetAt: now + 2 * hr,
+        line: "You've hit your usage limit. Try again at 3:05 PM.",
+        armed: true,
+        detectedAt: now,
+      },
+    },
     // Detection found Cursor but not Antigravity or Grok: renders the detect banner.
     detect: {
       ok: true,
@@ -561,6 +604,17 @@ export default class AIUsageMonitor extends View {
       this.runDetection(cx);
     }
     this.startLogWatch(cx);
+
+    cx.timer.every(AGENT_SCAN_MS, (cx) => {
+      cx.spawn(async (cx) => this.scanAgents(cx));
+    });
+    cx.timer.every(AGENT_SPEND_MS, (cx) => {
+      if (window()?.visible === false || this.isBarMode()) return;
+      if (this.claimCommand("agent-spend", AGENT_SPEND_MS - 5000)) {
+        cx.spawn(async (cx) => this.refreshAgentSpend(cx));
+      }
+    });
+    if (!this.isBarMode()) cx.spawn(async (cx) => this.refreshAgentSpend(cx));
   }
 
   /**
@@ -616,6 +670,7 @@ export default class AIUsageMonitor extends View {
     this.lastTokensPollAt.local = Date.now();
     try {
       this.writeTokens(null, await fetchLocalTokens({ exec, machine: null }));
+      await this.refreshAgentSpend(cx);
     } catch {
       // Optional local stats; the timer tries again.
     } finally {
@@ -866,6 +921,13 @@ export default class AIUsageMonitor extends View {
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
       alertToast: raw.alertToast !== false,
+      alertSystem: raw.alertSystem !== false,
+      alertLowQuota: raw.alertLowQuota !== false,
+      alertReset: raw.alertReset !== false,
+      alertIncidents: raw.alertIncidents !== false,
+      alertRateLimit: raw.alertRateLimit !== false,
+      switchHints: raw.switchHints !== false,
+      autoResume: raw.autoResume === true,
       badgeMode: BADGE_MODES.includes(raw.badgeMode) ? raw.badgeMode : "low",
       monthlyBudgetUsd,
       enabledProviders,
@@ -945,6 +1007,9 @@ export default class AIUsageMonitor extends View {
       SHARED_ALERTS_KEY,
       SHARED_BACKOFF_KEY,
       SHARED_DETECT_KEY,
+      SHARED_AGENT_SPEND_KEY,
+      SHARED_LIMITS_KEY,
+      SHARED_SWITCH_DISMISS_KEY,
     ]) {
       setShared(key, {});
     }
@@ -1402,77 +1467,64 @@ export default class AIUsageMonitor extends View {
     const prefs = this.readPrefs();
     const threshold = prefs.alertThreshold;
     if (!threshold || threshold <= 0) return;
-    if (!prefs.alertSound && !prefs.alertToast) return;
     if (!prevSnap || !nextSnap) return;
     const prevRem = clampFraction(prevSnap.lowestRemaining);
     const nextRem = clampFraction(nextSnap.lowestRemaining);
 
     const tag = quotaAlertTag(prevRem, nextRem, threshold);
-    if (!tag) return;
+    if (!tag || !this.alertWanted(tag === "low" ? "low" : "reset")) return;
 
     const alertId = `${entry.key}::${tag}::${threshold}::${nextSnap.nextResetMs || "none"}`;
     if (!this.claimAlert(alertId)) return;
-
-    if (prefs.alertSound) {
-      try {
-        playSound(tag === "low" ? "blocked" : "done");
-      } catch {
-        // Ignore if sound playback is unavailable.
-      }
-    }
-    if (!prefs.alertToast) return;
 
     const provider = getProvider(entry.providerId);
     if (!provider) return;
     const name = this.entryDisplayName(provider, entry);
     const pct = Math.round(nextRem * 100);
-    try {
-      if (tag === "low") {
-        const resetIn =
-          nextSnap.nextResetMs && nextSnap.nextResetMs > Date.now()
-            ? `Resets in ${formatDuration(nextSnap.nextResetMs - Date.now())}.`
-            : "";
-        const suggestion = findSwitchSuggestion(
-          this.allLiveItems(this.targetMachines(), this.readSnapshots()),
-          threshold,
-        );
-        const alt = suggestion?.alternatives?.[0];
-        const altArgs = alt ? this.launchArgs(alt.provider, alt.entry) : null;
-        if (altArgs) {
-          const altName = this.entryDisplayName(alt.provider, alt.entry);
-          const altPct = Math.round(clampFraction(alt.snap.lowestRemaining) * 100);
-          notify({
-            title: `${name} is at ${pct}%`,
-            body: `${resetIn} Click to start ${altName} (${altPct}% left) in a new tab.`.trim(),
-            level: "warning",
-            action: { name: "tab.new", args: altArgs },
-          });
-        } else {
-          notify({
-            title: `${name} is at ${pct}%`,
-            body: resetIn || "Running low.",
-            level: "warning",
-            action: this.openPanelAction(),
-          });
-        }
+    if (tag === "low") {
+      const resetIn =
+        nextSnap.nextResetMs && nextSnap.nextResetMs > Date.now()
+          ? `Resets in ${formatDuration(nextSnap.nextResetMs - Date.now())}.`
+          : "";
+      const suggestion = prefs.switchHints
+        ? findSwitchSuggestion(this.allLiveItems(this.targetMachines(), this.readSnapshots()), threshold)
+        : null;
+      const alt = suggestion?.alternatives?.[0];
+      const altArgs = alt ? this.launchArgs(alt.provider, alt.entry) : null;
+      if (altArgs) {
+        const altName = this.entryDisplayName(alt.provider, alt.entry);
+        const altPct = Math.round(clampFraction(alt.snap.lowestRemaining) * 100);
+        this.deliverAlert("low", {
+          title: `${name} is at ${pct}%`,
+          body: `${resetIn} Click to start ${altName} (${altPct}% left) in a new tab.`.trim(),
+          level: "warning",
+          action: { name: "tab.new", args: altArgs },
+          sound: "blocked",
+        });
       } else {
-        const args = this.launchArgs(provider, entry);
-        notify({
-          title: `${name} has reset: ${pct}% available`,
-          body: args ? "Click to start it in a new tab." : "Quota is back.",
-          level: "success",
-          action: args ? { name: "tab.new", args } : this.openPanelAction(),
+        this.deliverAlert("low", {
+          title: `${name} is at ${pct}%`,
+          body: resetIn || "Running low.",
+          level: "warning",
+          action: this.openPanelAction(),
+          sound: "blocked",
         });
       }
-    } catch {
-      // Notifications are best-effort.
+    } else {
+      const args = this.launchArgs(provider, entry);
+      this.deliverAlert("reset", {
+        title: `${name} has reset: ${pct}% available`,
+        body: args ? "Click to start it in a new tab." : "Quota is back.",
+        level: "success",
+        action: args ? { name: "tab.new", args } : this.openPanelAction(),
+        sound: "done",
+      });
     }
   }
 
   /** Toast once per provider incident (major/critical only; minor ones stay as badges). */
   maybeAlertIncidents(prev, next) {
-    const prefs = this.readPrefs();
-    if (!prefs.alertToast) return;
+    if (!this.alertWanted("incident")) return;
     for (const [pid, inc] of Object.entries(next || {})) {
       const ind = inc?.indicator;
       if (!isMajorIncident(inc)) continue;
@@ -1480,17 +1532,375 @@ export default class AIUsageMonitor extends View {
       const provider = getProvider(pid);
       if (!provider) continue;
       if (!this.claimAlert(`incident::${pid}::${ind}::${inc.description || ""}`)) continue;
+      this.deliverAlert("incident", {
+        title: `${provider.name || provider.shortName}: ${ind === "critical" ? "outage" : "major incident"}`,
+        body: inc.description || "Upstream status page reports a problem.",
+        level: "error",
+        action: this.openPanelAction(),
+      });
+    }
+  }
+
+  /** True when this kind of alert is on and at least one way of telling the person is. */
+  alertWanted(event) {
+    const prefs = this.readPrefs();
+    if (prefs[ALERT_EVENT_PREFS[event]] === false) return false;
+    return prefs.alertToast || prefs.alertSystem || prefs.alertSound;
+  }
+
+  /**
+   * Tells the person about `event` in every way they have on: a Herdr toast,
+   * a system notification on this computer, and a sound. Best-effort.
+   */
+  deliverAlert(event, { title, body = "", level = "info", action = null, sound = null }) {
+    if (checking() || !this.alertWanted(event)) return;
+    const prefs = this.readPrefs();
+    if (sound && prefs.alertSound) {
       try {
-        notify({
-          title: `${provider.name || provider.shortName}: ${ind === "critical" ? "outage" : "major incident"}`,
-          body: inc.description || "Upstream status page reports a problem.",
-          level: "error",
-          action: this.openPanelAction(),
-        });
+        playSound(sound);
+      } catch {
+        // Sound playback is optional.
+      }
+    }
+    if (prefs.alertToast) {
+      try {
+        notify({ title, body, level, ...(action ? { action } : {}) });
       } catch {
         // Notifications are best-effort.
       }
     }
+    if (prefs.alertSystem) this.systemNotify(title, body);
+  }
+
+  /**
+   * A system notification on this computer: Notification Center on macOS
+   * (through osascript), notify-send on Linux. Title and body go in as
+   * arguments, never as script text.
+   */
+  systemNotify(title, body) {
+    const tryOrder = this.systemNotifier ? [this.systemNotifier] : ["osascript", "notify-send"];
+    (async () => {
+      for (const cmd of tryOrder) {
+        const args =
+          cmd === "osascript"
+            ? ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", String(title), String(body || "")]
+            : ["--app-name=AI Usage Monitor", String(title), String(body || "")];
+        try {
+          const res = await exec(cmd, args, { timeout: 10000 });
+          if (res.code === 0) {
+            this.systemNotifier = cmd;
+            return;
+          }
+        } catch {
+          // Not on this system: try the next one.
+        }
+      }
+    })();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Agent tabs: per-tab spend, usage-limit detection and resuming
+  // ---------------------------------------------------------------------------
+
+  /** Every agent terminal Herdr knows, with its machine and provider. */
+  listAgents() {
+    if (this.checkFixtures) return this.checkFixtures.agents || [];
+    let list = [];
+    let machineOf = new Map();
+    try {
+      list = agents() || [];
+      machineOf = new Map((spaces() || []).map((sp) => [sp.id, sp.machine || null]));
+    } catch {
+      return [];
+    }
+    return list
+      .filter((a) => a?.address)
+      .map((a) => ({
+        address: a.address,
+        status: a.status,
+        seq: a.seq,
+        tab: a.tab,
+        where: [a.space_name, a.pane_name || a.tab_name].filter(Boolean).join(" / "),
+        title: a.title,
+        machine: machineOf.has(a.space)
+          ? machineOf.get(a.space)
+          : a.address.includes("/")
+            ? a.address.split("/")[0]
+            : null,
+        providerId:
+          matchProviderFromText(a.app) ||
+          matchProviderFromText(a.program?.key) ||
+          matchProviderFromText(a.program?.name),
+        programName: a.program?.name || a.app || "Agent",
+        kind: spendKind(a),
+      }));
+  }
+
+  readAgentSpend() {
+    if (this.checkFixtures) return this.checkFixtures.agentSpend || {};
+    return readSharedObject(SHARED_AGENT_SPEND_KEY, {});
+  }
+
+  readLimits() {
+    if (this.checkFixtures) return this.checkFixtures.limits || {};
+    const raw = readSharedObject(SHARED_LIMITS_KEY, {});
+    return raw.limited && typeof raw.limited === "object" ? raw.limited : {};
+  }
+
+  /**
+   * Tokens and API-equivalent cost of the session each agent tab is on, read
+   * from that session's log on its machine (when token stats are allowed there).
+   */
+  async refreshAgentSpend(cx) {
+    if (this.loadingAgentSpend) return;
+    const all = this.listAgents().filter((a) => a.kind);
+    const byMachine = new Map();
+    for (const a of all) {
+      if (!this.logsAllowed(a.machine)) continue;
+      const k = a.machine || "";
+      if (!byMachine.has(k)) byMachine.set(k, []);
+      byMachine.get(k).push(a);
+    }
+    const live = new Set(all.map((a) => a.address));
+    const prev = readSharedObject(SHARED_AGENT_SPEND_KEY, {});
+    const next = {};
+    for (const [addr, v] of Object.entries(prev)) {
+      if (live.has(addr) && this.logsAllowed(v.machine ?? null)) next[addr] = v;
+    }
+    if (!byMachine.size) {
+      if (Object.keys(next).length !== Object.keys(prev).length) setShared(SHARED_AGENT_SPEND_KEY, next);
+      return;
+    }
+    this.loadingAgentSpend = true;
+    try {
+      const accounts = this.readCustomAccounts();
+      for (const [mKey, list] of byMachine) {
+        const machine = mKey || null;
+        const req = [];
+        for (const a of list) {
+          try {
+            const res = await hc(["get", a.address, "--json"]);
+            const fg = res.code === 0 ? JSON.parse(res.stdout || "{}").foreground : null;
+            if (fg?.pid) req.push({ key: a.address, kind: a.kind, pid: fg.pid, cwd: fg.cwd || null, argv: fg.argv || [] });
+          } catch {
+            // The terminal went away, or hc can't describe it: skip it.
+          }
+        }
+        if (!req.length) continue;
+        const dirsFor = (pid) =>
+          accounts
+            .filter((acc) => acc.provider === pid && acc.configDir && (acc.machine === "*" || (acc.machine || null) === machine))
+            .map((acc) => acc.configDir);
+        try {
+          const { byKey } = await fetchAgentSpend({
+            exec,
+            machine,
+            agents: req,
+            claudeDirs: dirsFor("claude"),
+            codexDirs: dirsFor("codex"),
+          });
+          for (const r of req) {
+            if (byKey[r.key]) next[r.key] = { ...byKey[r.key], machine, at: Date.now() };
+            else delete next[r.key];
+          }
+        } catch {
+          // Optional: keep the last readings for this machine.
+        }
+      }
+      setShared(SHARED_AGENT_SPEND_KEY, next);
+    } finally {
+      this.loadingAgentSpend = false;
+      cx.notify();
+    }
+  }
+
+  /** The provider's next reset on `machine` from its latest usage reading, if known. */
+  providerResetAt(providerId, machine) {
+    const now = Date.now();
+    const times = this.allLiveItems([machine], this.readSnapshots())
+      .filter((x) => x.provider.id === providerId && x.snap.nextResetMs > now)
+      .map((x) => x.snap.nextResetMs);
+    return times.length ? Math.min(...times) : null;
+  }
+
+  /** True when a reading taken after `since` shows quota left for the provider on `machine`. */
+  quotaBack(providerId, machine, since) {
+    return this.allLiveItems([machine], this.readSnapshots()).some(
+      (x) =>
+        x.provider.id === providerId &&
+        (x.snap.fetchedAt || 0) > since &&
+        clampFraction(x.snap.lowestRemaining) > 0.02,
+    );
+  }
+
+  /**
+   * Looks at each agent that stopped since the last look for a usage-limit
+   * message at the bottom of its screen, alerts once, and resumes the ones
+   * marked for it after their limit resets. One copy does it per tick.
+   */
+  async scanAgents(cx) {
+    if (this.scanningAgents) return;
+    const prefs = this.readPrefs();
+    const watching = prefs.alertRateLimit || prefs.autoResume || Object.keys(this.readLimits()).length > 0;
+    if (!watching || !this.claimCommand("agent-scan", AGENT_SCAN_MS - 1000)) return;
+    this.scanningAgents = true;
+    try {
+      const list = this.listAgents();
+      const byAddr = new Map(list.map((a) => [a.address, a]));
+      const state = readSharedObject(SHARED_LIMITS_KEY, {});
+      const checked = { ...(state.checked || {}) };
+      const limited = { ...(state.limited || {}) };
+      const now = Date.now();
+      let changed = false;
+
+      for (const addr of Object.keys(checked)) if (!byAddr.has(addr)) delete checked[addr];
+      for (const addr of Object.keys(limited)) {
+        if (!byAddr.has(addr)) {
+          delete limited[addr];
+          changed = true;
+        }
+      }
+
+      for (const a of list) {
+        if (a.status === "working") {
+          if (limited[a.address]) {
+            delete limited[a.address]; // moving again (resumed, by us or the person)
+            changed = true;
+          }
+          checked[a.address] = a.seq;
+          continue;
+        }
+        if (checked[a.address] === a.seq) continue;
+        checked[a.address] = a.seq;
+        changed = true;
+        let screen = "";
+        try {
+          const res = await hc(["read", a.address]);
+          screen = res.code === 0 ? res.stdout : "";
+        } catch {
+          continue;
+        }
+        const notice = parseLimitNotice(screen, now);
+        const prev = limited[a.address];
+        if (!notice) {
+          if (prev && !prev.resumedAt) delete limited[a.address];
+          continue;
+        }
+        if (prev && prev.line === notice.line && !prev.resumedAt) continue;
+        const providerId = a.providerId;
+        const resetAt = notice.resetAt || (providerId ? this.providerResetAt(providerId, a.machine) : null);
+        limited[a.address] = {
+          providerId,
+          machine: a.machine,
+          where: a.where,
+          name: providerId ? getProvider(providerId)?.shortName || a.programName : a.programName,
+          resetAt,
+          line: notice.line,
+          detectedAt: now,
+          armed: prefs.autoResume,
+          tries: 0,
+        };
+        if (this.claimAlert(`limit::${a.address}::${resetAt || notice.line}`)) {
+          const L = limited[a.address];
+          const when = resetAt ? ` Resets ${formatResetClock(resetAt, now)}.` : "";
+          this.deliverAlert("limit", {
+            title: `${L.name} hit its usage limit`,
+            body: `${L.where || a.address}.${when} ${L.armed ? "It will be resumed then." : "Open AI Usage to resume it when the limit resets."}`.trim(),
+            level: "warning",
+            action: this.openPanelAction(),
+            sound: "blocked",
+          });
+        }
+      }
+
+      for (const [addr, L] of Object.entries(limited)) {
+        if (!L.armed || L.resumedAt) continue;
+        const a = byAddr.get(addr);
+        if (!a || a.status === "working" || a.status === "blocked") continue;
+        const ready = L.resetAt
+          ? now >= L.resetAt + RESUME_GRACE_MS
+          : L.providerId && this.quotaBack(L.providerId, L.machine, L.detectedAt);
+        if (!ready || now - (L.lastTryAt || 0) < 5 * 60000) continue;
+        if ((L.tries || 0) >= RESUME_MAX_TRIES) {
+          limited[addr] = { ...L, armed: false, failed: true };
+          changed = true;
+          continue;
+        }
+        const ok = await this.sendResume(addr);
+        limited[addr] = { ...L, tries: (L.tries || 0) + 1, lastTryAt: now, ...(ok ? { resumedAt: now } : {}) };
+        changed = true;
+        if (ok) {
+          this.deliverAlert("resumed", {
+            title: `Resumed ${L.name}`,
+            body: `${L.where || addr}: its limit reset, so "${RESUME_TEXT}" was sent.`,
+            level: "success",
+            action: { name: "agent.focus", args: { terminal: addr } },
+            sound: "done",
+          });
+        }
+      }
+
+      if (changed || JSON.stringify(checked) !== JSON.stringify(state.checked || {})) {
+        setShared(SHARED_LIMITS_KEY, { checked, limited });
+        cx.notify();
+      }
+    } finally {
+      this.scanningAgents = false;
+    }
+  }
+
+  /** Types the resume message into an agent tab (hc waits out a half-typed draft). */
+  async sendResume(address) {
+    try {
+      const res = await hc(["send", address, RESUME_TEXT]);
+      return res.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  updateLimit(address, patch) {
+    const state = readSharedObject(SHARED_LIMITS_KEY, {});
+    const limited = { ...(state.limited || {}) };
+    if (!limited[address]) return;
+    if (patch === null) delete limited[address];
+    else limited[address] = { ...limited[address], ...patch };
+    setShared(SHARED_LIMITS_KEY, { ...state, limited });
+  }
+
+  /** "Resume at reset" on a rate-limited agent's row. */
+  setResumeArmed(address, armed, cx) {
+    this.updateLimit(address, { armed, failed: false, tries: 0 });
+    cx.notify();
+  }
+
+  resumeNow(address, cx) {
+    cx.spawn(async (cx) => {
+      const ok = await this.sendResume(address);
+      this.updateLimit(address, ok ? { resumedAt: Date.now(), armed: false } : { failed: true });
+      cx.notify();
+    });
+  }
+
+  dismissLimit(address, cx) {
+    this.updateLimit(address, null);
+    cx.notify();
+  }
+
+  /** Switch suggestions the person dismissed: account key → the reset it was dismissed at. */
+  readSwitchDismissed() {
+    if (this.checkFixtures) return {};
+    return readSharedObject(SHARED_SWITCH_DISMISS_KEY, {});
+  }
+
+  /** Hides the switch suggestion for this account until its quota resets. */
+  dismissSwitch(lowItem, cx) {
+    const keys = new Set(this.allLiveItems(this.targetMachines(), this.readSnapshots()).map((x) => x.entry.key));
+    const next = {};
+    for (const [k, v] of Object.entries(this.readSwitchDismissed())) if (keys.has(k)) next[k] = v;
+    next[lowItem.entry.key] = switchDismissToken(lowItem);
+    setShared(SHARED_SWITCH_DISMISS_KEY, next);
+    cx.notify();
   }
 
   /** Dock badge (macOS): lowest bar percentage, or "!" for a major incident. Only set on change. */

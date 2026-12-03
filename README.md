@@ -8,7 +8,7 @@ See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity,
 
 - **One glance, every account.** `● CLD 42–97%  ● CDX 99%  ● GRK 98%` in the bottom bar; hover for 5-hour and weekly windows, reset times and plan details. Multiple accounts and Herdr machines included.
 - **Warned before you hit the wall.** A notification when an account runs low (click it to start your healthiest other account in a new tab), a forecast when your pace will empty a quota before it resets, a Dock badge, and outage alerts from provider status pages.
-- **Made for parallel agents.** Shows how many Herdr agents are burning each quota right now, and highlights the provider in your focused pane.
+- **Made for parallel agents.** Each agent tab's tokens and cost, how many agents are burning each quota, and when an agent stops on a usage limit: an alert with its reset time, and an optional resume once the limit resets.
 - **Know what your plan is worth.** Token totals, cache hit rate and API-equivalent cost from local logs, per repo and per model; what your local models (Ollama, LM Studio) saved you versus cloud prices.
 - **Private by design.** No telemetry, no third-party servers; credentials stay on their machine. See [Permissions & Privacy](#permissions--privacy).
 
@@ -59,6 +59,8 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - These CLIs talk to their own services with their own logins, as they do when you use them.
 - `security find-generic-password` (macOS Keychain, Claude only) and `gh auth token` (Copilot, if no Copilot token file is found).
 - Host health: `sysctl`, `vm_stat`, `tailscale ip -4`, `ifconfig`.
+- Agent tabs, through Herdr's `hc`: `hc get <tab> --json` (the process id and folder of each agent tab, for per-tab spend), `hc read <tab>` (the screen of an agent tab that just stopped; only its last 15 lines are checked for a usage-limit message, and only the matched line is kept), and `hc send <tab> "continue"` (only for a tab you marked **Resume at reset**, or with **Settings → Alerts → Resume agents at reset** on, once its limit has reset and the agent is waiting). `ps -o lstart=` gives an agent process's start time.
+- System notifications on this computer: `osascript` (macOS Notification Center) or `notify-send` (Linux), with the title and text passed as arguments. **Settings → Alerts → System notifications** turns them off.
 - Only when you click: `pbcopy` / `wl-copy` / `xclip` (**Copy**), `/bin/sh` to write an export (**JSON** / **CSV**), and the provider's CLI in a new Herdr tab (**Launch**).
 
 **Credentials it reads (read-only, never written, never refreshed by the mod)**
@@ -71,6 +73,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 **Local logs it reads (for token and cost stats, off until you turn them on)**
 - Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, LM Studio `conversations/` and `server-logs/`, Ollama `~/.ollama/logs/server*.log`, and OpenCode `~/.local/share/opencode/storage/message/`.
 - These files contain your conversations. They are parsed on the machine they're on, and only token counts, model names, timestamps and project folder names are kept. Message text is never stored, shown, exported or sent anywhere.
+- Per-tab spend reads only the session log of each open Claude Code or Codex tab: Claude's `~/.claude/sessions/<pid>.json` names the session, and Codex's is matched by folder and start time. Same rules: numbers and model names only.
 - Nothing here is read until you choose **Turn on for this computer** or **All machines** (on the overview card, or **Settings → Privacy → Token stats from agent logs**). Turning it off forgets the stats it kept.
 
 **Network requests**
@@ -93,15 +96,20 @@ Account emails are never shown unless you turn on **Settings → Privacy → Sho
 - Density `Minimal` / `Compact` / `Detailed` and window lane `Lowest` / `5h` / `7d`.
 - Hover card: every account with 5h/7d windows, plan, credits, running agents, incident and backoff badges, burn pace, reset countdowns, and host health (`CPU · RAM · Tailscale IP`).
 
-**Alerts**
-- Low-quota threshold `Off` / `10%` / `20%` / `30%` with an inline reset countdown, optional sound, and a clickable notification that starts your healthiest other account. A reset-ready chime and notification when a depleted quota is back.
+**Alerts** (every one can be turned off in **Settings → Alerts & notifications**)
+- **What:** running low (`10%` / `20%` / `30%`, or `Off`), quota reset, provider outages, an agent hitting a usage limit, and switch suggestions, each with its own switch.
+- **How:** Herdr toasts, system notifications (macOS Notification Center / Linux `notify-send`), sound, and the Dock badge, each with its own switch.
+- A low alert's click starts your healthiest other account; a reset alert's click starts the account that's back.
+- **Switch suggestions** can be dismissed until that quota resets; a low account's card keeps a **Switch to …** button either way.
 - **Forecast:** `· out ~40m` in the bar and `Empty in ~40m, resets in 2h` on cards when every account of a provider will run dry before its reset.
 - **Dock badge** (macOS): lowest percentage when low (or always), `!` during a major outage.
 - **Outages:** status pages for Anthropic, OpenAI, GitHub and Cursor; one notification per major incident.
+- **Usage limits in agent tabs:** when a Claude Code, Codex or other agent tab stops on a usage-limit message, you get one alert with its reset time (read from the message, else from the provider's usage). The tab's row offers **Resume at reset** (types `continue` once the limit resets and the agent is waiting), **Resume now** and **Dismiss**; **Resume agents at reset** does it for every tab.
 - **Calm rate limits:** honours `Retry-After` and backs off `5m → 10m → 20m → 30m`, keeping the last reading visible with **Retry now**.
 
 **Side panel & window**
 - **All** overview: every live account with progress, reset timers, burn ETAs, `N running` agent badges, and switch suggestions with one-click **Launch**.
+- **Agent tabs:** every agent tab with its status, and (with token stats on) the tokens, API-equivalent cost, model and turns of its current session, sub-agents included. Click a row to go to that tab. Provider tabs show just their own agents.
 - Provider tabs with per-window bars, pace markers, and a 24-hour quota timeline with today's burn.
 - **Local tokens & ROI** (opt-in; Claude Code, Codex, Antigravity logs, updated about 10 seconds after an agent writes): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, this repo's cost, top models and repos, and ROI against a `$20` / `$100` / `$200` plan.
 - **Local LLM savings** (Ollama, LM Studio, OpenCode, local models in Claude Code / Codex): tokens per local model and what they'd have cost on Opus, Sonnet, GPT-5 or Gemini.
@@ -110,7 +118,7 @@ Account emails are never shown unless you turn on **Settings → Privacy → Sho
 **Accounts, machines & settings**
 - **Auto-detect:** on first run it finds the AI tools and API keys on this computer and your remote Herdr machines and offers to show just those. Run it again any time with **`+` → Detect installed**.
 - Multiple profiles per provider (work / personal) and every connected Herdr machine, managed in **Settings** with a folder picker.
-- Refresh every `1m` / `5m` / `15m` / `Off`; notifications, sound, badge, bar style and ROI target in **Settings**.
+- Refresh every `1m` / `5m` / `15m` / `Off`; alerts, bar style and ROI target in **Settings**.
 
 ## Usage in Herdr
 

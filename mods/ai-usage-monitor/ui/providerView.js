@@ -25,6 +25,7 @@ import {
   renderGroupCard,
   renderLocalLlmSavingsCard,
 } from "./components.js";
+import { renderAgentsCard } from "./agents.js";
 
 function renderAccountCard(
   view,
@@ -208,10 +209,10 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
   const runCount = runningCounts[provider.id] || 0;
   const incBadge = renderIncidentBadge(t, incident);
   const runBadge = renderRunningBadge(t, runCount);
-  const suggestion = findSwitchSuggestion(
-    view.allLiveItems(machinesList, snapshots),
-    prefs.alertThreshold,
-  );
+  const suggestion = prefs.switchHints
+    ? findSwitchSuggestion(view.allLiveItems(machinesList, snapshots), prefs.alertThreshold, view.readSwitchDismissed())
+    : null;
+  const agentsCard = renderAgentsCard(view, t, { providerId: provider.id });
   const isLocalLlmProvider = provider.id === "ollama" || provider.id === "lmstudio";
   const localLlmCard = isLocalLlmProvider
     ? renderLocalLlmSavingsCard(
@@ -286,6 +287,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
       .when(Boolean(suggestion && suggestion.low.provider.id === provider.id), (el) =>
         el.child(renderSwitchBanner(view, t, suggestion, multiMachine)),
       )
+      .when(Boolean(agentsCard), (el) => el.child(agentsCard))
       .child(
         h_flex()
           .gap(8)
@@ -377,6 +379,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
     .when(Boolean(suggestion && suggestion.low.entry.key === entry.key), (el) =>
       el.child(renderSwitchBanner(view, t, suggestion, multiMachine)),
     )
+    .when(Boolean(agentsCard), (el) => el.child(agentsCard))
     .when(Boolean(isBackedOff), (el) =>
       el.child(
         h_flex()

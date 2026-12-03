@@ -196,6 +196,86 @@ function choiceRow(t, label, idPrefix, options, current, onPick, hint = null) {
     .when(Boolean(hint), (el) => el.child(div().text_size(10).text_color(t.dim).child(hint)));
 }
 
+/** Alerts & notifications: what to be told about, and how. Every alert can be turned off. */
+export function renderAlertsCard(view, t) {
+  const prefs = view.readPrefs();
+  const onOff = [
+    { id: "off", label: "Off" },
+    { id: "on", label: "On" },
+  ];
+  const toggle = (label, idPrefix, key, hint = null, after = null) =>
+    choiceRow(
+      t,
+      label,
+      idPrefix,
+      onOff,
+      prefs[key] ? "on" : "off",
+      (id, cx) => {
+        view.updatePrefs({ [key]: id === "on" });
+        if (after) after();
+        cx.notify();
+      },
+      hint,
+    );
+  const heading = (text) => div().pt(2).text_size(10.5).font_medium().text_color(t.dim).child(text);
+  return v_flex()
+    .id("alerts-card")
+    .p(12)
+    .gap(10)
+    .rounded(10)
+    .bg(t.surface)
+    .border(1)
+    .border_color(t.border)
+    .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Alerts & notifications"))
+    .child(heading("WHAT TO TELL YOU ABOUT"))
+    .child(
+      choiceRow(
+        t,
+        "Running low below",
+        "thresh",
+        ALERT_THRESHOLDS.map((val) => ({ id: String(val), label: val === 0 ? "Off" : `${Math.round(val * 100)}%` })),
+        String(prefs.alertThreshold),
+        (id, cx) => {
+          view.updatePrefs({ alertThreshold: Number(id) });
+          view.syncBadge();
+          cx.notify();
+        },
+        "The level that counts as low for alerts, the badge and switch suggestions.",
+      ),
+    )
+    .child(toggle("Low quota", "alert-low", "alertLowQuota"))
+    .child(toggle("Quota reset", "alert-reset", "alertReset", "When a provider you ran low on has quota again."))
+    .child(toggle("Provider outages", "alert-incidents", "alertIncidents", "Major incidents on a provider's status page: alerts and the overview banner."))
+    .child(toggle("Agent hit a usage limit", "alert-limit", "alertRateLimit", "Checks the bottom of an agent tab's screen when it stops, for the limit message."))
+    .child(
+      toggle(
+        "Resume agents at reset",
+        "auto-resume",
+        "autoResume",
+        `Types "continue" into a rate-limited agent tab once its limit resets, if it's still waiting. Off: you choose per tab.`,
+      ),
+    )
+    .child(toggle("Switch suggestions", "switch-hints", "switchHints", "Suggests another provider with quota left when one runs low."))
+    .child(heading("HOW"))
+    .child(toggle("Herdr toasts", "toggle-alert-toast", "alertToast"))
+    .child(toggle("System notifications", "toggle-alert-system", "alertSystem", "macOS Notification Center or Linux notify-send, on this computer."))
+    .child(toggle("Sound", "toggle-alert-sound", "alertSound"))
+    .child(
+      choiceRow(
+        t,
+        "Dock icon badge",
+        "badge-mode",
+        BADGE_MODES.map((mode) => ({ id: mode, label: BADGE_MODE_LABELS[mode] })),
+        prefs.badgeMode,
+        (id, cx) => {
+          view.updatePrefs({ badgeMode: id });
+          view.syncBadge();
+          cx.notify();
+        },
+      ),
+    );
+}
+
 /** Privacy: what the mod shows, reads and exports, and clearing what it keeps. */
 export function renderPrivacyCard(view, t) {
   const prefs = view.readPrefs();
@@ -374,6 +454,7 @@ export function renderSettingsView(view, t) {
   return v_flex()
     .gap(12)
     .child(renderLayoutSetupCard(view, t))
+    .child(renderAlertsCard(view, t))
     .child(renderPrivacyCard(view, t))
     .child(
       v_flex()
@@ -531,42 +612,6 @@ export function renderSettingsView(view, t) {
             .items_center()
             .justify_between()
             .gap(8)
-            .child(div().text_size(11.5).text_color(t.muted).child("Alert threshold"))
-            .child(
-              h_flex()
-                .gap(5)
-                .children(
-                  ALERT_THRESHOLDS.map((val) => {
-                    const active = prefs.alertThreshold === val;
-                    return div()
-                      .id(`thresh-${val}`)
-                      .px(8)
-                      .h(24)
-                      .flex()
-                      .items_center()
-                      .rounded(6)
-                      .border(1)
-                      .border_color(active ? t.accent : t.border)
-                      .bg(active ? t.selected : t.background)
-                      .text_size(11)
-                      .text_color(active ? t.foreground : t.muted)
-                      .cursor_pointer()
-                      .hover((s) => s.bg(active ? t.selected : t.hover))
-                      .on_mouse_down("left", stop)
-                      .on_click((_e, cx) => {
-                        view.updatePrefs({ alertThreshold: val });
-                        cx.notify();
-                      })
-                      .child(val === 0 ? "Off" : `${Math.round(val * 100)}%`);
-                  }),
-                ),
-            ),
-        )
-        .child(
-          h_flex()
-            .items_center()
-            .justify_between()
-            .gap(8)
             .child(div().text_size(11.5).text_color(t.muted).child("Monthly plan / ROI target"))
             .child(
               h_flex()
@@ -634,103 +679,6 @@ export function renderSettingsView(view, t) {
                 ),
             ),
         )
-        .child(
-          h_flex()
-            .items_center()
-            .justify_between()
-            .gap(8)
-            .child(div().text_size(11.5).text_color(t.muted).child("Low & reset-ready sound"))
-            .child(
-              div()
-                .id("toggle-alert-sound")
-                .px(9)
-                .h(24)
-                .flex()
-                .items_center()
-                .rounded(6)
-                .border(1)
-                .border_color(prefs.alertSound ? t.accent : t.border)
-                .bg(prefs.alertSound ? t.selected : t.background)
-                .text_size(11)
-                .text_color(prefs.alertSound ? t.foreground : t.dim)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => {
-                  view.updatePrefs({ alertSound: !prefs.alertSound });
-                  cx.notify();
-                })
-                .child(prefs.alertSound ? "Sound On" : "Sound Off"),
-            ),
-        )
-        .child(
-          h_flex()
-            .items_center()
-            .justify_between()
-            .gap(8)
-            .child(
-              div().text_size(11.5).text_color(t.muted).child("Notifications (low, reset, outage)"),
-            )
-            .child(
-              div()
-                .id("toggle-alert-toast")
-                .px(9)
-                .h(24)
-                .flex()
-                .items_center()
-                .rounded(6)
-                .border(1)
-                .border_color(prefs.alertToast ? t.accent : t.border)
-                .bg(prefs.alertToast ? t.selected : t.background)
-                .text_size(11)
-                .text_color(prefs.alertToast ? t.foreground : t.dim)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_mouse_down("left", stop)
-                .on_click((_e, cx) => {
-                  view.updatePrefs({ alertToast: !prefs.alertToast });
-                  cx.notify();
-                })
-                .child(prefs.alertToast ? "Toasts On" : "Toasts Off"),
-            ),
-        )
-        .child(
-          h_flex()
-            .items_center()
-            .justify_between()
-            .gap(8)
-            .child(div().text_size(11.5).text_color(t.muted).child("Dock icon badge"))
-            .child(
-              h_flex()
-                .gap(5)
-                .children(
-                  BADGE_MODES.map((mode) => {
-                    const active = prefs.badgeMode === mode;
-                    return div()
-                      .id(`badge-mode-${mode}`)
-                      .px(8)
-                      .h(24)
-                      .flex()
-                      .items_center()
-                      .rounded(6)
-                      .border(1)
-                      .border_color(active ? t.accent : t.border)
-                      .bg(active ? t.selected : t.background)
-                      .text_size(11)
-                      .text_color(active ? t.foreground : t.muted)
-                      .cursor_pointer()
-                      .hover((s) => s.bg(active ? t.selected : t.hover))
-                      .on_mouse_down("left", stop)
-                      .on_click((_e, cx) => {
-                        view.updatePrefs({ badgeMode: mode });
-                        view.syncBadge();
-                        cx.notify();
-                      })
-                      .child(BADGE_MODE_LABELS[mode]);
-                  }),
-                ),
-            ),
-        ),
     )
     .child(
       v_flex()

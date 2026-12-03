@@ -223,7 +223,29 @@ export function renderSwitchBanner(view, t, suggestion, multiMachine) {
             .truncate()
             .child(`${lowTitle} at ${low.snap.summary}${resetPart}`),
         )
-        .child(div().text_size(10).text_color(t.dim).child("Switch suggestion")),
+        .child(
+          h_flex()
+            .gap(8)
+            .flex_none()
+            .items_center()
+            .child(div().text_size(10).text_color(t.dim).child("Switch suggestion"))
+            .child(
+              div()
+                .id(`switch-dismiss-${low.entry.key}`)
+                .px(6)
+                .h(20)
+                .flex()
+                .items_center()
+                .rounded(5)
+                .text_size(10.5)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .on_click((_e, cx) => view.dismissSwitch(low, cx))
+                .child("Dismiss"),
+            ),
+        ),
     )
     .child(
       h_flex()

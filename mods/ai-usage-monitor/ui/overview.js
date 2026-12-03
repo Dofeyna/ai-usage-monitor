@@ -13,6 +13,7 @@ import {
   formatTokensCompact,
   estimateBurnEta,
   findSwitchSuggestion,
+  switchAlternatives,
   healthColor,
 } from "../format.js";
 import {
@@ -26,6 +27,7 @@ import {
   renderSwitchBanner,
   renderLocalLlmSavingsCard,
 } from "./components.js";
+import { renderAgentsCard } from "./agents.js";
 
 function renderIncidentAlertBanner(t, activeIncidents) {
   if (!activeIncidents.length) return null;
@@ -315,7 +317,8 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
   const incidents = view.readIncidentsMap();
   const backoffs = view.readBackoffs();
   const runningCounts = view.runningAgentsByProvider();
-  const suggestion = findSwitchSuggestion(liveItems, prefs.alertThreshold);
+  const suggestion = prefs.switchHints ? findSwitchSuggestion(liveItems, prefs.alertThreshold, view.readSwitchDismissed()) : null;
+  const agentsCard = renderAgentsCard(view, t);
   const sum = liveItems.length > 0 ? view.summarizeSnapshots(liveItems.map((x) => x.snap)) : null;
 
   const activeIncidents = view
@@ -347,7 +350,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
 
   return v_flex()
     .gap(11)
-    .when(activeIncidents.length > 0, (el) =>
+    .when(prefs.alertIncidents && activeIncidents.length > 0, (el) =>
       el.child(renderIncidentAlertBanner(t, activeIncidents)),
     )
     .when(Boolean(suggestion), (el) =>
@@ -380,6 +383,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
           renderStatCard(t, "ov-reset", "NEXT RESET", resetVal, resetSub, t.foreground),
         ),
     )
+    .when(Boolean(agentsCard), (el) => el.child(agentsCard))
     .when(liveItems.length === 0, (el) =>
       el.child(
         v_flex()
@@ -430,6 +434,21 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
               entry,
               "Launch",
             );
+            // A low account keeps a one-click switch on its own card, even with the banner dismissed.
+            const switchTo =
+              prefs.switchHints && prefs.alertThreshold > 0 && frac <= prefs.alertThreshold
+                ? switchAlternatives(liveItems, { provider, entry, snap }, 1)[0]
+                : null;
+            const switchBtn = switchTo
+              ? renderLaunchButton(
+                  view,
+                  t,
+                  `ov-switch-${entry.key}`,
+                  switchTo.provider,
+                  switchTo.entry,
+                  `Switch to ${switchTo.entry.label || switchTo.provider.shortName}`,
+                )
+              : null;
             const incBadge = renderIncidentBadge(t, incidents[provider.id]);
             const runBadge = renderRunningBadge(t, runningCounts[provider.id]);
             const backoffBadge = renderBackoffBadge(t, backoffs[entry.key], view.now);
@@ -498,6 +517,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
                           .text_color(barColor)
                           .child(snap.summary),
                       )
+                      .when(Boolean(switchBtn), (el) => el.child(switchBtn))
                       .when(Boolean(launchBtn), (el) => el.child(launchBtn)),
                   ),
               )

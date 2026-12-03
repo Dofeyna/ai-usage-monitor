@@ -6,9 +6,8 @@ import { parseJsonPayload, runPython } from "./runtime.js";
 // - Total tokens, cache hit %, API-equivalent USD ("Subscription ROI")
 // - Top models by 7d API-equivalent cost
 // - Per-project today & 7d breakdown (matched against the active Herdr space folder)
-const LOCAL_TOKENS_SCRIPT = `
-import datetime, glob, json, os, sys, time
-
+/** Python helpers shared by the log readers: reference API prices, cost, timestamps. */
+export const PRICING_PY = `
 # Per-million-token reference API pricing (USD): (input, cache_read, cache_write, output)
 def model_rates(model):
     m = (model or "").lower()
@@ -50,7 +49,12 @@ def parse_ts(val):
         return datetime.datetime.fromisoformat(s).timestamp()
     except Exception:
         return 0.0
+`;
 
+const LOCAL_TOKENS_SCRIPT = `
+import datetime, glob, json, os, sys, time
+
+${PRICING_PY}
 now_ts = time.time()
 local_now = datetime.datetime.now()
 today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()

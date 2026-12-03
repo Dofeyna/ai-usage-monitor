@@ -6,9 +6,10 @@ import { writeTextFile } from "herdr";
 import * as L from "./layoutSetup.js";
 import { planDetection, providersFromAgents, DETECT_SIGNALS } from "./providers/detect.js";
 import { PROVIDERS } from "./providers/index.js";
+import { spendKind } from "./providers/agentSpend.js";
 import { formatEntryTitle, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
-import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap } from "./format.js";
+import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
 const CANARY = "__CANARY__" === "1";
@@ -184,6 +185,56 @@ SUITES.credentials = (assert) => {
   assert(argv && argv[2].includes("cat \"$REAL_HOME/\"'.openrouter/work_key'") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
   const argv2 = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: "sk-plain-secret" } });
   assert(!JSON.stringify(argv2).includes("sk-plain-secret"), "launch never exports a plain-text secret");
+};
+
+SUITES.limits = (assert) => {
+  // Wed 2 Dec 2026, 13:00 local time.
+  const now = new Date(2026, 11, 2, 13, 0, 0).getTime();
+  const at = (y, mo, d, h, mi = 0) => new Date(y, mo, d, h, mi, 0).getTime();
+  const screen = (msg) => ["> fix the tests", "", "  ⎿  " + msg, "", "╭────╮", "│ >  │", "╰────╯", "  ? for shortcuts"].join("\n");
+
+  let n = parseLimitNotice(screen("5-hour limit reached ∙ resets 3pm"), now);
+  assert(n && n.resetAt === at(2026, 11, 2, 15), "Claude: resets 3pm, today");
+  n = parseLimitNotice(screen("You've hit your limit · resets 11am (UTC)"), now);
+  assert(n && n.resetAt === at(2026, 11, 3, 11), "a time already past means tomorrow");
+  n = parseLimitNotice(screen("Weekly limit reached ∙ resets Mon 9am"), now);
+  assert(n && n.resetAt === at(2026, 11, 7, 9), "weekday: the next Monday");
+  n = parseLimitNotice(screen("Claude usage limit reached. Your limit will reset at 3:30pm."), now);
+  assert(n && n.resetAt === at(2026, 11, 2, 15, 30), "minutes and 'reset at'");
+  n = parseLimitNotice(screen("Claude AI usage limit reached|1796241366"), now);
+  assert(n && n.resetAt === 1796241366000, "epoch form");
+  n = parseLimitNotice(screen("■ You've hit your usage limit. Upgrade to Pro, or try again at Dec 5th, 2026 3:05 PM."), now);
+  assert(n && n.resetAt === at(2026, 11, 5, 15, 5), "Codex: try again at a date and time");
+  n = parseLimitNotice(screen("■ You've hit your usage limit. Try again in 4 days 2 hours 5 minutes."), now);
+  assert(n && n.resetAt === now + ((4 * 24 + 2) * 60 + 5) * 60e3, "Codex: try again in a duration");
+  n = parseLimitNotice(screen("Quota exceeded for model gemini-3-pro. Please try again later."), now);
+  assert(n && n.resetAt === null && /Quota exceeded/.test(n.line), "limit with no time: resetAt null, line kept");
+  n = parseLimitNotice(screen("Weekly limit reached ∙ resets 15:00"), now);
+  assert(n && n.resetAt === at(2026, 11, 2, 15), "24-hour clock");
+
+  const quoted = ["The banner says 5-hour limit reached ∙ resets 3pm", ...Array.from({ length: 20 }, (_, i) => `line ${i}`)].join("\n");
+  assert(parseLimitNotice(quoted, now) === null, "a limit message far up the screen doesn't count");
+  assert(parseLimitNotice(screen("Running tests... rate limiting is handled by the client"), now) === null, "ordinary text about limits doesn't count");
+  assert(parseLimitNotice("", now) === null, "empty screen");
+
+  assert(spendKind({ app: "claude-code" }) === "claude" && spendKind({ app: "codex" }) === "codex", "spend reader by app");
+  assert(spendKind({ app: null, program: { key: "claude", name: "Claude Code" } }) === "claude", "spend reader by program");
+  assert(spendKind({ app: "grok" }) === null, "no reader for agents without a session log");
+};
+
+SUITES.switching = (assert) => {
+  const item = (id, rem, reset) => ({ provider: { id, shortName: id }, entry: { key: `local::${id}::default` }, snap: { lowestRemaining: rem, nextResetMs: reset } });
+  const items = [item("copilot", 0, 5000), item("grok", 0.15, 9000), item("codex", 0.99, 1), item("claude", 0.98, 2)];
+  let s = findSwitchSuggestion(items, 0.2);
+  assert(s && s.low.provider.id === "copilot" && s.alternatives.map((a) => a.provider.id).join() === "codex,claude", "lowest account first, healthiest alternatives");
+  s = findSwitchSuggestion(items, 0.2, { "local::copilot::default": switchDismissToken(items[0]) });
+  assert(s && s.low.provider.id === "grok", "a dismissed suggestion moves on to the next low account");
+  s = findSwitchSuggestion(items, 0.2, { "local::copilot::default": "5000", "local::grok::default": "9000" });
+  assert(s === null, "all dismissed: no banner");
+  const reset = [item("copilot", 0, 99999), ...items.slice(1)];
+  s = findSwitchSuggestion(reset, 0.2, { "local::copilot::default": "5000" });
+  assert(s && s.low.provider.id === "copilot", "a dismissal lapses once that quota's reset changes");
+  assert(switchAlternatives(items, items[0]).length === 2, "card switch still finds alternatives after dismissal");
 };
 
 export default class UnitTests extends View {
