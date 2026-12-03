@@ -2,15 +2,13 @@
 
 See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity, Copilot, Cursor and 9 more — in a quiet [Herdr](https://herdr.dev) bottom bar and a side panel that stays across tabs. It reads usage the way the tools themselves do, so checking **burns zero tokens**.
 
-![AI Usage Monitor](preview.png)
-
 ## Why
 
 - **One glance, every account.** `● CLD 42–97%  ● CDX 99%  ● GRK 98%` in the bottom bar; hover for 5-hour and weekly windows, reset times and plan details. Multiple accounts and Herdr machines included.
 - **Warned before you hit the wall.** A notification when an account runs low (click it to start your healthiest other account in a new tab), a forecast when your pace will empty a quota before it resets, a Dock badge, and outage alerts from provider status pages.
 - **Made for parallel agents.** Each agent tab's tokens and cost, how many agents are burning each quota, and when an agent stops on a usage limit: an alert with its reset time, and an optional resume once the limit resets.
 - **Know what your plan is worth.** Token totals, cache hit rate and API-equivalent cost from local logs, per repo and per model; what your local models (Ollama, LM Studio) saved you versus cloud prices.
-- **Private by design.** No telemetry, no third-party servers; credentials stay on their machine. See [Permissions & Privacy](#permissions--privacy).
+- **Private by design.** No monitor telemetry. Live API pricing uses models.dev and can be switched to built-in prices. See [Permissions & Privacy](#permissions--privacy).
 
 ## Quick start
 
@@ -48,9 +46,9 @@ Each API key can also live in a file (e.g. `~/.openrouter/api_key`); see Permiss
 
 ## Permissions & Privacy
 
-This mod runs programs, reads credentials and logs outside its own folder, and makes network requests. Here is exactly what it does. It has no telemetry and sends nothing to any server other than the providers' own usage endpoints and their public status pages.
+This mod runs programs, reads credentials and logs outside its own folder, and makes network requests. Here is exactly what it does. The mod has no telemetry. It contacts enabled providers, their public status services, and models.dev for optional live pricing. Remote machine operations use Herdr's connection.
 
-**Where it runs.** Provider checks run on the machine of the space you're looking at: your own computer, or a remote Herdr machine through Herdr's connection. Credentials are read and used on that machine; only usage numbers come back. Optional providers are off until you enable them with **`+`**, and a provider whose CLI or key isn't present is skipped. On first run the mod checks which AI tools and API keys exist on this computer and on each remote Herdr machine you're connected to, and offers to show just those; it never changes your providers unless you click **Show these**.
+**Where it runs.** Provider checks run on the machine of the space you're looking at: your own computer, or a remote Herdr machine through Herdr's connection. Provider credentials are read on the target machine. Usage data comes back to Herdr, along with account identity fields when available. The monitor strips identity fields before caching unless you enable identity display. Optional providers are off until you enable them with **`+`**, and a provider whose CLI or key isn't present is skipped. On first run the mod checks which AI tools and API keys exist on this computer and on each remote Herdr machine you're connected to, and offers to show just those; it never changes your providers unless you click **Show these**.
 
 **Programs it runs**
 - `python3` (falls back to `/usr/bin/python3`): short inline scripts that make the HTTP requests and parse logs. Standard library only.
@@ -59,9 +57,9 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - These CLIs talk to their own services with their own logins, as they do when you use them.
 - `security find-generic-password` (macOS Keychain, Claude only) and `gh auth token` (Copilot, if no Copilot token file is found).
 - Host health: `sysctl`, `vm_stat`, `tailscale ip -4`, `ifconfig`.
-- Agent tabs, through Herdr's `hc`: `hc get <tab> --json` (the process id and folder of each agent tab, for per-tab spend), `hc read <tab>` (the screen of an agent tab that just stopped; only its last 15 lines are checked for a usage-limit message, and only the matched line is kept), and `hc send <tab> "continue"` (only for a tab you marked **Resume at reset**, or with **Settings → Alerts → Resume agents at reset** on, once its limit has reset and the agent is waiting). `ps -o lstart=` gives an agent process's start time.
+- Agent tabs, through Herdr’s `hc`: with per-machine log stats enabled, the monitor looks up agent process IDs and, for Codex, working folders and session IDs. **Settings → Privacy → Inspect agent screens for usage limits** is off by default. When enabled, the monitor reads stopped agent screens, including remote ones, and checks the last 15 nonempty lines for a limit notice. It caches the detected status and reset time. Screen text is discarded. Sending `continue` requires **Resume now** or **Resume at reset** on that tab.
 - System notifications on this computer: `osascript` (macOS Notification Center) or `notify-send` (Linux), with the title and text passed as arguments. **Settings → Alerts → System notifications** turns them off.
-- Only when you click: `pbcopy` / `wl-copy` / `xclip` (**Copy**), `/bin/sh` to write an export (**JSON** / **CSV**), and the provider's CLI in a new Herdr tab (**Launch**).
+- Only when you click: `pbcopy` / `wl-copy` / `xclip` (**Copy**), write a private file in Downloads (**JSON** / **CSV**), and the provider's CLI in a new Herdr tab (**Launch**).
 
 **Credentials it reads (read-only, never written, never refreshed by the mod)**
 - **Claude:** the OAuth access token from the Keychain item `Claude Code-credentials` (or `…-<hash>` for a custom `CLAUDE_CONFIG_DIR`) or `~/.claude/.credentials.json`, plus email and plan from `.claude.json`. The refresh token is never used. All requests identify themselves as `User-Agent: ai-usage-monitor/1.0`.
@@ -74,7 +72,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, LM Studio `conversations/` and `server-logs/`, Ollama `~/.ollama/logs/server*.log`, and OpenCode `~/.local/share/opencode/storage/message/`.
 - These files contain your conversations. They are parsed on the machine they're on, and only token counts, model names, timestamps and project folder names are kept. Message text is never stored, shown, exported or sent anywhere.
 - Per-tab spend reads only the session log of each open Claude Code or Codex tab: Claude's `~/.claude/sessions/<pid>.json` names the session, and Codex's is matched by folder and start time. Same rules: numbers and model names only.
-- Nothing here is read until you choose **Turn on for this computer** or **All machines** (on the overview card, or **Settings → Privacy → Token stats from agent logs**). Turning it off forgets the stats it kept.
+- Log scanning is off by default. Enable it for this computer or individually for named remote machines in **Settings → Privacy**. A previous **All machines** selection now enables this computer only. Disabling access drops cached statistics for that machine and discards pending results.
 
 **Network requests**
 - Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider, over HTTPS to that provider's listed hosts only; redirects are refused (so a key is never forwarded to another host), and Kimi / Z.ai / MiniMax use one region you choose (`*_REGION`, default global) with no fallback to the other. Profile keys are references (`{"file"}`, `{"fromEnv"}`, `{"keychain"}`) resolved on the machine that uses them, never passed in a command line.
@@ -86,7 +84,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - `~/.config/herdr-app/ai-usage-accounts.json`: your profiles, when you save them in **Settings**.
 - `~/.config/herdr-app/layouts/main-usage.json`: when you click **Set up bar & side panel**. **Delete main-usage** removes it.
 - `~/Downloads/ai-usage-report-YYYY-MM-DD.{json,csv}`: when you click **JSON** or **CSV**, readable only by you (`0600`). Reports hold plans, quota percentages and token totals; machine, profile and project names are replaced with `machine-1`, `profile-1`, `project-1` unless you turn on **Settings → Privacy → Exports include real names**. They contain no tokens, keys, emails or message text, and CSV cells that a spreadsheet would run as formulas are defused.
-- Herdr's own shared state and `localStorage`: cached usage readings, 24-hour history (older points are dropped at startup) and your preferences. **Settings → Privacy → Clear cached data** forgets all of it except your preferences and profiles.
+- Herdr's own shared state and `localStorage`: cached usage readings, 24-hour history (older points are dropped at startup) and your preferences. **Settings → Privacy → Clear cached data** clears current monitoring data. Preferences and profiles are retained, and collection continues on the next refresh. Previously exported files remain in Downloads.
 
 Who you are stays off screen unless you turn on **Settings → Privacy → Show names, emails & addresses**. Until then accounts show their profile label or plan (never an email, account name or login), other machines show as `Remote 1`, `Remote 2`…, the Tailscale address is hidden, and IP addresses, emails and home folder names are masked in error messages. Readings are stored without emails, names, organization names or account ids.
 
@@ -105,7 +103,7 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 - **Forecast:** `· out ~40m` in the bar and `Empty in ~40m, resets in 2h` on cards when every account of a provider will run dry before its reset.
 - **Dock badge** (macOS): lowest percentage when low (or always), `!` during a major outage.
 - **Outages:** status pages for Anthropic, OpenAI, GitHub and Cursor; one notification per major incident.
-- **Usage limits in agent tabs:** when a Claude Code, Codex or other agent tab stops on a usage-limit message, you get one alert with its reset time (read from the message, else from the provider's usage). The tab's row offers **Resume at reset** (types `continue` once the limit resets and the agent is waiting), **Resume now** and **Dismiss**; **Resume agents at reset** does it for every tab.
+- **Usage limits in agent tabs:** when a Claude Code, Codex or other agent tab stops on a usage-limit message, you get one alert with its reset time (read from the message, else from the provider's usage). The tab's row offers **Resume at reset** (types `continue` once the limit resets and the agent is waiting), **Resume now** and **Dismiss**. Screen inspection must be enabled in Privacy settings.
 - **Calm rate limits:** honours `Retry-After` and backs off `5m → 10m → 20m → 30m`, keeping the last reading visible with **Retry now**.
 
 **Side panel & window**
@@ -150,7 +148,7 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
 - `machine`: `"local"` (or omit), a remote Herdr machine name, or `"*"` for every machine.
 - `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST` / `LMSTUDIO_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok).
-- `env` sets extra variables for that profile. Settings (`CLAUDE_CONFIG_DIR`, `MOONSHOT_REGION`, …) can be plain text. **Keys and tokens can't**: any name containing `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `AUTH`, `COOKIE`, `SESSION` or `CREDENTIAL` must be a reference, resolved on the machine that uses it at run time, so the value never appears in Herdr's state or in a command line:
+- `env` sets extra variables for that profile. Supported provider settings (such as `CLAUDE_CONFIG_DIR` and `MOONSHOT_REGION`) can be plain text. Supported credential variables require a reference and a profile for one machine. The value is resolved on that machine:
 
 ```json
 "env": {
@@ -160,7 +158,7 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 }
 ```
 
-  A plain-text key in `env` is ignored, and **Profiles** names it so you can move it to a file (and rotate it if the file was ever shared).
+  Before saving profiles, move legacy plaintext credentials to a secure store and update their references. Saving profiles removes plaintext credentials and unsupported overrides from the configuration. Rotate any key that may have been exposed.
 - **Regions:** Kimi, Z.ai and MiniMax use their global endpoint unless you set `MOONSHOT_REGION`, `ZAI_REGION` or `MINIMAX_REGION` to `cn`. A key is only ever sent to the one region you chose.
 
 ## Install from a clone (optional)
@@ -199,7 +197,6 @@ ai-usage-monitor/
 ├── RECIPE.md                        # Herdr mod recipe for herdr.dev/mods
 ├── keys.json                        # Cmd+Shift+U: floating window (global), side panel (layout:main-usage)
 ├── ai-usage-accounts.example.json   # Optional multi-account config template
-├── preview.png                      # Screenshot (capture via `herdr-app shot preview.png`)
 ├── mods/
 │   └── ai-usage-monitor/
 │       ├── mod.json                 # Mod metadata, focusable, kept overlay, palette actions

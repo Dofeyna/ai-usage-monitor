@@ -109,7 +109,6 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
         .pl(14)
         .gap(5)
         .child(div().text_size(10.5).text_color(t.blocked).child(state))
-        .child(div().text_size(10).text_color(t.dim).truncate().child(L.line))
         .child(
           h_flex()
             .gap(5)
@@ -163,9 +162,9 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
           .child("Turn on Settings → Privacy → Token stats from agent logs to see each tab's tokens and cost."),
       ),
     )
-    .when(!prefs.alertRateLimit && !prefs.autoResume, (el) =>
+    .when(!prefs.inspectAgentScreens, (el) =>
       el.child(
-        div().px(2).pt(2).text_size(10).text_color(t.dim).child("Usage-limit alerts are off (Settings → Alerts)."),
+        div().px(2).pt(2).text_size(10).text_color(t.dim).child("Screen inspection is off (Settings → Privacy)."),
       ),
     );
 }

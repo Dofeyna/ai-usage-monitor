@@ -591,7 +591,7 @@ function parseClock(text, now) {
 /**
  * Looks at the bottom of an agent's screen for a usage-limit message. Only the
  * last `tailLines` non-empty lines count, so the agent quoting such a message
- * earlier in its conversation doesn't trigger it. Returns { resetAt, line }
+ * earlier in its conversation doesn't trigger it. Returns { resetAt }
  * (resetAt: epoch ms, or null when the message gives no time), or null.
  */
 export function parseLimitNotice(screen, now = Date.now(), tailLines = 15) {
@@ -606,8 +606,7 @@ export function parseLimitNotice(screen, now = Date.now(), tailLines = 15) {
     const epoch = text.match(/\|(\d{10})\b/);
     const rel = parseRelative(text);
     const resetAt = epoch ? Number(epoch[1]) * 1000 : rel ? now + rel : parseClock(text, now);
-    const line = tail[i].replace(/[│╭╮╰╯─⎿●⏺]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160);
-    return { resetAt: resetAt || null, line };
+    return { resetAt: resetAt || null };
   }
   return null;
 }

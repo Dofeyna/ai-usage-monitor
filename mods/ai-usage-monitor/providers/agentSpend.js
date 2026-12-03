@@ -152,11 +152,11 @@ claimed = set()
 codex_agents = sorted([a for a in agents if a.get("kind") == "codex"], key=lambda a: -a["started"])
 metas = {}
 for a in codex_agents:
-    ids = [x for x in (a.get("argv") or []) if re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}$", str(x))]
+    session_id = a.get("sessionId") or ""
     path = None
-    if ids:
+    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", session_id):
         for d in codex_dirs:
-            hits = glob.glob(os.path.join(d, "sessions", "*", "*", "*", "*%s.jsonl" % ids[0]))
+            hits = glob.glob(os.path.join(d, "sessions", "*", "*", "*", "*%s.jsonl" % session_id))
             if hits:
                 path = hits[0]
                 break
@@ -205,7 +205,7 @@ export function spendKind(agent) {
 }
 
 /**
- * `agents`: [{ key, kind, pid, cwd, argv }] for one machine. Resolves
+ * `agents`: [{ key, kind, pid, cwd, sessionId }] for one machine. Resolves
  * { byKey: { key: { tokens, costUsd, model, turns, lastAt, ... } } }.
  */
 export async function fetchAgentSpend({ exec, machine, agents, claudeDirs = [], codexDirs = [], prices = null }) {

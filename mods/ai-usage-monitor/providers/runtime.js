@@ -1,3 +1,5 @@
+import { cleanProfileEnv, envRef, ENV_REF_PREFIX } from "./accounts.js";
+
 // Shared local/remote command execution helpers for Herdr mods.
 
 /**
@@ -56,31 +58,11 @@ export function parseJsonPayload(stdout, label = "command") {
   }
 }
 
-// Mirrors providers/accounts.js (imported there would be circular).
-const ENV_REF_PREFIX = "@@ai-usage-ref:";
-const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|SESSION|AUTH)/i;
-
-/**
- * Env pairs for the runners. A `{ file | fromEnv | keychain }` reference
- * travels as a marker naming where the value is, and is resolved by the
- * process on the target machine, so a secret never appears in a command
- * line. A secret-looking name with a plain value is dropped.
- */
 function cleanEnvPairs(env) {
-  if (!env || typeof env !== "object") return [];
-  const pairs = [];
-  for (const [k, v] of Object.entries(env)) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      const kinds = ["file", "fromEnv", "keychain"].filter((x) => typeof v[x] === "string" && v[x].trim());
-      if (kinds.length === 1) pairs.push([k, `${ENV_REF_PREFIX}${kinds[0]}:${v[kinds[0]].trim()}`]);
-      continue;
-    }
-    if (v === null || v === undefined || v === "") continue;
-    if (SECRET_NAME.test(k)) continue;
-    pairs.push([k, String(v)]);
-  }
-  return pairs;
+  return Object.entries(cleanProfileEnv(env).env || {}).map(([key, value]) => {
+    const ref = envRef(value);
+    return [key, ref ? `${ENV_REF_PREFIX}${ref.kind}:${ref.target}` : value];
+  });
 }
 
 /**
@@ -118,8 +100,8 @@ export async function runCli(exec, machine, binary, args, timeout = 30000, env =
     `i=0; while [ "$i" -lt "$ENV_COUNT" ]; do ` +
     `  K="$1"; V="$2"; shift 2; ` +
     `  case "$V" in "~") V="$REAL_HOME" ;; "~/"*) V="$REAL_HOME/\${V#~/}" ;; ` +
-    `    "${ENV_REF_PREFIX}file:"*) P="\${V#${ENV_REF_PREFIX}file:}"; case "$P" in "~/"*) P="$REAL_HOME/\${P#~/}" ;; esac; V="$(cat "$P")" ;; ` +
-    `    "${ENV_REF_PREFIX}fromEnv:"*) V="$(printenv "\${V#${ENV_REF_PREFIX}fromEnv:}")" ;; ` +
+    `    "${ENV_REF_PREFIX}file:"*) P="\${V#${ENV_REF_PREFIX}file:}"; case "$P" in "~/"*) P="$REAL_HOME/\${P#~/}" ;; esac; V="$(cat -- "$P")" ;; ` +
+    `    "${ENV_REF_PREFIX}fromEnv:"*) V="$(printenv -- "\${V#${ENV_REF_PREFIX}fromEnv:}")" ;; ` +
     `    "${ENV_REF_PREFIX}keychain:"*) V="$(security find-generic-password -w -s "\${V#${ENV_REF_PREFIX}keychain:}")" ;; ` +
     `  esac; ` +
     `  export "$K=$V"; ` +

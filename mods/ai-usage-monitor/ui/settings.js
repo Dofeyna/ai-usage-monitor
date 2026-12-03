@@ -248,15 +248,6 @@ export function renderAlertsCard(view, t) {
     .child(toggle("Low quota", "alert-low", "alertLowQuota"))
     .child(toggle("Quota reset", "alert-reset", "alertReset", "When a provider you ran low on has quota again."))
     .child(toggle("Provider outages", "alert-incidents", "alertIncidents", "Major incidents on a provider's status page: alerts and the overview banner."))
-    .child(toggle("Agent hit a usage limit", "alert-limit", "alertRateLimit", "Checks the bottom of an agent tab's screen when it stops, for the limit message."))
-    .child(
-      toggle(
-        "Resume agents at reset",
-        "auto-resume",
-        "autoResume",
-        `Types "continue" into a rate-limited agent tab once its limit resets, if it's still waiting. Off: you choose per tab.`,
-      ),
-    )
     .child(toggle("Switch suggestions", "switch-hints", "switchHints", "Suggests another provider with quota left when one runs low."))
     .child(heading("HOW"))
     .child(toggle("Herdr toasts", "toggle-alert-toast", "alertToast"))
@@ -313,11 +304,31 @@ export function renderPrivacyCard(view, t) {
         [
           { id: "off", label: "Off" },
           { id: "local", label: "This computer" },
-          { id: "all", label: "All machines" },
         ],
         prefs.localLogs,
         (id, cx) => view.setLocalLogs(id, cx),
         "Reads conversation logs to count tokens; only counts, model and project folder names are kept.",
+      ),
+    )
+    .children([...new Set([...view.availableMachines(), ...prefs.remoteLogMachines])].map((machine) =>
+      choiceRow(
+        t,
+        `Agent logs on ${machineName(machine)}`,
+        `privacy-logs-${machine}`,
+        onOff,
+        prefs.remoteLogMachines.includes(machine) ? "on" : "off",
+        (id, cx) => view.setRemoteLogs(machine, id === "on", cx),
+      ),
+    ))
+    .child(
+      choiceRow(
+        t,
+        "Inspect agent screens for usage limits",
+        "privacy-agent-screens",
+        onOff,
+        prefs.inspectAgentScreens ? "on" : "off",
+        (id, cx) => view.setAgentScreenInspection(id === "on", cx),
+        "Checks stopped agent terminals, including remote tabs, for limit notices. Resume is enabled per tab.",
       ),
     )
     .child(
@@ -892,8 +903,8 @@ export function renderSettingsView(view, t) {
                 .text_color(t.blocked)
                 .child(
                   `${getProvider(a.provider).shortName} · ${a.label || a.id}: ${a.envRefused.join(", ")} ` +
-                    `is a plain-text secret in ${ACCOUNTS_FILENAME} and is ignored. Move it to a file and use ` +
-                    `{"file": "~/path/to/key"} (or {"fromEnv": "VAR"} / {"keychain": "service"}), then delete the plain value.`,
+                    `is unsupported or requires a credential reference in ${ACCOUNTS_FILENAME}. Move credentials before saving profiles. Use ` +
+                    `{"file": "~/path/to/key"} (or {"fromEnv": "VAR"} / {"keychain": "service"}), Unsupported values are removed when profiles are saved.`,
                 ),
             ),
         )

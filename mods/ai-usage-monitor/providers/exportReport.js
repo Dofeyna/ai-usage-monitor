@@ -3,11 +3,12 @@
 // placeholders (Settings -> Privacy turns real names on). No report holds
 // tokens, keys, emails or message text.
 import { clampFraction, formatDuration, formatPercent } from "../format.js";
+import { runPython } from "./runtime.js";
 
 /** CSV cell, quoted as needed; a leading = + - @ tab or CR is defused so spreadsheets don't run it. */
 export function csvCell(val) {
   let s = val === null || val === undefined ? "" : String(val);
-  if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(\.\d+)?%?$/.test(s)) s = `'${s}`;
+  if (/^(?:[\t\r\n]|\s*[=+\-@])/.test(s) && !/^-?\d+(\.\d+)?%?$/.test(s)) s = `'${s}`;
   if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
 }
@@ -210,24 +211,33 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
   return `${rows.map((r) => r.map(csvCell).join(",")).join("\n")}\n`;
 }
 
-export async function exportReportFile(exec, homeDir, format, content, now = Date.now()) {
+export async function exportReportFile(exec, writeTextFile, homeDir, format, content, now = Date.now()) {
+  if (!homeDir || !homeDir.startsWith("/")) throw new Error("Home directory is unavailable");
   const stamp = new Date(now).toISOString().slice(0, 10);
   const ext = format === "csv" ? "csv" : "json";
-  const baseDir = homeDir ? `${homeDir}/Downloads` : "$HOME/Downloads";
+  const directory = `${homeDir}/Downloads`;
   const filename = `ai-usage-report-${stamp}.${ext}`;
-  const fullPath = `${baseDir}/${filename}`;
+  const setup = await exec("/bin/sh", [
+    "-c", 'umask 077 && mkdir -p "$1" && mktemp -d "$1/.ai-usage-export.XXXXXXXX"', "--", directory,
+  ], { timeout: 5000 });
+  const tempDir = setup.stdout?.trim();
+  const prefix = `${directory}/.ai-usage-export.`;
+  if (setup.code !== 0 || !tempDir?.startsWith(prefix) || !/^[A-Za-z0-9]{8}$/.test(tempDir.slice(prefix.length))) {
+    throw new Error("Could not create a private export directory");
+  }
 
-  await exec(
-    "/bin/sh",
-    [
-      "-lc",
-      // Readable only by you (0600), even if the file already existed.
-      'umask 077 && mkdir -p "$HOME/Downloads" && printf "%s" "$2" > "$HOME/Downloads/$1" && chmod 600 "$HOME/Downloads/$1"',
-      "--",
-      filename,
-      content,
-    ],
-    { timeout: 5000 },
-  );
-  return `~/Downloads/${filename}`;
+  const staging = `${tempDir}/report`;
+  try {
+    await writeTextFile(staging, content, null);
+    const result = await runPython(exec, null, `
+import os, sys
+source, target = sys.argv[1:]
+os.chmod(source, 0o600)
+os.replace(source, target)
+`, [staging, `${directory}/${filename}`], 5000);
+    if (result.code !== 0) throw new Error("Could not publish the report");
+    return `~/Downloads/${filename}`;
+  } finally {
+    await exec("/bin/sh", ["-c", 'rm -f "$1/report"; rmdir "$1"', "--", tempDir], { timeout: 5000 }).catch(() => {});
+  }
 }

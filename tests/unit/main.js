@@ -177,6 +177,7 @@ SUITES.privacy = (assert) => {
   assert(pruned.a.length === 1 && !("b" in pruned), "history: old points and emptied accounts dropped");
 
   assert(csvCell("=HYPERLINK(1)") === "'=HYPERLINK(1)" && csvCell("@cmd") === "'@cmd" && csvCell("+1+1") === "'+1+1", "csv: formulas defused");
+  assert(csvCell("  =1+1") === "'  =1+1", "csv: whitespace-prefixed formulas defused");
   assert(csvCell("-12.5") === "-12.5" && csvCell("42%") === "42%", "csv: plain numbers untouched");
   assert(csvCell('a,"b"') === '"a,""b"""', "csv: quoting kept");
 
@@ -207,15 +208,17 @@ SUITES.credentials = (assert) => {
   assert(c.env.DEEPSEEK_API_KEY.file === "~/.deepseek/work_key" && c.env.MOONSHOT_API_KEY.fromEnv === "MOONSHOT_WORK_KEY" && c.env.ZAI_API_KEY.keychain === "zai-work", "references kept");
   assert(c.env.CLAUDE_CONFIG_DIR === "~/.claude-work" && !("OPENROUTER_API_KEY" in c.env), "settings kept, secret value gone");
 
-  const file = JSON.stringify({ accounts: [{ id: "work", provider: "openrouter", machine: "local", env: { OPENROUTER_API_KEY: "sk-plain-secret", OPENROUTER_REGION: "x" } }] });
+  const file = JSON.stringify({ accounts: [{ id: "work", provider: "openrouter", machine: "local", env: { OPENROUTER_API_KEY: "sk-plain-secret", OPENAI_MONTHLY_BUDGET: "10" } }] });
   const parsed = parseAccountsConfig(file, { includeDisabled: true });
   assert(!JSON.stringify(parsed).includes("sk-plain-secret") && parsed[0].envRefused.join() === "OPENROUTER_API_KEY", "loaded profiles never hold the plain secret");
-  const saved = serializeAccountsConfig(parsed, file);
-  assert(saved.includes("sk-plain-secret"), "saving profiles keeps the person's plain value in the file (no silent deletion)");
+  const saved = serializeAccountsConfig(parsed);
+  assert(!saved.includes("sk-plain-secret"), "saving profiles removes legacy plaintext credentials");
+  assert(!cleanProfileEnv({ PATH: "/custom/bin" }).env, "unsupported profile overrides are refused");
+  assert(!cleanProfileEnv({ DEEPSEEK_API_KEY: { file: "~/.deepseek/work_key" } }, { allowCredentials: false }).env, "wildcard profiles refuse credential references");
 
   const provider = { id: "openrouter", launchCmd: ["openrouter-cli"] };
   const argv = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: { file: "~/.openrouter/work_key" } } });
-  assert(argv && argv[2].includes("cat \"$REAL_HOME/\"'.openrouter/work_key'") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
+  assert(argv && argv[2].includes("cat -- \"$REAL_HOME/\"'.openrouter/work_key'") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
   const argv2 = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: "sk-plain-secret" } });
   assert(!JSON.stringify(argv2).includes("sk-plain-secret"), "launch never exports a plain-text secret");
 };
@@ -241,7 +244,7 @@ SUITES.limits = (assert) => {
   n = parseLimitNotice(screen("■ You've hit your usage limit. Try again in 4 days 2 hours 5 minutes."), now);
   assert(n && n.resetAt === now + ((4 * 24 + 2) * 60 + 5) * 60e3, "Codex: try again in a duration");
   n = parseLimitNotice(screen("Quota exceeded for model gemini-3-pro. Please try again later."), now);
-  assert(n && n.resetAt === null && /Quota exceeded/.test(n.line), "limit with no time: resetAt null, line kept");
+  assert(n && n.resetAt === null && !("line" in n), "limit with no time: resetAt null, terminal text omitted");
   n = parseLimitNotice(screen("Weekly limit reached ∙ resets 15:00"), now);
   assert(n && n.resetAt === at(2026, 11, 2, 15), "24-hour clock");
 
