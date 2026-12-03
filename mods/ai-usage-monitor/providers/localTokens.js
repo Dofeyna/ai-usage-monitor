@@ -67,8 +67,30 @@ def _ver(m, pattern):
 def _long(rates):
     return (rates[0] * 2, rates[1] * 2, rates[2] * 2, rates[3] * 1.5)
 
+# Current list prices from models.dev when the mod passes them in (see priceList.js):
+# { model id: [input, cache_read, cache_write, output, tier_above, tier_rates] }. Exact ids
+# only; anything it doesn't list uses the table above.
+LIVE_PRICES = {}
+
+def _live_rates(m, prompt):
+    if not LIVE_PRICES:
+        return None
+    k = _re.sub(r"\\[[^\\]]*\\]$", "", m.strip())
+    k = k.rsplit("/", 1)[-1]
+    for cand in (k, _re.sub(r"-\\d{8}$", "", k), _re.sub(r"-(minimal|low|medium|high|xhigh|max)$", "", k)):
+        row = LIVE_PRICES.get(cand)
+        if isinstance(row, list) and len(row) >= 4 and all(isinstance(x, (int, float)) for x in row[:4]):
+            tier = row[5] if len(row) > 5 else None
+            if isinstance(tier, list) and len(tier) >= 4 and row[4] and prompt > row[4]:
+                return tuple(float(x) for x in tier[:4])
+            return tuple(float(x) for x in row[:4])
+    return None
+
 def model_rates(model, prompt=0, ts=0.0):
     m = (model or "").lower()
+    live = _live_rates(m, prompt)
+    if live:
+        return live
     for fam, table in CLAUDE_RATES.items():
         if fam not in m:
             continue
@@ -148,6 +170,11 @@ const LOCAL_TOKENS_SCRIPT = `
 import datetime, glob, json, os, sys, time
 
 ${PRICING_PY}
+if len(sys.argv) > 1:
+    try:
+        LIVE_PRICES.update(json.loads(sys.argv[1]).get("prices") or {})
+    except Exception:
+        pass
 now_ts = time.time()
 local_now = datetime.datetime.now()
 today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -412,8 +439,8 @@ print(json.dumps({
 }))
 `;
 
-export async function fetchLocalTokens({ exec, machine }) {
-  const res = await runPython(exec, machine, LOCAL_TOKENS_SCRIPT, [], 12000);
+export async function fetchLocalTokens({ exec, machine, prices = null }) {
+  const res = await runPython(exec, machine, LOCAL_TOKENS_SCRIPT, [JSON.stringify({ prices: prices || {} })], 12000);
   if (res.code !== 0) {
     throw new Error((res.stderr || res.stdout || "").trim() || `local tokens helper exited ${res.code}`);
   }

@@ -15,6 +15,7 @@ import datetime, glob, json, os, re, subprocess, sys, time
 ${PRICING_PY}
 
 req = json.loads(sys.argv[1])
+LIVE_PRICES.update(req.get("prices") or {})
 home = os.path.expanduser("~")
 
 def expand(dirs, default):
@@ -207,12 +208,12 @@ export function spendKind(agent) {
  * `agents`: [{ key, kind, pid, cwd, argv }] for one machine. Resolves
  * { byKey: { key: { tokens, costUsd, model, turns, lastAt, ... } } }.
  */
-export async function fetchAgentSpend({ exec, machine, agents, claudeDirs = [], codexDirs = [] }) {
+export async function fetchAgentSpend({ exec, machine, agents, claudeDirs = [], codexDirs = [], prices = null }) {
   const res = await runPython(
     exec,
     machine,
     AGENT_SPEND_SCRIPT,
-    [JSON.stringify({ agents, claudeDirs, codexDirs })],
+    [JSON.stringify({ agents, claudeDirs, codexDirs, prices: prices || {} })],
     15000,
   );
   if (res.code !== 0) {

@@ -4,6 +4,7 @@ import { v_flex, h_flex, Input } from "gpui-base";
 import { PROVIDERS, getProvider } from "../providers/index.js";
 import { ACCOUNTS_FILENAME } from "../providers/accounts.js";
 import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
+import { PRICE_SOURCES, priceSourceSummary } from "../providers/priceList.js";
 import { USAGE_LAYOUT } from "../layoutSetup.js";
 
 export const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
@@ -678,6 +679,17 @@ export function renderSettingsView(view, t) {
                   }),
                 ),
             ),
+        )
+        .child(
+          choiceRow(
+            t,
+            "API prices",
+            "price-src",
+            PRICE_SOURCES,
+            prefs.priceSource,
+            (id, cx) => view.setPriceSource(id, cx),
+            priceSourceSummary(prefs.priceSource, view.readPriceCache()),
+          ),
         )
     )
     .child(

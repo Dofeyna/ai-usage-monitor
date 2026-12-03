@@ -41,6 +41,7 @@ import {
 import { fetchProviderIncidents } from "./providers/statusPage.js";
 import { detectProviders, planDetection } from "./providers/detect.js";
 import { fetchAgentSpend, spendKind } from "./providers/agentSpend.js";
+import { fetchPriceList, PRICE_REFRESH_MS, PRICE_RETRY_MS } from "./providers/priceList.js";
 import {
   buildJsonReport,
   buildCsvReport,
@@ -109,6 +110,8 @@ const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
 const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
 const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
 const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
+// models.dev list prices: { fetchedAt, checkedAt, etag, count, prices, error }
+const SHARED_PRICES_KEY = "ai-usage-monitor.prices.v1";
 
 const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
@@ -526,6 +529,7 @@ export default class AIUsageMonitor extends View {
     this.loadingTokens = {};
     this.loadingLocalLlm = {};
     this.loadingIncidents = false;
+    this.loadingPrices = false;
     this.lastPollAt = {};
     this.lastHealthPollAt = {};
     this.lastTokensPollAt = {};
@@ -669,7 +673,7 @@ export default class AIUsageMonitor extends View {
     this.loadingTokens.local = true;
     this.lastTokensPollAt.local = Date.now();
     try {
-      this.writeTokens(null, await fetchLocalTokens({ exec, machine: null }));
+      this.writeTokens(null, await fetchLocalTokens({ exec, machine: null, prices: this.livePrices() }));
       await this.refreshAgentSpend(cx);
     } catch {
       // Optional local stats; the timer tries again.
@@ -918,6 +922,7 @@ export default class AIUsageMonitor extends View {
       barDensity,
       barWindow,
       localLlmBaseline,
+      priceSource: raw.priceSource === "builtin" ? "builtin" : "live",
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
       alertToast: raw.alertToast !== false,
@@ -1698,6 +1703,7 @@ export default class AIUsageMonitor extends View {
             agents: req,
             claudeDirs: dirsFor("claude"),
             codexDirs: dirsFor("codex"),
+            prices: this.livePrices(),
           });
           for (const r of req) {
             if (byKey[r.key]) next[r.key] = { ...byKey[r.key], machine, at: Date.now() };
@@ -2233,6 +2239,7 @@ export default class AIUsageMonitor extends View {
       this.refreshLocalLlm(cx, force, m);
     }
     this.refreshIncidents(cx, force);
+    this.refreshPrices(cx);
   }
 
   refreshProvider(id, cx, force = true, machinesList = this.targetMachines()) {
@@ -2360,7 +2367,7 @@ export default class AIUsageMonitor extends View {
     this.lastTokensPollAt[mKey] = now;
     cx.spawn(async (cx) => {
       try {
-        const data = await fetchLocalTokens({ exec, machine });
+        const data = await fetchLocalTokens({ exec, machine, prices: this.livePrices() });
         this.writeTokens(machine, data);
       } catch {
         // Optional local stats; stay quiet on failure.
@@ -2390,6 +2397,62 @@ export default class AIUsageMonitor extends View {
         // Optional local LLM stats; stay quiet on failure.
       } finally {
         this.loadingLocalLlm[mKey] = false;
+        cx.notify();
+      }
+    });
+  }
+
+  readPriceCache() {
+    return readSharedObject(SHARED_PRICES_KEY, {});
+  }
+
+  /** models.dev prices for the log readers, or null for the built-in table. */
+  livePrices() {
+    if (this.checkFixtures || this.readPrefs().priceSource !== "live") return null;
+    const cache = this.readPriceCache();
+    return cache.prices && cache.count > 0 ? cache.prices : null;
+  }
+
+  /** Recount costs after the price source or list changes. */
+  repriceLocalStats(cx) {
+    for (const m of this.targetMachines()) this.refreshLocalTokens(cx, true, m);
+    cx.spawn(async (cx) => this.refreshAgentSpend(cx));
+  }
+
+  setPriceSource(id, cx) {
+    if (this.readPrefs().priceSource === id) {
+      if (id === "live") this.refreshPrices(cx, true);
+      return;
+    }
+    this.updatePrefs({ priceSource: id });
+    if (id === "live") this.refreshPrices(cx, true);
+    this.repriceLocalStats(cx);
+    cx.notify();
+  }
+
+  /** Downloads the models.dev price list at most once a day (every few hours after a failure). */
+  refreshPrices(cx, force = false) {
+    if (this.checkFixtures || this.loadingPrices || this.readPrefs().priceSource !== "live") return;
+    const cache = this.readPriceCache();
+    const now = Date.now();
+    const due = cache.error ? (cache.checkedAt || 0) + PRICE_RETRY_MS : (cache.fetchedAt || 0) + PRICE_REFRESH_MS;
+    if (!force && now < due) return;
+    if (!this.claimCommand("price-list", 60 * 1000)) return; // one copy fetches
+    this.loadingPrices = true;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await fetchPriceList({ exec, etag: cache.prices ? cache.etag || "" : "" });
+        const at = Date.now();
+        if (res.notModified) {
+          setShared(SHARED_PRICES_KEY, { ...cache, fetchedAt: at, checkedAt: at, error: null });
+        } else {
+          setShared(SHARED_PRICES_KEY, { fetchedAt: at, checkedAt: at, etag: res.etag, count: res.count, prices: res.prices, error: null });
+          if (JSON.stringify(res.prices) !== JSON.stringify(cache.prices || null)) this.repriceLocalStats(cx);
+        }
+      } catch (e) {
+        setShared(SHARED_PRICES_KEY, { ...cache, checkedAt: Date.now(), error: String(e?.message || e).slice(0, 200) });
+      } finally {
+        this.loadingPrices = false;
         cx.notify();
       }
     });

@@ -79,6 +79,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 **Network requests**
 - Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider, over HTTPS to that provider's listed hosts only; redirects are refused (so a key is never forwarded to another host), and Kimi / Z.ai / MiniMax use one region you choose (`*_REGION`, default global) with no fallback to the other. Profile keys are references (`{"file"}`, `{"fromEnv"}`, `{"keychain"}`) resolved on the machine that uses them, never passed in a command line.
 - Public status pages (no credentials sent): `status.anthropic.com`, `status.openai.com`, `www.githubstatus.com`, `status.cursor.com`.
+- Current API prices (no credentials sent; at most once a day, from this computer; off with **API prices → Built-in**): `models.dev/api.json`.
 - Local model servers: Ollama `127.0.0.1:11434` and LM Studio `127.0.0.1:1234`, or `OLLAMA_HOST` / `LMSTUDIO_HOST`.
 
 **Files it writes**
@@ -111,7 +112,7 @@ Account emails are never shown unless you turn on **Settings → Privacy → Sho
 - **All** overview: every live account with progress, reset timers, burn ETAs, `N running` agent badges, and switch suggestions with one-click **Launch**.
 - **Agent tabs:** every agent tab with its status, and (with token stats on) the tokens, API-equivalent cost, model and turns of its current session, sub-agents included. Click a row to go to that tab. Provider tabs show just their own agents.
 - Provider tabs with per-window bars, pace markers, and a 24-hour quota timeline with today's burn.
-- **Local tokens & ROI** (opt-in; Claude Code, Codex, Antigravity logs, updated about 10 seconds after an agent writes): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, this repo's cost, top models and repos, and ROI against a `$20` / `$100` / `$200` plan.
+- **Local tokens & ROI** (opt-in; Claude Code, Codex, Antigravity logs, updated about 10 seconds after an agent writes): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, this repo's cost, top models and repos, and ROI against a `$20` / `$100` / `$200` plan. Costs use current list prices from [models.dev](https://models.dev), updated daily, with a built-in table for models it doesn't list (or for everything, with **Settings → API prices → Built-in**).
 - **Local LLM savings** (Ollama, LM Studio, OpenCode, local models in Claude Code / Codex): tokens per local model and what they'd have cost on Opus, Sonnet, GPT or Gemini at current API prices.
 - **JSON / CSV export** to `~/Downloads` and a plain-text **Copy** summary.
 

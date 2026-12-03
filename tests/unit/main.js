@@ -7,6 +7,8 @@ import * as L from "./layoutSetup.js";
 import { planDetection, providersFromAgents, DETECT_SIGNALS } from "./providers/detect.js";
 import { PROVIDERS } from "./providers/index.js";
 import { spendKind } from "./providers/agentSpend.js";
+import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
+import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
 import { formatEntryTitle, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken } from "./format.js";
@@ -16,6 +18,18 @@ const CANARY = "__CANARY__" === "1";
 const MAIN = JSON.stringify({"id": "root", "type": "row", "titlebar": "none", "traffic_lights": [12, 16], "background": "canvas", "terminal_padding": [14, 12], "divider": {"width": 1, "color": "border"}, "children": [{"id": "sidebar", "type": "column", "size": {"px": 268}, "min": 44, "max": 480, "background": "chrome", "resizable": false, "children": [{"id": "brand", "type": "block", "size": {"px": 46}, "window_drag": true, "content": {"mod": "workspace-chrome"}}, {"id": "sidebar-lists", "type": "column", "children": [{"id": "spaces", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "spaces"}}, {"id": "agents", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "agents"}}]}, {"id": "sidebar-footer", "type": "block", "size": {"px": 69}, "content": {"mod": "workspace-chrome", "props": {"footer": true}}}]}, {"id": "work", "type": "column", "resizable": false, "children": [{"id": "tabs", "type": "block", "size": {"px": 42}, "window_drag": true, "content": {"mod": "tabs"}}, {"id": "work-body", "type": "row", "padding": 8, "gap": 8, "children": [{"id": "main", "type": "block", "content": {"tab": "active", "pane": {"gap": 8, "radius": 10, "background": "background", "lone": true, "border": {"width": 1, "color": "border"}, "focus": {"width": 1, "color": "accent"}, "header": {"content": {"mod": "pane"}, "height": 30, "position": "top", "reveal": "always"}}}}, {"id": "panel", "type": "column", "hidden": true, "size": {"px": 368}, "min": 280, "max": 900, "children": [{"id": "panel-body", "type": "stack", "active": "files", "children": [{"id": "files", "type": "block", "content": {"mod": "files"}}, {"id": "changes", "type": "block", "content": {"mod": "changes"}}]}]}]}, {"id": "status", "type": "block", "size": {"px": 28}, "content": {"mod": "workspace-status"}}]}]});
 
 const SUITES = {
+  prices(assert) {
+    const now = Date.UTC(2026, 11, 3, 12);
+    assert(PRICE_LIST_URL.startsWith("https://models.dev/"), "price list is fetched over HTTPS from models.dev");
+    assert(/^Built-in table/.test(priceSourceSummary("builtin", { count: 90, prices: {} }, now)), "built-in source ignores a cached list");
+    const live = priceSourceSummary("live", { count: 90, prices: { a: [1, 1, 1, 1] }, fetchedAt: now - 3 * 3600e3 }, now);
+    assert(live.includes("90") && live.includes("3h ago"), "live source shows model count and age");
+    const failed = priceSourceSummary("live", { count: 90, prices: { a: [1, 1, 1, 1] }, fetchedAt: now - 30 * 3600e3, checkedAt: now - 600e3, error: "timeout" }, now);
+    assert(failed.includes("keeping this copy"), "a failed update keeps the last list");
+    assert(/Couldn't reach/.test(priceSourceSummary("live", { error: "x", checkedAt: now }, now)), "no list yet: says built-in is used");
+    assert(autoMatchCloudBenchmark("llama3.1:8b").id === "mini" && autoMatchCloudBenchmark("gemma3").id === "mini", "7-9B models compare against Mini");
+    assert(autoMatchCloudBenchmark("qwen2.5-coder:32b").id === "sonnet", "coder models compare against Sonnet");
+  },
   layout(assert) {
       const p1 = L.planUsageLayout(null, MAIN, "main");
       assert(p1.ok && p1.created && p1.changed, "first run creates main-usage");
