@@ -73,15 +73,16 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - **API keys** from environment variables or key files: `OPENROUTER_API_KEY` (`~/.openrouter/api_key`), `DEEPSEEK_API_KEY` (`~/.deepseek/api_key`), `MOONSHOT_API_KEY` / `KIMI_API_KEY` (`~/.moonshot/api_key`), `ZAI_API_KEY` / `ZHIPU_API_KEY` (`~/.zai/api_key`), `MINIMAX_API_KEY` (`~/.minimax/api_key`), `AI_GATEWAY_API_KEY` (`~/.vercel-ai/api_key`), `OPENAI_ADMIN_KEY` (`~/.openai/admin_key`).
 
 **Local logs it reads (for token and cost stats, off until you turn them on)**
-- Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, Gemini CLI `~/.gemini/tmp/*/chats/session-*.json`, Pi `~/.pi/agent/sessions/**/*.jsonl`, OpenCode `~/.local/share/opencode/storage/message/`, LM Studio `conversations/` and `server-logs/`, and Ollama `~/.ollama/logs/server*.log`.
+- Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, Gemini CLI `~/.gemini/tmp/*/chats/session-*.json`, Pi `~/.pi/agent/sessions/**/*.jsonl`, OpenCode `~/.local/share/opencode/storage/message/`, OMP `~/.omp/agent/sessions/**/*.jsonl`, Hermes `~/.hermes/{sessions,logs}/**/*.jsonl`, Aider `~/.aider.analytics.jsonl` / `~/.aider/analytics.jsonl`, Kiro `~/.kiro/sessions/**/*.{json,jsonl}`, LM Studio `conversations/` and `server-logs/`, and Ollama `~/.ollama/logs/server*.log`.
 - These files contain your conversations. They are parsed on the machine they're on, and only token counts, model names, timestamps and project folder names are kept. Message text is never stored, shown, exported or sent anywhere.
-- Per-tab spend reads only the session log of each open Claude Code, Codex, or Antigravity tab: Claude's `~/.claude/sessions/<pid>.json` names the session, Codex's is matched by folder and start time, and Antigravity's by session ID or start time. Same rules: numbers and model names only (tokens, context fill, prompt cache timestamp).
+- Per-tab spend reads only the session log of each open Claude Code, Codex, or Antigravity tab: Claude's `~/.claude/sessions/<pid>.json` names the session, Codex's is matched by folder and start time, and Antigravity's by session ID or start time, plus `ps -o rss=` for process memory footprint. Same rules: numbers and model names only (tokens, context fill, prompt cache timestamp, RSS MB).
 - Log scanning is off by default. Enable it for this computer or individually for named remote machines in **Settings → Privacy**. A previous **All machines** selection now enables this computer only. Disabling access drops cached statistics for that machine and discards pending results.
 
 **Network requests**
 - Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `opencode.ai/inference/go/v1/usage` (`zen/go/v1/usage` & `console/api/billing/status`), `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider, over HTTPS to that provider's listed hosts only; redirects are refused (so a key is never forwarded to another host), and Kimi / Z.ai / MiniMax use one region you choose (`*_REGION`, default global) with no fallback to the other. Profile keys are references (`{"file"}`, `{"fromEnv"}`, `{"keychain"}`) resolved on the machine that uses them, never passed in a command line. If an explicit credential reference cannot be resolved, the refresh or launch stops.
 - Public status pages (no credentials sent): `status.anthropic.com`, `status.openai.com`, `www.githubstatus.com`, `status.cursor.com`.
 - Current API prices (no credentials sent; at most once a day, from this computer; off with **API prices → Built-in**): `models.dev/api.json`.
+- Optional webhook alerts (off by default): only when you enable **Settings → Alerts → Webhook alerts** and configure a `"webhook"` entry in `~/.config/herdr-app/ai-usage-accounts.json`. Enforces HTTPS-only, refuses redirects, supports secret URL references (`file`/`fromEnv`/`keychain`), and scrubs emails, IPs and home paths from alert payloads.
 - Local model servers: Ollama `127.0.0.1:11434` and LM Studio `127.0.0.1:1234`, or `OLLAMA_HOST` / `LMSTUDIO_HOST`.
 
 **Files it writes**
@@ -97,12 +98,13 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
 **Bottom bar & hover card**
 - Auto-sizing pills beside Herdr's status bar; hides itself on spaces with no detected providers.
+- Optional **focused-tab context & cache pill** (`Ctx 78% · 3m`) right in the bottom bar when your active terminal is an agent session.
 - Density `Minimal` / `Compact` / `Detailed` and window lane `Lowest` / `5h` / `7d`.
 - Hover card: every account with 5h/7d windows, plan, credits, running agents, incident and backoff badges, burn pace, reset countdowns, and host health (`CPU · RAM · Disk · Swap · Tailscale`; the IP only with names shown).
 
 **Alerts** (every one can be turned off in **Settings → Alerts & notifications**)
-- **What:** running low (`10%` / `20%` / `30%`, or `Off`), quota reset, provider outages, an agent hitting a usage limit, and switch suggestions, each with its own switch.
-- **How:** Herdr toasts, system notifications (macOS Notification Center / Linux `notify-send`), sound, and the Dock badge, each with its own switch.
+- **What:** running low (`10%` / `20%` / `30%`, or `Off`), quota reset, provider outages, daily and single-tab API-equivalent spend caps (runaway loop guard), an agent hitting a usage limit, and switch suggestions, each with its own switch.
+- **How:** Herdr toasts, system notifications (macOS Notification Center / Linux `notify-send`), sound, Dock badge, optional Herdr **window title quota** indicator, and opt-in **HTTPS webhooks** (ntfy, Slack, Discord, generic JSON), each with its own switch.
 - A low alert's click starts your healthiest other account; a reset alert's click starts the account that's back.
 - **Switch suggestions** can be dismissed until that quota resets; a low account's card keeps a **Switch to …** button either way.
 - **Forecast:** `· out ~40m` in the bar and `Empty in ~40m, resets in 2h` on cards when every account of a provider will run dry before its reset.
@@ -113,10 +115,10 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
 **Side panel & window**
 - **All** overview: every live account with progress, reset timers, burn ETAs, `N running` agent badges, and switch suggestions with one-click **Launch**.
-- **Agent tabs:** every agent tab with its status, and (with token stats on) its tokens, API-equivalent cost, model, turns, context window fill % (plus `/compact` when Claude is ≥ 75% full), and Claude prompt cache warmth timer. Click a row to go to that tab, or switch a rate-limited tab straight to a healthy account. Provider tabs show just their own agents.
+- **Agent tabs:** every agent tab with its status, and (with token stats on) its tokens, API-equivalent cost, model, turns, RAM footprint (highlighting heavy idle sessions), context window fill % (plus `/compact` when Claude is ≥ 75% full), and Claude prompt cache warmth timer. Click a row to go to that tab, or switch a rate-limited tab straight to a healthy account. Provider tabs show just their own agents.
 - **Compact sidebar mode (`props: { mode: "sidebar" }`):** embed a compact vertical quota summary directly in a Herdr left sidebar under **Agents**, with mini progress bars, reset/depletion labels, and high-context warnings.
 - Provider tabs with per-window bars, pace markers, weekly daily-allowance targets (`~18%/day left`), and a 24-hour quota timeline with today's burn.
-- **Local tokens & ROI** (opt-in; Claude Code, Codex, Antigravity logs, updated about 10 seconds after an agent writes): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, this repo's cost, top models and repos, and ROI against a `$20` / `$100` / `$200` plan. Costs use current list prices from [models.dev](https://models.dev), updated daily, with a built-in table for models it doesn't list (or for everything, with **Settings → API prices → Built-in**).
+- **Local tokens & ROI** (opt-in; Claude Code, Codex, Antigravity, Gemini CLI, Pi, OpenCode, OMP, Hermes, Aider, and Kiro logs): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, a **28-day activity heatmap & daily spend bars**, this repo's cost, top models and repos, ROI against a `$20` / `$100` / `$200` plan, and a one-click privacy-safe **Weekly Wrapped** summary. Costs use current list prices from [models.dev](https://models.dev), updated daily, with a built-in table for models it doesn't list (or for everything, with **Settings → API prices → Built-in**) plus optional custom `"prices"` overrides in `ai-usage-accounts.json`.
 - **Local LLM savings** (Ollama, LM Studio, OpenCode, local models in Claude Code / Codex): tokens per local model and what they'd have cost on Opus, Sonnet, GPT or Gemini at current API prices.
 - **JSON / CSV export** to `~/Downloads` and a plain-text **Copy** summary.
 
@@ -166,6 +168,7 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
   Before saving profiles, move legacy plaintext credentials to a secure store and update their references. Saving profiles removes plaintext credentials and unsupported overrides from the configuration. Rotate any key that may have been exposed.
 - **Regions:** Kimi, Z.ai and MiniMax use their global endpoint unless you set `MOONSHOT_REGION`, `ZAI_REGION` or `MINIMAX_REGION` to `cn`. A key is only ever sent to the one region you chose.
+- **Custom prices & webhooks (optional):** Top-level `"prices"` overrides USD per 1M tokens (`[input, cacheRead, cacheWrite, output]` or `{ input, cacheRead, cacheWrite, output }`) on top of `models.dev` / built-in pricing. Top-level `"webhook"` configures opt-in HTTPS alerts (`"format": "auto" | "ntfy" | "slack" | "discord" | "json"`, `"url"` as an `https://` string or `{ "file" | "fromEnv" | "keychain": "..." }` reference). Saving profiles in Settings preserves both blocks.
 
 ## Install from a clone (optional)
 
@@ -213,7 +216,7 @@ ai-usage-monitor/
 │       ├── icons/                   # Tinted SVG icons
 │       ├── ui/                      # Modular GPUI views: components, bar, sidebar, overview, providerView, settings, agents
 │       └── providers/               # 16 provider fetchers + accounts, detect, machineHealth, localTokens,
-│                                    # localLlmSavings, statusPage, exportReport, runtime
+│                                    # localLlmSavings, statusPage, exportReport, webhook, runtime
 ├── tests/unit/                      # Unit tests (run by scripts/check.sh)
 └── scripts/
     ├── install.sh                   # Symlinks mod, configures keybind, bottom bar & cross-tab panel

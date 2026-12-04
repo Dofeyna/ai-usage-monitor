@@ -36,6 +36,14 @@ def proc_start(pid):
     except Exception:
         return 0.0
 
+def proc_rss_mb(pid):
+    try:
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
+        kb = int(out.split()[0]) if out else 0
+        return round(kb / 1024.0, 1) if kb > 0 else 0.0
+    except Exception:
+        return 0.0
+
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 def proc_cwd(pid):
@@ -257,9 +265,14 @@ def agy_usage(path):
     return b
 
 agents = req.get("agents") or []
+rss_by_key = {}
 for a in agents:
     pid = a.get("pid")
     a["started"] = proc_start(pid) if pid else 0.0
+    if pid:
+        mb = proc_rss_mb(pid)
+        if mb > 0:
+            rss_by_key[a["key"]] = mb
     if a.get("kind") in ("codex", "antigravity") and pid:
         if a.get("kind") == "codex" and not a.get("cwd"):
             a["cwd"] = proc_cwd(pid) or None
@@ -352,7 +365,16 @@ for key, b in result.items():
         "contextWindow": b["contextWindow"] or 0,
         "cacheTtlMs": b["cacheTtlMs"] or 0,
         "cacheAt": int(b["cacheAt"] * 1000) if b["cacheAt"] else None,
+        "rssMb": rss_by_key.get(key) or 0,
     }
+for key, mb in rss_by_key.items():
+    if key not in out and mb > 0:
+        out[key] = {
+            "tokens": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0,
+            "costUsd": 0.0, "turns": 0, "model": None, "lastAt": None,
+            "contextTokens": 0, "contextWindow": 0, "cacheTtlMs": 0, "cacheAt": None,
+            "rssMb": mb,
+        }
 print(json.dumps({"ok": True, "byKey": out}))
 `;
 

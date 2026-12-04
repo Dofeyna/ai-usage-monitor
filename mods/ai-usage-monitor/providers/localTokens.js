@@ -177,10 +177,12 @@ if len(sys.argv) > 1:
         pass
 now_ts = time.time()
 local_now = datetime.datetime.now()
-today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+today_dt = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+today_start = today_dt.timestamp()
 week_start = now_ts - 7 * 86400
 month_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
-earliest_cutoff = min(week_start, month_start)
+day30_start = (today_dt - datetime.timedelta(days=29)).timestamp()
+earliest_cutoff = min(week_start, month_start, day30_start)
 
 def new_bucket():
     return {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "costUsd": 0.0, "turns": 0}
@@ -200,7 +202,13 @@ providers_out = {
     "gemini": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
     "pi": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
     "opencode": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "omp": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "hermes": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "aider": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "kiro": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
 }
+daily_keys = [(today_dt - datetime.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(29, -1, -1)]
+daily_map = {k: {"date": k, "costUsd": 0.0, "tokens": 0, "turns": 0} for k in daily_keys}
 projects = {}
 models_week = {}
 
@@ -229,6 +237,13 @@ def record_turn(prov_id, ts, model, inp, cr, cw, out, proj):
     if str(model or "").startswith("<"):
         return
     cost = calc_cost(model, inp, cr, cw, out, ts)
+    if ts >= day30_start:
+        dkey = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        drec = daily_map.get(dkey)
+        if drec is not None:
+            drec["costUsd"] += cost
+            drec["tokens"] += tok
+            drec["turns"] += 1
     if ts >= month_start:
         add_to(providers_out[prov_id]["month"], inp, cr, cw, out, cost)
     if ts >= week_start:
@@ -482,6 +497,166 @@ if os.path.isdir(opencode_msgs):
         if inp + cr + cw + out > 0:
             record_turn("opencode", ts, model, inp, cr, cw, out, proj)
 
+# 7. OMP (Oh-My-Pi) local JSONL logs (~/.omp/agent/sessions/**/*.jsonl)
+omp_sessions = os.path.join(home, ".omp", "agent", "sessions")
+if os.path.isdir(omp_sessions):
+    for path in glob.glob(os.path.join(omp_sessions, "**", "*.jsonl"), recursive=True):
+        try:
+            if os.path.getmtime(path) < earliest_cutoff - 3600:
+                continue
+            proj = clean_project("", os.path.basename(os.path.dirname(path)))
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if '"usage"' not in line and '"cwd"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if d.get("type") == "session" and d.get("cwd"):
+                        proj = clean_project(str(d["cwd"]), "omp")
+                        continue
+                    msg = d.get("message") if isinstance(d.get("message"), dict) else None
+                    if not msg or msg.get("role") != "assistant":
+                        continue
+                    u = msg.get("usage")
+                    if not isinstance(u, dict):
+                        continue
+                    ts = parse_ts(d.get("timestamp") or msg.get("timestamp"))
+                    if ts < earliest_cutoff:
+                        continue
+                    model = msg.get("model") or "omp"
+                    inp = int(u.get("input") or u.get("input_tokens") or 0)
+                    cr = int(u.get("cacheRead") or u.get("cache_read_input_tokens") or 0)
+                    cw = int(u.get("cacheWrite") or u.get("cache_creation_input_tokens") or 0)
+                    out = int(u.get("output") or u.get("output_tokens") or 0)
+                    if inp + cr + cw + out > 0:
+                        record_turn("omp", ts, model, inp, cr, cw, out, proj)
+        except OSError:
+            continue
+
+# 8. Hermes local JSONL session/usage logs (~/.hermes/sessions/**/*.jsonl, ~/.hermes/logs/**/*.jsonl)
+for h_sub in ("sessions", "logs"):
+    h_dir = os.path.join(home, ".hermes", h_sub)
+    if not os.path.isdir(h_dir):
+        continue
+    for path in glob.glob(os.path.join(h_dir, "**", "*.jsonl"), recursive=True):
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime < earliest_cutoff - 3600:
+                continue
+            proj = clean_project("", os.path.basename(os.path.dirname(path)))
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "tokens" not in line and '"usage"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(d, dict):
+                        continue
+                    if d.get("cwd"):
+                        proj = clean_project(str(d["cwd"]), "hermes")
+                    u = d.get("usage")
+                    if not isinstance(u, dict) and isinstance(d.get("message"), dict):
+                        u = d["message"].get("usage")
+                    if not isinstance(u, dict):
+                        continue
+                    ts = parse_ts(d.get("timestamp") or d.get("created_at") or d.get("ts")) or mtime
+                    if ts < earliest_cutoff:
+                        continue
+                    model = d.get("model") or (d.get("message") or {}).get("model") or "hermes"
+                    cr = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cacheRead") or 0)
+                    cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                    raw_in = int(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input") or 0)
+                    inp = max(0, raw_in - cr) if u.get("prompt_tokens") and cr else raw_in
+                    out = int(u.get("output_tokens") or u.get("completion_tokens") or u.get("output") or 0)
+                    if inp + cr + cw + out > 0:
+                        record_turn("hermes", ts, model, inp, cr, cw, out, proj)
+        except OSError:
+            continue
+
+# 9. Aider local analytics JSONL (~/.aider.analytics.jsonl or ~/.aider/analytics.jsonl)
+for a_path in (os.path.join(home, ".aider.analytics.jsonl"), os.path.join(home, ".aider", "analytics.jsonl")):
+    if not os.path.isfile(a_path):
+        continue
+    try:
+        if os.path.getmtime(a_path) < earliest_cutoff - 3600:
+            continue
+        with open(a_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if "tokens" not in line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                props = d.get("properties") if isinstance(d.get("properties"), dict) else d
+                if not isinstance(props, dict):
+                    continue
+                ts = parse_ts(d.get("time") or d.get("timestamp"))
+                if ts < earliest_cutoff:
+                    continue
+                model = str(props.get("main_model") or props.get("model") or "aider")
+                inp = int(props.get("prompt_tokens") or props.get("input_tokens") or 0)
+                cr = int(props.get("cache_read_tokens") or 0)
+                cw = int(props.get("cache_write_tokens") or 0)
+                out = int(props.get("completion_tokens") or props.get("output_tokens") or 0)
+                if inp + cr + cw + out > 0:
+                    record_turn("aider", ts, model, inp, cr, cw, out, "aider")
+    except OSError:
+        continue
+
+# 10. Kiro local session JSON/JSONL logs (~/.kiro/sessions/**/*.{json,jsonl})
+kiro_sessions = os.path.join(home, ".kiro", "sessions")
+if os.path.isdir(kiro_sessions):
+    for pattern in ("*.json", "*.jsonl"):
+        for path in glob.glob(os.path.join(kiro_sessions, "**", pattern), recursive=True):
+            try:
+                mtime = os.path.getmtime(path)
+                if mtime < earliest_cutoff - 3600:
+                    continue
+                proj = clean_project("", os.path.basename(os.path.dirname(path)))
+                if pattern == "*.json":
+                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        proj = clean_project(data.get("cwd") or data.get("workspace"), "kiro")
+                        items = data.get("messages") or data.get("turns") or [data]
+                    elif isinstance(data, list):
+                        items = data
+                    else:
+                        items = []
+                else:
+                    items = []
+                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                        for line in f:
+                            if "token" not in line and '"usage"' not in line:
+                                continue
+                            try:
+                                items.append(json.loads(line))
+                            except Exception:
+                                continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    u = item.get("usage") or item.get("tokens")
+                    if not isinstance(u, dict):
+                        continue
+                    ts = parse_ts(item.get("timestamp") or item.get("createdAt")) or mtime
+                    if ts < earliest_cutoff:
+                        continue
+                    model = str(item.get("model") or "kiro")
+                    inp = int(u.get("input_tokens") or u.get("input") or u.get("prompt_tokens") or 0)
+                    cr = int(u.get("cache_read_input_tokens") or u.get("cached") or u.get("cacheRead") or 0)
+                    cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                    out = int(u.get("output_tokens") or u.get("output") or u.get("completion_tokens") or 0)
+                    if inp + cr + cw + out > 0:
+                        record_turn("kiro", ts, model, inp, cr, cw, out, proj)
+            except Exception:
+                continue
+
 def finalize_bucket(b):
     total_tok = b["input"] + b["cacheRead"] + b["cacheWrite"] + b["output"]
     in_total = b["input"] + b["cacheRead"] + b["cacheWrite"]
@@ -532,6 +707,16 @@ top_models = sorted(models_week.values(), key=lambda x: x["costUsd"], reverse=Tr
 for tm in top_models:
     tm["costUsd"] = round(tm["costUsd"], 2)
 
+daily_out = [
+    {
+        "date": daily_map[k]["date"],
+        "costUsd": round(daily_map[k]["costUsd"], 2),
+        "tokens": daily_map[k]["tokens"],
+        "turns": daily_map[k]["turns"],
+    }
+    for k in daily_keys
+]
+
 print(json.dumps({
     "ok": True,
     "today": finalize_bucket(total_today),
@@ -541,6 +726,7 @@ print(json.dumps({
     "topProjects": clean_projects,
     "byProject": by_project,
     "topModels": top_models,
+    "daily": daily_out,
 }))
 `;
 
@@ -560,5 +746,6 @@ export async function fetchLocalTokens({ exec, machine, prices = null }) {
     topProjects: Array.isArray(payload.topProjects) ? payload.topProjects : [],
     byProject: payload.byProject || {},
     topModels: Array.isArray(payload.topModels) ? payload.topModels : [],
+    daily: Array.isArray(payload.daily) ? payload.daily : [],
   };
 }

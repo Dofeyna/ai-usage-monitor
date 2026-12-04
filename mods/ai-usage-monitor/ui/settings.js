@@ -5,6 +5,7 @@ import { PROVIDERS, getProvider } from "../providers/index.js";
 import { ACCOUNTS_FILENAME } from "../providers/accounts.js";
 import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
 import { PRICE_SOURCES, priceSourceSummary } from "../providers/priceList.js";
+import { describeWebhookTarget } from "../providers/webhook.js";
 import { USAGE_LAYOUT } from "../layoutSetup.js";
 import { machineName, redactText } from "../format.js";
 
@@ -18,6 +19,8 @@ export const BAR_WINDOWS = [
   { id: "weekly", label: "7d" },
 ];
 export const MONTHLY_BUDGET_PRESETS = [0, 20, 100, 200];
+export const DAILY_SPEND_ALERT_PRESETS = [0, 10, 25, 50, 100];
+export const SESSION_SPEND_ALERT_PRESETS = [0, 5, 10, 25, 50];
 
 /** Providers by name, for the show/hide lists. */
 function providersByName() {
@@ -220,6 +223,7 @@ export function renderAlertsCard(view, t) {
       hint,
     );
   const heading = (text) => div().pt(2).text_size(10.5).font_medium().text_color(t.dim).child(text);
+  const webhookTarget = describeWebhookTarget(view.readWebhookConfig());
   return v_flex()
     .id("alerts-card")
     .p(12)
@@ -249,6 +253,34 @@ export function renderAlertsCard(view, t) {
     .child(toggle("Quota reset", "alert-reset", "alertReset", "When a provider you ran low on has quota again."))
     .child(toggle("Provider outages", "alert-incidents", "alertIncidents", "Major incidents on a provider's status page: alerts and the overview banner."))
     .child(toggle("Switch suggestions", "switch-hints", "switchHints", "Suggests another provider with quota left when one runs low."))
+    .child(
+      choiceRow(
+        t,
+        "Daily spend alert",
+        "spend-daily",
+        DAILY_SPEND_ALERT_PRESETS.map((val) => ({ id: String(val), label: val === 0 ? "Off" : `$${val}` })),
+        String(prefs.dailySpendAlertUsd),
+        (id, cx) => {
+          view.updatePrefs({ dailySpendAlertUsd: Number(id) });
+          cx.notify();
+        },
+        "Alerts once per day when API-equivalent spend from local logs crosses this cap.",
+      ),
+    )
+    .child(
+      choiceRow(
+        t,
+        "Single-tab spend alert",
+        "spend-session",
+        SESSION_SPEND_ALERT_PRESETS.map((val) => ({ id: String(val), label: val === 0 ? "Off" : `$${val}` })),
+        String(prefs.sessionSpendAlertUsd),
+        (id, cx) => {
+          view.updatePrefs({ sessionSpendAlertUsd: Number(id) });
+          cx.notify();
+        },
+        "Catches runaway agent loops when one tab's session spend crosses this cap.",
+      ),
+    )
     .child(heading("HOW"))
     .child(toggle("Herdr toasts", "toggle-alert-toast", "alertToast"))
     .child(toggle("System notifications", "toggle-alert-system", "alertSystem", "macOS Notification Center or Linux notify-send, on this computer."))
@@ -265,6 +297,53 @@ export function renderAlertsCard(view, t) {
           view.syncBadge();
           cx.notify();
         },
+      ),
+    )
+    .child(
+      choiceRow(
+        t,
+        "Window title quota",
+        "title-mode",
+        BADGE_MODES.map((mode) => ({ id: mode, label: BADGE_MODE_LABELS[mode] })),
+        prefs.windowTitleMode,
+        (id, cx) => {
+          view.updatePrefs({ windowTitleMode: id });
+          view.syncBadge();
+          cx.notify();
+        },
+        "Shows the tightest quota in the Herdr window title for Mission Control and app switchers.",
+      ),
+    )
+    .child(
+      toggle(
+        "Webhook alerts",
+        "toggle-alert-webhook",
+        "alertWebhook",
+        webhookTarget
+          ? `Configured: ${webhookTarget}. HTTPS-only, scrubbed of emails, IPs and home paths.`
+          : `Opt-in: add "webhook": {"url": "https://..."} (or a file/fromEnv/keychain ref) in ${ACCOUNTS_FILENAME}.`,
+      ),
+    )
+    .when(Boolean(webhookTarget || view.webhookStatusMsg), (el) =>
+      el.child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            div()
+              .text_size(10)
+              .text_color(t.dim)
+              .truncate()
+              .child(redactText(view.webhookStatusMsg || `Target: ${webhookTarget}`)),
+          )
+          .when(Boolean(webhookTarget), (el2) =>
+            el2.child(
+              settingsButton("webhook-test", "Test webhook", t, {
+                onClick: (cx) => view.testWebhook(cx),
+              }),
+            ),
+          ),
       ),
     );
 }
@@ -692,12 +771,36 @@ export function renderSettingsView(view, t) {
         .child(
           choiceRow(
             t,
+            "Focused tab context pill",
+            "bar-agent-pill",
+            [
+              { id: "off", label: "Off" },
+              { id: "on", label: "On" },
+            ],
+            prefs.barAgentPill ? "on" : "off",
+            (id, cx) => {
+              view.updatePrefs({ barAgentPill: id === "on" });
+              view.syncBarLayout();
+              cx.notify();
+            },
+            "Shows the active agent tab's context fill % and warm prompt cache timer in the bottom bar.",
+          ),
+        )
+        .child(
+          choiceRow(
+            t,
             "API prices",
             "price-src",
             PRICE_SOURCES,
             prefs.priceSource,
             (id, cx) => view.setPriceSource(id, cx),
-            priceSourceSummary(prefs.priceSource, view.readPriceCache()),
+            (() => {
+              const base = priceSourceSummary(prefs.priceSource, view.readPriceCache());
+              const customCount = Object.keys(view.readCustomPrices()).length;
+              return customCount > 0
+                ? `${base} + ${customCount} custom override${customCount === 1 ? "" : "s"} in ${ACCOUNTS_FILENAME}.`
+                : `${base} Custom overrides can be added under "prices" in ${ACCOUNTS_FILENAME}.`;
+            })(),
           ),
         )
     )

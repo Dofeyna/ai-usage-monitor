@@ -9,6 +9,8 @@ import {
   formatTokensCompact,
   formatContextFill,
   formatCacheWarmth,
+  formatMemoryMb,
+  isHeavyIdleAgent,
   switchAlternatives,
   machineName,
 } from "../format.js";
@@ -63,7 +65,8 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
     const L = limits[a.address];
     const name = (a.providerId && getProvider(a.providerId)?.shortName) || a.programName;
     const place = [multiMachine ? (a.machine ? machineName(a.machine) : "this computer") : null, a.where].filter(Boolean).join(" · ");
-    const right = s
+    const hasUsage = Boolean(s && (s.tokens > 0 || s.turns > 0));
+    const right = hasUsage
       ? `${formatTokensCompact(s.tokens)} tok · $${s.costUsd.toFixed(2)}`
       : a.kind && view.logsAllowed(a.machine)
         ? "…"
@@ -77,10 +80,14 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
           : t.muted
       : t.dim;
     const cache = s?.cacheTtlMs && s?.cacheAt ? formatCacheWarmth(s.cacheAt, s.cacheTtlMs, now) : null;
+    const memLabel = s ? formatMemoryMb(s.rssMb) : null;
+    const heavyIdle = isHeavyIdleAgent(a, s, now);
     const canCompact = Boolean(
       a.kind === "claude" && ctx && ctx.pct >= 75 && a.status !== "working" && a.status !== "blocked" && !L,
     );
-    const sub = s ? [s.model, `${s.turns} turn${s.turns === 1 ? "" : "s"}`].filter(Boolean).join(" · ") : null;
+    const sub = hasUsage
+      ? [s.model, `${s.turns} turn${s.turns === 1 ? "" : "s"}`].filter(Boolean).join(" · ")
+      : null;
 
     const row = v_flex()
       .id(`agent-row-${a.address}`)
@@ -109,7 +116,7 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
             el.child(div().flex_none().text_size(11).text_color(t.muted).child(right)),
           ),
       )
-      .when(Boolean((sub || ctx || cache) && !L), (el) =>
+      .when(Boolean((sub || ctx || cache || memLabel) && !L), (el) =>
         el.child(
           v_flex()
             .pl(14)
@@ -127,6 +134,21 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
                     .items_center()
                     .when(Boolean(sub), (el2) =>
                       el2.child(div().text_size(10.5).text_color(t.dim).truncate().child(sub)),
+                    )
+                    .when(Boolean(memLabel), (el2) =>
+                      el2.child(
+                        div()
+                          .flex_none()
+                          .px(5)
+                          .py(1)
+                          .rounded(4)
+                          .bg(t.background)
+                          .border(1)
+                          .border_color(heavyIdle ? t.working : t.border)
+                          .text_size(9.5)
+                          .text_color(heavyIdle ? t.working : t.dim)
+                          .child(heavyIdle ? `${memLabel} · idle` : memLabel),
+                      ),
                     )
                     .when(Boolean(cache), (el2) =>
                       el2.child(

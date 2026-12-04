@@ -157,7 +157,61 @@ export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
   return out;
 }
 
-export function serializeAccountsConfig(accounts) {
+/**
+ * Validates optional top-level `prices` overrides in ai-usage-accounts.json.
+ * Accepts `{ "model-id": [in, cacheRead, cacheWrite, out] }` or
+ * `{ "model-id": { input, cacheRead, cacheWrite, output } }` (USD per 1M tokens).
+ */
+export function parseCustomPrices(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, val] of Object.entries(raw)) {
+    const id = String(key || "").trim().toLowerCase();
+    if (!id || id.length > 120) continue;
+    let row = null;
+    if (Array.isArray(val) && val.length >= 4) {
+      row = val.slice(0, 4).map(Number);
+    } else if (val && typeof val === "object" && !Array.isArray(val)) {
+      const inp = Number(val.input);
+      const outp = Number(val.output);
+      if (Number.isFinite(inp) && Number.isFinite(outp)) {
+        const cr = val.cacheRead !== undefined ? Number(val.cacheRead) : Math.round(inp * 0.1 * 1e6) / 1e6;
+        const cw = val.cacheWrite !== undefined ? Number(val.cacheWrite) : Math.round(inp * 1.25 * 1e6) / 1e6;
+        row = [inp, cr, cw, outp];
+      }
+    }
+    if (row && row.every((n) => Number.isFinite(n) && n >= 0 && n <= 10000)) {
+      out[id] = row;
+    }
+  }
+  return out;
+}
+
+const VALID_WEBHOOK_FORMATS = new Set(["auto", "ntfy", "slack", "discord", "json"]);
+
+/**
+ * Validates optional top-level `webhook` block in ai-usage-accounts.json:
+ * `{ "url": "https://..." | { "file" | "fromEnv" | "keychain": "..." }, "format": "auto"|"ntfy"|"slack"|"discord"|"json" }`.
+ */
+export function parseWebhookConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const format = VALID_WEBHOOK_FORMATS.has(String(raw.format || "auto").toLowerCase())
+    ? String(raw.format || "auto").toLowerCase()
+    : "auto";
+  const ref = envRef(raw.url);
+  if (ref) {
+    return { url: { [ref.kind]: ref.target }, format };
+  }
+  if (typeof raw.url === "string") {
+    const u = raw.url.trim();
+    if (/^https:\/\/[^\s]+$/i.test(u)) {
+      return { url: u, format };
+    }
+  }
+  return null;
+}
+
+export function serializeAccountsConfig(accounts, extras = {}) {
   const clean = (accounts || []).map((a) => {
     const rec = {
       id: a.id || slugify(a.label || a.configDir, "profile"),
@@ -171,22 +225,33 @@ export function serializeAccountsConfig(accounts) {
     if (a.enabled === false) rec.enabled = false;
     return rec;
   });
-  return `${JSON.stringify({ accounts: clean }, null, 2)}\n`;
+  const doc = { accounts: clean };
+  if (extras?.prices && typeof extras.prices === "object" && Object.keys(extras.prices).length > 0) {
+    doc.prices = extras.prices;
+  }
+  if (extras?.webhook && typeof extras.webhook === "object") {
+    doc.webhook = extras.webhook;
+  }
+  return `${JSON.stringify(doc, null, 2)}\n`;
 }
 
 export async function loadAccountsConfig(readTextFile, appHomePath) {
-  if (!appHomePath) return { accounts: [], allAccounts: [], error: null };
+  if (!appHomePath) return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: null };
   const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;
   try {
     const text = await readTextFile(filePath);
-    if (!text) return { accounts: [], allAccounts: [], error: null };
+    if (!text) return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: null };
+    const parsed = JSON.parse(text);
+    const root = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     return {
       accounts: parseAccountsConfig(text, { includeDisabled: false }),
       allAccounts: parseAccountsConfig(text, { includeDisabled: true }),
+      customPrices: parseCustomPrices(root.prices),
+      webhook: parseWebhookConfig(root.webhook),
       error: null,
     };
   } catch {
-    return { accounts: [], allAccounts: [], error: `Could not read ${ACCOUNTS_FILENAME}. Check the file and its permissions.` };
+    return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: `Could not read ${ACCOUNTS_FILENAME}. Check the file and its permissions.` };
   }
 }
 
@@ -194,11 +259,25 @@ export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePat
   if (!appHomePath) throw new Error("Herdr app home path is unavailable");
   const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;
   const expected = await readTextFile(filePath).catch(() => null);
-  const nextText = serializeAccountsConfig(allAccounts);
+  let extras = {};
+  if (expected) {
+    try {
+      const prev = JSON.parse(expected);
+      if (prev && typeof prev === "object" && !Array.isArray(prev)) {
+        if (prev.prices && typeof prev.prices === "object") extras.prices = prev.prices;
+        if (prev.webhook && typeof prev.webhook === "object") extras.webhook = prev.webhook;
+      }
+    } catch {
+      // Ignore malformed previous content when overwriting.
+    }
+  }
+  const nextText = serializeAccountsConfig(allAccounts, extras);
   await writeTextFile(filePath, nextText, expected);
   return {
     accounts: parseAccountsConfig(nextText, { includeDisabled: false }),
     allAccounts: parseAccountsConfig(nextText, { includeDisabled: true }),
+    customPrices: parseCustomPrices(extras.prices),
+    webhook: parseWebhookConfig(extras.webhook),
   };
 }
 

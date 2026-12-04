@@ -2,7 +2,7 @@
 // By default machine, profile and project names are replaced with numbered
 // placeholders (Settings -> Privacy turns real names on). No report holds
 // tokens, keys, emails or message text.
-import { clampFraction, formatDuration, formatPercent } from "../format.js";
+import { clampFraction, formatDuration, formatPercent, formatTokensCompact, buildActivityHeatmap } from "../format.js";
 import { runPython } from "./runtime.js";
 
 /** CSV cell, quoted as needed; a leading = + - @ tab or CR is defused so spreadsheets don't run it. */
@@ -209,6 +209,57 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
   }
 
   return `${rows.map((r) => r.map(csvCell).join(",")).join("\n")}\n`;
+}
+
+/**
+ * Privacy-safe 7-day "Weekly Wrapped" summary suitable for pasting into notes,
+ * Slack, or social posts. Never contains emails, hosts, or paths.
+ */
+export function buildWeeklyWrapped({
+  localTokens,
+  localLlmSavings,
+  monthlyBudgetUsd = 0,
+  now = Date.now(),
+  redact = true,
+}) {
+  const endDate = new Date(now).toISOString().slice(0, 10);
+  const startDate = new Date(now - 6 * 86400 * 1000).toISOString().slice(0, 10);
+  const lines = [`AI Usage Monitor - Weekly Wrapped (${startDate} to ${endDate})`];
+
+  if (localTokens && localTokens.week?.tokens > 0) {
+    const w = localTokens.week;
+    lines.push(
+      `Cloud agents (7d): ${formatTokensCompact(w.tokens)} tokens across ${w.turns} turns (${w.cacheHitPct}% cache hit)`,
+    );
+    lines.push(`API-equivalent value: $${Number(w.costUsd || 0).toFixed(2)} (MTD $${Number(localTokens.month?.costUsd || 0).toFixed(2)})`);
+    if (monthlyBudgetUsd > 0 && localTokens.month?.costUsd > 0) {
+      const mult = (localTokens.month.costUsd / monthlyBudgetUsd).toFixed(1);
+      lines.push(`Subscription ROI: ${mult}x value vs $${monthlyBudgetUsd}/mo plan`);
+    }
+    const hm = buildActivityHeatmap(localTokens.daily, 7);
+    if (hm) {
+      const peak = hm.peakDay ? ` (peak $${hm.peakDay.costUsd.toFixed(2)} on ${hm.peakDay.date})` : "";
+      lines.push(`Active days (7d): ${hm.activeDays}/7${peak}`);
+    }
+    const models = (localTokens.topModels || []).slice(0, 3);
+    if (models.length > 0) {
+      lines.push(`Top models: ${models.map((m) => `${m.model} ($${Number(m.costUsd || 0).toFixed(2)})`).join(", ")}`);
+    }
+    if (!redact && (localTokens.topProjects || []).length > 0) {
+      const repos = localTokens.topProjects.slice(0, 3);
+      lines.push(`Top repos: ${repos.map((p) => `${p.name} ($${Number(p.costUsd || 0).toFixed(2)})`).join(", ")}`);
+    }
+  } else {
+    lines.push("No local token activity recorded in the last 7 days.");
+  }
+
+  if (localLlmSavings && localLlmSavings.week?.tokens > 0) {
+    lines.push(
+      `Local LLMs (7d): ${formatTokensCompact(localLlmSavings.week.tokens)} tokens, ~$${Number(localLlmSavings.week.savedUsd || 0).toFixed(2)} saved vs cloud`,
+    );
+  }
+
+  return lines.join("\n");
 }
 
 async function withPrivateTextFile(exec, writeTextFile, directory, content, useFile) {

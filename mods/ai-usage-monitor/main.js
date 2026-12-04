@@ -17,6 +17,7 @@ import {
   notify,
   playSound,
   setBadge,
+  setWindowTitle,
   theme,
   props,
   run,
@@ -45,10 +46,12 @@ import { fetchPriceList, PRICE_REFRESH_MS, PRICE_RETRY_MS } from "./providers/pr
 import {
   buildJsonReport,
   buildCsvReport,
+  buildWeeklyWrapped,
   exportReportFile,
   copyReportText,
   makeNamer,
 } from "./providers/exportReport.js";
+import { sendWebhookAlert } from "./providers/webhook.js";
 import {
   ACCOUNTS_FILENAME,
   accountCacheKey,
@@ -65,6 +68,10 @@ import {
   formatResetClock,
   findSwitchSuggestion,
   formatTokensCompact,
+  formatContextFill,
+  formatCacheWarmth,
+  evaluateSpendAlerts,
+  windowTitleText,
   groupDepletionForecast,
   healthColor,
   badgeText,
@@ -101,6 +108,8 @@ import {
   BADGE_MODES,
   BAR_WINDOWS,
   MONTHLY_BUDGET_PRESETS,
+  DAILY_SPEND_ALERT_PRESETS,
+  SESSION_SPEND_ALERT_PRESETS,
   renderProviderPicker,
   renderSettingsView,
 } from "./ui/settings.js";
@@ -155,11 +164,12 @@ const ALERT_EVENT_PREFS = {
   incident: "alertIncidents",
   limit: "inspectAgentScreens",
   resumed: "inspectAgentScreens",
+  spend: "alertSpend",
 };
 // A watch that can't start (folder missing, too many folders) is retried this often.
 const LOG_WATCH_RETRY_MS = 10 * 60 * 1000;
 // Agent log folders under home; the timer still covers remote machines.
-const WATCHED_LOG_DIRS = [".claude/projects", ".codex/sessions", ".gemini/antigravity-cli/brain"];
+const WATCHED_LOG_DIRS = [".claude/projects", ".codex/sessions", ".gemini/antigravity-cli/brain", ".omp/agent/sessions"];
 const BACKOFF_STEPS_MIN = [5, 10, 20, 30];
 const VALID_BAR_WINDOWS = new Set(BAR_WINDOWS.map((w) => w.id));
 const VALID_LOCAL_BASELINES = new Set(LOCAL_BASELINE_OPTIONS.map((o) => o.id));
@@ -285,18 +295,22 @@ function buildCheckFixtures(now) {
         costUsd: 23.41,
         model: "claude-opus-5-5",
         turns: 96,
+        lastAt: now - 45 * 1000,
         contextTokens: 156000,
         contextWindow: 200000,
         cacheTtlMs: 300000,
         cacheAt: now - 85 * 1000,
+        rssMb: 485,
       },
       t2: {
         tokens: 403699,
         costUsd: 0.43,
         model: "gpt-6.2-sol",
         turns: 9,
+        lastAt: now - 25 * 60 * 1000,
         contextTokens: 64000,
         contextWindow: 272000,
+        rssMb: 390,
       },
     },
     limits: {
@@ -496,6 +510,12 @@ function buildCheckFixtures(now) {
           { model: "claude-opus-4-6", provider: "claude", costUsd: 16.7, tokens: 9600000 },
           { model: "gpt-5.4-codex", provider: "codex", costUsd: 8.1, tokens: 10200000 },
         ],
+        daily: Array.from({ length: 28 }, (_, i) => {
+          const d = new Date(now - (27 - i) * 86400 * 1000).toISOString().slice(0, 10);
+          const pattern = [0, 4.2, 11.8, 7.5, 16.4, 2.1, 0, 8.9, 14.2, 19.6, 6.3, 12.1, 3.8, 0, 9.4, 15.7, 22.4, 11.2, 8.6, 5.1, 0, 10.3, 13.5, 7.8, 17.2, 14.9, 9.1, 18.4];
+          const costUsd = pattern[i] || 0;
+          return { date: d, costUsd, tokens: Math.round(costUsd * 650000), turns: Math.round(costUsd * 7) };
+        }),
       },
     },
     localLlm: {
@@ -547,8 +567,10 @@ export default class AIUsageMonitor extends View {
     this.showSettings = Boolean(p?.settings);
     this.showProviderPicker = false;
     this.lastBadge = undefined;
+    this.lastWindowTitle = undefined;
     this.providerDrag = null;
     this.privacyMsg = null;
+    this.webhookStatusMsg = null;
     this.draftProvider = "claude";
     this.draftMachine = "local";
     this.profileStatusMsg = null;
@@ -672,12 +694,14 @@ export default class AIUsageMonitor extends View {
       cx.spawn(async (cx) => this.scanAgents(cx));
     });
     cx.timer.every(AGENT_SPEND_MS, (cx) => {
-      if (window()?.visible === false || this.isBarMode()) return;
+      if (window()?.visible === false) return;
       if (this.claimCommand("agent-spend", AGENT_SPEND_MS - 5000)) {
         cx.spawn(async (cx) => this.refreshAgentSpend(cx));
       }
     });
-    if (!this.isBarMode()) cx.spawn(async (cx) => this.refreshAgentSpend(cx));
+    if (this.claimCommand("agent-spend", 5000)) {
+      cx.spawn(async (cx) => this.refreshAgentSpend(cx));
+    }
   }
 
   /**
@@ -974,6 +998,16 @@ export default class AIUsageMonitor extends View {
         : this.checkFixtures
           ? 100
           : 0;
+    const dailySpendAlertUsd =
+      typeof raw.dailySpendAlertUsd === "number" &&
+      DAILY_SPEND_ALERT_PRESETS.includes(raw.dailySpendAlertUsd)
+        ? raw.dailySpendAlertUsd
+        : 0;
+    const sessionSpendAlertUsd =
+      typeof raw.sessionSpendAlertUsd === "number" &&
+      SESSION_SPEND_ALERT_PRESETS.includes(raw.sessionSpendAlertUsd)
+        ? raw.sessionSpendAlertUsd
+        : 0;
     const validIds = new Set(PROVIDERS.map((p) => p.id));
     const enabledProviders = Array.isArray(raw.enabledProviders)
       ? raw.enabledProviders.filter((id) => validIds.has(id))
@@ -985,18 +1019,24 @@ export default class AIUsageMonitor extends View {
       refreshIntervalMin,
       barDensity,
       barWindow,
+      barAgentPill: raw.barAgentPill !== false,
       localLlmBaseline,
       priceSource: raw.priceSource === "builtin" ? "builtin" : "live",
       alertThreshold: threshold,
       alertSound: raw.alertSound !== false,
       alertToast: raw.alertToast !== false,
       alertSystem: raw.alertSystem !== false,
+      alertWebhook: raw.alertWebhook === true,
       alertLowQuota: raw.alertLowQuota !== false,
       alertReset: raw.alertReset !== false,
       alertIncidents: raw.alertIncidents !== false,
+      alertSpend: dailySpendAlertUsd > 0 || sessionSpendAlertUsd > 0,
+      dailySpendAlertUsd,
+      sessionSpendAlertUsd,
       inspectAgentScreens: raw.inspectAgentScreens === true,
       switchHints: raw.switchHints !== false,
       badgeMode: BADGE_MODES.includes(raw.badgeMode) ? raw.badgeMode : "low",
+      windowTitleMode: BADGE_MODES.includes(raw.windowTitleMode) ? raw.windowTitleMode : "off",
       monthlyBudgetUsd,
       enabledProviders,
       showEmails: raw.showEmails === true,
@@ -1295,17 +1335,29 @@ export default class AIUsageMonitor extends View {
       return {
         accounts: this.checkFixtures.accounts,
         allAccounts: this.checkFixtures.accounts,
+        customPrices: {},
+        webhook: null,
         error: null,
       };
     }
     const raw = readSharedObject(SHARED_ACCOUNTS_KEY, {});
     const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
     const allAccounts = Array.isArray(raw.allAccounts) ? raw.allAccounts : accounts;
-    return { accounts, allAccounts, error: raw.error || null };
+    const customPrices = raw.customPrices && typeof raw.customPrices === "object" ? raw.customPrices : {};
+    const webhook = raw.webhook && typeof raw.webhook === "object" ? raw.webhook : null;
+    return { accounts, allAccounts, customPrices, webhook, error: raw.error || null };
   }
 
   readCustomAccounts() {
     return this.readCustomAccountsState().accounts;
+  }
+
+  readCustomPrices() {
+    return this.readCustomAccountsState().customPrices || {};
+  }
+
+  readWebhookConfig() {
+    return this.readCustomAccountsState().webhook || null;
   }
 
   refreshAccountsConfig(cx, triggerSync = false) {
@@ -1318,17 +1370,23 @@ export default class AIUsageMonitor extends View {
       }
       const next = await loadAccountsConfig(readTextFile, dir);
       const prev = this.readCustomAccountsState();
+      const pricesChanged = JSON.stringify(prev.customPrices) !== JSON.stringify(next.customPrices);
       const changed =
         JSON.stringify(prev.allAccounts) !== JSON.stringify(next.allAccounts) ||
+        pricesChanged ||
+        JSON.stringify(prev.webhook) !== JSON.stringify(next.webhook) ||
         prev.error !== next.error;
       if (changed) {
         this.purgeRemovedProfiles(prev.allAccounts, next.allAccounts);
         setShared(SHARED_ACCOUNTS_KEY, {
           accounts: next.accounts,
           allAccounts: next.allAccounts,
+          customPrices: next.customPrices || {},
+          webhook: next.webhook || null,
           error: next.error,
           loadedAt: Date.now(),
         });
+        if (pricesChanged) this.repriceLocalStats(cx);
         if (triggerSync || next.accounts.length > 0) {
           this.refreshAll(cx, false);
         }
@@ -1355,6 +1413,8 @@ export default class AIUsageMonitor extends View {
         setShared(SHARED_ACCOUNTS_KEY, {
           accounts: saved.accounts,
           allAccounts: saved.allAccounts,
+          customPrices: saved.customPrices || {},
+          webhook: saved.webhook || null,
           error: null,
           loadedAt: Date.now(),
         });
@@ -1547,6 +1607,7 @@ export default class AIUsageMonitor extends View {
     const mKey = machine || "local";
     const prev = readSharedObject(SHARED_TOKENS_KEY, {});
     setShared(SHARED_TOKENS_KEY, { ...prev, [mKey]: data });
+    this.maybeAlertSpend();
   }
 
   readLocalLlmMap() {
@@ -1695,16 +1756,52 @@ export default class AIUsageMonitor extends View {
     }
   }
 
+  /** Fires once-per-day / once-per-tab alerts when API-equivalent spend crosses user caps. */
+  maybeAlertSpend() {
+    if (checking()) return;
+    const prefs = this.readPrefs();
+    if (!prefs.dailySpendAlertUsd && !prefs.sessionSpendAlertUsd) return;
+    if (!this.alertWanted("spend")) return;
+    const allMachines = [null, ...this.availableMachines()];
+    const localTokens = this.aggregateLocalTokens(allMachines);
+    const spendMap = this.readAgentSpend();
+    const sessions = this.listAgents().map((a) => ({
+      address: a.address,
+      name: (a.providerId && getProvider(a.providerId)?.shortName) || a.programName || "Agent tab",
+      costUsd: spendMap[a.address]?.costUsd || 0,
+    }));
+    const d = new Date();
+    const dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const alerts = evaluateSpendAlerts({
+      todayUsd: localTokens?.today?.costUsd || 0,
+      dailyCapUsd: prefs.dailySpendAlertUsd,
+      dateKey,
+      sessions,
+      sessionCapUsd: prefs.sessionSpendAlertUsd,
+    });
+    for (const a of alerts) {
+      if (!this.claimAlert(a.id)) continue;
+      this.deliverAlert("spend", {
+        title: a.title,
+        body: a.body,
+        level: "warning",
+        action: this.openPanelAction(),
+        sound: "blocked",
+      });
+    }
+  }
+
   /** True when this kind of alert is on and at least one way of telling the person is. */
   alertWanted(event) {
     const prefs = this.readPrefs();
     if (prefs[ALERT_EVENT_PREFS[event]] === false) return false;
-    return prefs.alertToast || prefs.alertSystem || prefs.alertSound;
+    const webhookReady = prefs.alertWebhook && Boolean(this.readWebhookConfig());
+    return prefs.alertToast || prefs.alertSystem || prefs.alertSound || webhookReady;
   }
 
   /**
    * Tells the person about `event` in every way they have on: a Herdr toast,
-   * a system notification on this computer, and a sound. Best-effort.
+   * a system notification on this computer, an optional webhook, and a sound. Best-effort.
    */
   deliverAlert(event, { title, body = "", level = "info", action = null, sound = null }) {
     if (checking() || !this.alertWanted(event)) return;
@@ -1724,6 +1821,41 @@ export default class AIUsageMonitor extends View {
       }
     }
     if (prefs.alertSystem) this.systemNotify(title, body);
+    if (prefs.alertWebhook) {
+      const webhook = this.readWebhookConfig();
+      if (webhook) {
+        sendWebhookAlert({ exec, webhook, event, title, body, level }).catch(() => {});
+      }
+    }
+  }
+
+  testWebhook(cx) {
+    const webhook = this.readWebhookConfig();
+    if (!webhook) {
+      this.webhookStatusMsg = `Add a "webhook" block to ${ACCOUNTS_FILENAME} first.`;
+      cx.notify();
+      return;
+    }
+    this.webhookStatusMsg = "Sending test alert…";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await sendWebhookAlert({
+          exec,
+          webhook,
+          event: "test",
+          title: "AI Usage Monitor test alert",
+          body: "Webhook delivery is working.",
+          level: "info",
+        });
+        this.webhookStatusMsg = res.ok
+          ? `Sent via ${res.format || "webhook"} (HTTP ${res.status || 200}).`
+          : `Failed: ${res.error || "check webhook URL"}`;
+      } catch {
+        this.webhookStatusMsg = "Webhook test failed.";
+      }
+      cx.notify();
+    });
   }
 
   /**
@@ -1872,7 +2004,10 @@ export default class AIUsageMonitor extends View {
           // Optional: keep the last readings for this machine.
         }
       }
-      if (revision === shared(SHARED_LOG_REVISION)) setShared(SHARED_AGENT_SPEND_KEY, next);
+      if (revision === shared(SHARED_LOG_REVISION)) {
+        setShared(SHARED_AGENT_SPEND_KEY, next);
+        this.maybeAlertSpend();
+      }
     } finally {
       this.loadingAgentSpend = false;
       cx.notify();
@@ -2100,29 +2235,50 @@ export default class AIUsageMonitor extends View {
     cx.notify();
   }
 
-  /** Dock badge (macOS): lowest bar percentage, or "!" for a major incident. Only set on change. */
+  /** Dock badge (macOS) + optional Herdr window title indicator. Only set on change. */
   syncBadge() {
     if (checking()) return;
     const prefs = this.readPrefs();
+    const needGroups = prefs.badgeMode !== "off" || prefs.windowTitleMode !== "off";
+    const groups = needGroups ? this.barProviderGroups(this.activeSpaceMachine(), this.readSnapshots()) : [];
+    const visible = needGroups ? new Set(this.visibleProviders().map((p) => p.id)) : null;
+    const majorIncident = needGroups
+      ? Object.entries(this.readIncidentsMap()).some(
+          ([pid, inc]) => visible.has(pid) && isMajorIncident(inc),
+        )
+      : false;
+
     let text = null;
     if (prefs.badgeMode !== "off") {
-      const groups = this.barProviderGroups(this.activeSpaceMachine(), this.readSnapshots());
-      const visible = new Set(this.visibleProviders().map((p) => p.id));
       text = badgeText({
         mode: prefs.badgeMode,
         threshold: prefs.alertThreshold,
         fractions: groups.map((g) => g.summary.maxFrac),
-        majorIncident: Object.entries(this.readIncidentsMap()).some(
-          ([pid, inc]) => visible.has(pid) && isMajorIncident(inc),
-        ),
+        majorIncident,
       });
     }
-    if (text === this.lastBadge) return;
-    this.lastBadge = text;
-    try {
-      setBadge(text);
-    } catch {
-      // setBadge is a no-op off macOS; ignore older hosts without it.
+    if (text !== this.lastBadge) {
+      this.lastBadge = text;
+      try {
+        setBadge(text);
+      } catch {
+        // setBadge is a no-op off macOS; ignore older hosts without it.
+      }
+    }
+
+    const title = windowTitleText({
+      mode: prefs.windowTitleMode,
+      threshold: prefs.alertThreshold,
+      groups,
+      majorIncident,
+    });
+    if (title !== this.lastWindowTitle) {
+      this.lastWindowTitle = title;
+      try {
+        setWindowTitle(title);
+      } catch {
+        // Ignore older hosts without setWindowTitle.
+      }
     }
   }
 
@@ -2339,6 +2495,38 @@ export default class AIUsageMonitor extends View {
     return [...groups].sort((a, b) => a.summary.maxFrac - b.summary.maxFrac)[0];
   }
 
+  /** Context fill & cache warmth for whichever agent tab is currently focused, or null. */
+  focusedAgentContext() {
+    const prefs = this.readPrefs();
+    if (!prefs.barAgentPill) return null;
+    const list = this.listAgents();
+    if (!list.length) return null;
+    const spendMap = this.readAgentSpend();
+    let agent = null;
+    if (this.checkFixtures) {
+      agent = list[0];
+    } else {
+      try {
+        const focus = focused();
+        if (focus?.terminal) {
+          agent = list.find((a) => a.address === focus.terminal) || null;
+        }
+        if (!agent && focus?.tab) {
+          agent = list.find((a) => a.tab === focus.tab && spendMap[a.address]?.contextWindow > 0) || null;
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (!agent) return null;
+    const spend = spendMap[agent.address];
+    if (!spend) return null;
+    const ctx = formatContextFill(spend.contextTokens, spend.contextWindow);
+    if (!ctx) return null;
+    const cache = spend.cacheTtlMs && spend.cacheAt ? formatCacheWarmth(spend.cacheAt, spend.cacheTtlMs, this.now) : null;
+    return { agent, spend, ctx, cache };
+  }
+
   desiredBarWidth(groups) {
     if (!groups.length) return 0;
     const prefs = this.readPrefs();
@@ -2353,6 +2541,10 @@ export default class AIUsageMonitor extends View {
 
     const historyMap = this.readHistory();
     let total = 22;
+    const focusCtx = this.focusedAgentContext();
+    if (focusCtx) {
+      total += focusCtx.cache ? 114 : 78;
+    }
     for (const g of shown) {
       const hasReset = Boolean(g.summary.soonestReset && g.summary.soonestReset > this.now);
       const showInlineReset =
@@ -2364,7 +2556,7 @@ export default class AIUsageMonitor extends View {
       if (isActive && density !== "minimal") total += 10;
     }
     total += (shown.length - 1) * 10;
-    return Math.min(620, Math.max(96, total));
+    return Math.min(720, Math.max(96, total));
   }
 
   syncBarLayout() {
@@ -2614,11 +2806,20 @@ export default class AIUsageMonitor extends View {
     return readSharedObject(SHARED_PRICES_KEY, {});
   }
 
-  /** models.dev prices for the log readers, or null for the built-in table. */
+  /** models.dev prices merged with any custom overrides in ai-usage-accounts.json, or null. */
   livePrices() {
-    if (this.checkFixtures || this.readPrefs().priceSource !== "live") return null;
-    const cache = this.readPriceCache();
-    return cache.prices && cache.count > 0 ? cache.prices : null;
+    if (this.checkFixtures) return null;
+    const custom = this.readCustomPrices();
+    const hasCustom = custom && Object.keys(custom).length > 0;
+    const live =
+      this.readPrefs().priceSource === "live"
+        ? (() => {
+            const cache = this.readPriceCache();
+            return cache.prices && cache.count > 0 ? cache.prices : null;
+          })()
+        : null;
+    if (!live && !hasCustom) return null;
+    return { ...(live || {}), ...(hasCustom ? custom : {}) };
   }
 
   /** Recount costs after the price source or list changes. */
@@ -2708,6 +2909,7 @@ export default class AIUsageMonitor extends View {
     const month = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
     const projMap = new Map();
     const modelMap = new Map();
+    const dailyMap = new Map();
     let count = 0;
 
     for (const m of machinesList) {
@@ -2724,6 +2926,15 @@ export default class AIUsageMonitor extends View {
         dst.costUsd += src.costUsd || 0;
         dst.cacheWeighted += (src.tokens || 0) * (src.cacheHitPct || 0);
         dst.turns += src.turns || 0;
+      }
+
+      for (const day of d.daily || []) {
+        if (!day?.date) continue;
+        const prev = dailyMap.get(day.date) || { date: day.date, costUsd: 0, tokens: 0, turns: 0 };
+        prev.costUsd += Number(day.costUsd || 0);
+        prev.tokens += Number(day.tokens || 0);
+        prev.turns += Number(day.turns || 0);
+        dailyMap.set(day.date, prev);
       }
 
       const rawByProj = d.byProject && typeof d.byProject === "object" ? Object.values(d.byProject) : d.topProjects || [];
@@ -2779,6 +2990,10 @@ export default class AIUsageMonitor extends View {
       byProject,
       topProjects: [...projMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 4),
       topModels: [...modelMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 4),
+      daily: [...dailyMap.values()]
+        .sort((a, b) => a.date.localeCompare(b.date))
+        .slice(-30)
+        .map((x) => ({ ...x, costUsd: Math.round(x.costUsd * 100) / 100 })),
     };
   }
 
@@ -2831,6 +3046,33 @@ export default class AIUsageMonitor extends View {
         cx.notify();
       } catch {
         // Ignore clipboard errors.
+      }
+    });
+  }
+
+  copyWeeklyWrapped(cx) {
+    const machinesList = this.targetMachines();
+    const localTokens = this.aggregateLocalTokens(machinesList);
+    const localLlmSavings = this.aggregateLocalLlmSavings(machinesList);
+    const prefs = this.readPrefs();
+    const text = buildWeeklyWrapped({
+      localTokens,
+      localLlmSavings,
+      monthlyBudgetUsd: prefs.monthlyBudgetUsd,
+      now: this.now,
+      redact: !prefs.exportDetails,
+    });
+    cx.spawn(async (cx) => {
+      try {
+        await copyReportText(exec, writeTextFile, home(), window()?.platform, text);
+        this.exportStatusMsg = "Copied 7d Wrapped summary";
+        cx.notify();
+        await cx.sleep(3500);
+        this.exportStatusMsg = null;
+        cx.notify();
+      } catch {
+        this.exportStatusMsg = "Could not copy Wrapped summary";
+        cx.notify();
       }
     });
   }

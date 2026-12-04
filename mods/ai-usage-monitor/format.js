@@ -410,8 +410,145 @@ export function formatCacheWarmth(lastAtMs, ttlMs = 300000, now = Date.now()) {
   const secs = totalSec % 60;
   return {
     remainingMs,
+    shortLabel: mins > 0 ? `${mins}m` : `${secs}s`,
     label: mins > 0 ? `cache ${mins}m ${String(secs).padStart(2, "0")}s` : `cache ${secs}s`,
   };
+}
+
+/** Compact RAM label from megabytes ("420 MB", "1.4 GB"), or null when absent. */
+export function formatMemoryMb(rssMb) {
+  const mb = Number(rssMb);
+  if (!Number.isFinite(mb) || mb <= 0) return null;
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  return `${Math.round(mb)} MB`;
+}
+
+/** True when a non-working agent tab holds >=300 MB RAM and has been idle >=15 min. */
+export function isHeavyIdleAgent(agent, spend, now = Date.now()) {
+  if (!agent || !spend) return false;
+  if (agent.status === "working") return false;
+  const mb = Number(spend.rssMb);
+  if (!Number.isFinite(mb) || mb < 300) return false;
+  const lastAt = Number(spend.lastAt);
+  if (!Number.isFinite(lastAt) || lastAt <= 0) return false;
+  return now - lastAt >= 15 * 60 * 1000;
+}
+
+/**
+ * Normalizes up to `days` daily local-token buckets into 0..4 intensity cells
+ * for the 30-day activity heatmap, plus active-day count, current streak, and peak day.
+ */
+export function buildActivityHeatmap(daily, days = 28) {
+  if (!Array.isArray(daily) || daily.length === 0) return null;
+  const slice = daily.slice(-days);
+  let maxUsd = 0;
+  let activeDays = 0;
+  let peakDay = null;
+  for (const d of slice) {
+    const cost = Number(d?.costUsd || 0);
+    const tok = Number(d?.tokens || 0);
+    if (cost > 0 || tok > 0) activeDays++;
+    if (cost > maxUsd) {
+      maxUsd = cost;
+      peakDay = d;
+    }
+  }
+  if (activeDays === 0) return null;
+
+  let streakDays = 0;
+  for (let i = slice.length - 1; i >= 0; i--) {
+    const d = slice[i];
+    if ((Number(d?.costUsd || 0) > 0) || (Number(d?.tokens || 0) > 0)) streakDays++;
+    else if (i < slice.length - 1) break;
+  }
+
+  const cells = slice.map((d) => {
+    const cost = Number(d?.costUsd || 0);
+    const tok = Number(d?.tokens || 0);
+    let level = 0;
+    if (cost > 0 || tok > 0) {
+      const ratio = maxUsd > 0 ? cost / maxUsd : 1;
+      if (ratio >= 0.75) level = 4;
+      else if (ratio >= 0.45) level = 3;
+      else if (ratio >= 0.18) level = 2;
+      else level = 1;
+    }
+    const heightPct = cost > 0 && maxUsd > 0 ? Math.max(18, Math.round((cost / maxUsd) * 100)) : tok > 0 ? 18 : 0;
+    return {
+      date: String(d?.date || ""),
+      costUsd: cost,
+      tokens: tok,
+      level,
+      heightPct,
+    };
+  });
+
+  return {
+    cells,
+    maxUsd: Math.round(maxUsd * 100) / 100,
+    activeDays,
+    streakDays,
+    peakDay: peakDay ? { date: String(peakDay.date || ""), costUsd: Number(peakDay.costUsd || 0) } : null,
+  };
+}
+
+/**
+ * Evaluates daily and per-session API-equivalent spend caps.
+ * Returns triggered alert descriptors [{ id, kind, title, body }].
+ */
+export function evaluateSpendAlerts({
+  todayUsd = 0,
+  dailyCapUsd = 0,
+  dateKey = "",
+  sessions = [],
+  sessionCapUsd = 0,
+}) {
+  const alerts = [];
+  if (dailyCapUsd > 0 && Number(todayUsd) >= dailyCapUsd && dateKey) {
+    alerts.push({
+      id: `spend::daily::${dateKey}::${dailyCapUsd}`,
+      kind: "daily",
+      title: `Daily spend reached $${Number(todayUsd).toFixed(2)}`,
+      body: `Crossed your $${dailyCapUsd}/day API-equivalent spend alert threshold.`,
+    });
+  }
+  if (sessionCapUsd > 0 && Array.isArray(sessions)) {
+    for (const s of sessions) {
+      const cost = Number(s?.costUsd || 0);
+      if (!s?.address || cost < sessionCapUsd) continue;
+      const label = s.name || "Agent tab";
+      alerts.push({
+        id: `spend::session::${s.address}::${sessionCapUsd}`,
+        kind: "session",
+        title: `${label} session hit $${cost.toFixed(2)}`,
+        body: `Single-tab API-equivalent spend crossed your $${sessionCapUsd} cap.`,
+      });
+    }
+  }
+  return alerts;
+}
+
+/**
+ * Optional Herdr window title suffix showing the tightest quota when low/always.
+ * Returns null when off or healthy in "low" mode (restores Herdr's default title).
+ */
+export function windowTitleText({ mode, threshold, groups, majorIncident }) {
+  if (mode !== "low" && mode !== "always") return null;
+  const list = Array.isArray(groups) ? groups : [];
+  let lowest = null;
+  for (const g of list) {
+    const frac = clampFraction(g?.summary?.maxFrac);
+    if (!Number.isFinite(frac)) continue;
+    if (!lowest || frac < lowest.frac) {
+      lowest = { frac, name: g?.provider?.shortName || g?.provider?.code || "AI" };
+    }
+  }
+  const isLow = lowest !== null && threshold > 0 && lowest.frac <= threshold;
+  if (lowest !== null && (mode === "always" || isLow)) {
+    return `Herdr · ${lowest.name} ${Math.round(lowest.frac * 100)}%`;
+  }
+  if (majorIncident) return "Herdr · Provider outage";
+  return null;
 }
 
 /** What dismissing a switch suggestion is tied to: the account and its current reset. */

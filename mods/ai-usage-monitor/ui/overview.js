@@ -11,6 +11,7 @@ import {
   formatAccountTag,
   formatCreditsTag,
   formatTokensCompact,
+  buildActivityHeatmap,
   estimateBurnEta,
   findSwitchSuggestion,
   switchAlternatives,
@@ -69,6 +70,14 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
   const mtdUsd = localTokens.month?.costUsd || 0;
   const roiRatio = budget > 0 ? mtdUsd / budget : 0;
   const budgetPct = budget > 0 ? Math.min(100, Math.round((mtdUsd / budget) * 100)) : 0;
+  const heatmap = buildActivityHeatmap(localTokens.daily, 28);
+  const heatColor = (lvl) => {
+    if (lvl >= 4) return t.done;
+    if (lvl === 3) return t.accent;
+    if (lvl === 2) return t.blue || t.accent;
+    if (lvl === 1) return t.muted;
+    return t.border;
+  };
 
   return v_flex()
     .id("ov-local-roi")
@@ -99,6 +108,23 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
                 .text_size(10)
                 .text_color(t.done)
                 .child(`${localTokens.week.cacheHitPct}% cache`),
+            )
+            .child(
+              div()
+                .id("export-wrapped-btn")
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(t.raised)
+                .border(1)
+                .border_color(t.border)
+                .text_size(9.5)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_mouse_down("left", stop)
+                .on_click((_e, cx) => view.copyWeeklyWrapped(cx))
+                .child("Wrapped"),
             )
             .child(
               div()
@@ -220,6 +246,59 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
                     .w(`${budgetPct}%`)
                     .rounded_full()
                     .bg(roiRatio >= 1 ? t.done : t.accent),
+                ),
+              ),
+          ),
+      ),
+    )
+    .when(Boolean(heatmap), (el) =>
+      el.child(
+        v_flex()
+          .id("ov-activity-heatmap")
+          .gap(4)
+          .pt(5)
+          .border_t(1)
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .text_size(9.5)
+              .child(
+                div()
+                  .text_color(t.dim)
+                  .child(
+                    `28d activity · ${heatmap.activeDays} active day${heatmap.activeDays === 1 ? "" : "s"}${heatmap.streakDays >= 2 ? ` · ${heatmap.streakDays}d streak` : ""}`,
+                  ),
+              )
+              .when(Boolean(heatmap.peakDay && heatmap.peakDay.costUsd > 0), (el2) =>
+                el2.child(
+                  div()
+                    .text_color(t.muted)
+                    .child(`peak $${heatmap.peakDay.costUsd.toFixed(2)}`),
+                ),
+              ),
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .h(22)
+              .gap(2)
+              .items_end()
+              .children(
+                heatmap.cells.map((cell, i) =>
+                  h_flex()
+                    .id(`hm-day-${i}`)
+                    .flex_1()
+                    .h_full()
+                    .items_end()
+                    .child(
+                      div()
+                        .w_full()
+                        .h(cell.heightPct > 0 ? `${cell.heightPct}%` : 2)
+                        .rounded(2)
+                        .bg(heatColor(cell.level)),
+                    ),
                 ),
               ),
           ),

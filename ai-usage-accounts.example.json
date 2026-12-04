@@ -41,5 +41,12 @@
       "machine": "local",
       "configDir": "~/.openrouter"
     }
-  ]
+  ],
+  "prices": {
+    "my-custom-model": [2.0, 0.2, 2.5, 10.0]
+  },
+  "webhook": {
+    "url": { "file": "~/.config/herdr-app/webhook-url" },
+    "format": "auto"
+  }
 }

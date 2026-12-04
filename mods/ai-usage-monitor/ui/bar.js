@@ -287,6 +287,14 @@ export function renderBarView(view, t, machine, snapshots) {
     density === "minimal"
       ? [view.selectMinimalBarGroup(groups, activeAgentId)].filter(Boolean)
       : groups;
+  const focusCtx = view.focusedAgentContext();
+  const focusCtxColor = focusCtx
+    ? focusCtx.ctx.level === "critical"
+      ? t.blocked
+      : focusCtx.ctx.level === "warning"
+        ? t.working
+        : t.muted
+    : t.dim;
 
   const trigger = h_flex()
     .id("ai-usage-bar-trigger")
@@ -295,6 +303,38 @@ export function renderBarView(view, t, machine, snapshots) {
     .gap(10)
     .items_center()
     .justify_end()
+    .when(Boolean(focusCtx), (el) =>
+      el
+        .child(
+          h_flex()
+            .id("bar-focused-ctx")
+            .h(19)
+            .px(6)
+            .gap(4)
+            .items_center()
+            .rounded(4)
+            .bg(t.surface)
+            .border(1)
+            .border_color(focusCtx.ctx.level === "critical" ? t.blocked : focusCtx.ctx.level === "warning" ? t.working : t.border)
+            .child(div().size(5).rounded_full().flex_none().bg(focusCtxColor))
+            .child(
+              div()
+                .text_size(10.5)
+                .font_medium()
+                .text_color(focusCtxColor)
+                .child(focusCtx.ctx.label),
+            )
+            .when(Boolean(focusCtx.cache), (el2) =>
+              el2.child(
+                div()
+                  .text_size(10)
+                  .text_color(t.done)
+                  .child(`· ${focusCtx.cache.shortLabel}`),
+              ),
+            ),
+        )
+        .child(div().w(1).h(12).bg(t.border)),
+    )
     .children(
       shownGroups.map((g) => {
         const bestFrac = g.summary.maxFrac;

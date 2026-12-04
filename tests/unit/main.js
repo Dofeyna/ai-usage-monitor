@@ -9,10 +9,11 @@ import { PROVIDERS } from "./providers/index.js";
 import { spendKind } from "./providers/agentSpend.js";
 import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
 import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
-import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
-import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
+import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv } from "./providers/accounts.js";
+import { buildCsvReport, buildJsonReport, buildWeeklyWrapped, csvCell, makeNamer } from "./providers/exportReport.js";
+import { describeWebhookTarget } from "./providers/webhook.js";
 import { machineName, setKnownMachines, redactText, stripIdentity, stripHealthIdentity, accountIdentity } from "./format.js";
-import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken, formatWeeklyAllowance, formatContextFill, formatCacheWarmth } from "./format.js";
+import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken, formatWeeklyAllowance, formatContextFill, formatCacheWarmth, formatMemoryMb, isHeavyIdleAgent, buildActivityHeatmap, evaluateSpendAlerts, windowTitleText } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
 const CANARY = "__CANARY__" === "1";
@@ -276,12 +277,81 @@ SUITES.limits = (assert) => {
   assert(formatContextFill(0, 200000) === null && formatContextFill(100, 0) === null, "context fill: invalid inputs -> null");
 
   const cw = formatCacheWarmth(now - 95 * 1000, 300000, now);
-  assert(cw && cw.label === "cache 3m 25s", "cache warmth: countdown formatted");
+  assert(cw && cw.label === "cache 3m 25s" && cw.shortLabel === "3m", "cache warmth: countdown + short label");
   assert(formatCacheWarmth(now - 301 * 1000, 300000, now) === null, "cache warmth: expired -> null");
+
+  assert(formatMemoryMb(485) === "485 MB" && formatMemoryMb(1536) === "1.5 GB" && formatMemoryMb(0) === null, "memory formatting");
+  assert(isHeavyIdleAgent({ status: "done" }, { rssMb: 420, lastAt: now - 20 * 60e3 }, now) === true, "heavy idle agent flagged");
+  assert(isHeavyIdleAgent({ status: "working" }, { rssMb: 600, lastAt: now - 20 * 60e3 }, now) === false, "working agent not flagged idle");
+  assert(isHeavyIdleAgent({ status: "done" }, { rssMb: 250, lastAt: now - 20 * 60e3 }, now) === false, "light idle agent not flagged");
 
   assert(formatWeeklyAllowance("weekly", 0.72, now + 4 * 86400e3, now) === "~18%/day left", "weekly allowance: daily target");
   assert(formatWeeklyAllowance("weekly", 0.5, now + 6 * 3600e3, now) === null, "weekly allowance: hidden under 12h");
   assert(formatWeeklyAllowance("5h", 0.5, now + 4 * 86400e3, now) === null, "weekly allowance: weekly windows only");
+};
+
+SUITES.analyticsAndAlerts = (assert) => {
+  const days = [
+    { date: "2026-11-29", costUsd: 0, tokens: 0 },
+    { date: "2026-11-30", costUsd: 5.0, tokens: 1000000 },
+    { date: "2026-12-01", costUsd: 20.0, tokens: 4000000 },
+    { date: "2026-12-02", costUsd: 10.0, tokens: 2000000 },
+  ];
+  const hm = buildActivityHeatmap(days, 28);
+  assert(hm && hm.activeDays === 3 && hm.streakDays === 3 && hm.peakDay?.date === "2026-12-01" && hm.cells[2].level === 4 && hm.cells[0].level === 0, "activity heatmap stats and levels");
+  assert(buildActivityHeatmap([{ date: "2026-12-01", costUsd: 0, tokens: 0 }], 28) === null, "empty heatmap -> null");
+
+  const spendAlerts = evaluateSpendAlerts({
+    todayUsd: 28.5,
+    dailyCapUsd: 25,
+    dateKey: "2026-12-02",
+    sessions: [
+      { address: "t1", name: "Claude", costUsd: 12.4 },
+      { address: "t2", name: "Codex", costUsd: 2.1 },
+    ],
+    sessionCapUsd: 10,
+  });
+  assert(spendAlerts.length === 2 && spendAlerts[0].kind === "daily" && spendAlerts[1].kind === "session" && spendAlerts[1].id.includes("t1"), "spend alerts fire for daily and session caps");
+
+  const groups = [
+    { provider: { shortName: "Claude", code: "CLD" }, summary: { maxFrac: 0.14 } },
+    { provider: { shortName: "Codex", code: "CDX" }, summary: { maxFrac: 0.9 } },
+  ];
+  assert(windowTitleText({ mode: "off", threshold: 0.2, groups, majorIncident: false }) === null, "window title off -> null");
+  assert(windowTitleText({ mode: "low", threshold: 0.2, groups, majorIncident: false }) === "Herdr · Claude 14%", "window title low shows lowest provider");
+  assert(windowTitleText({ mode: "low", threshold: 0.1, groups, majorIncident: false }) === null, "window title low returns null when healthy");
+  assert(windowTitleText({ mode: "always", threshold: 0.1, groups, majorIncident: false }) === "Herdr · Claude 14%", "window title always shows tightest quota");
+
+  const cp = parseCustomPrices({
+    "Custom-Model": [2, 0.2, 2.5, 10],
+    "obj-model": { input: 3, output: 15 },
+    bad: [-1, 0, 0, 0],
+  });
+  assert(cp["custom-model"]?.[3] === 10 && cp["obj-model"]?.[0] === 3 && cp["obj-model"]?.[1] === 0.3 && !cp.bad, "custom price overrides validated");
+
+  const whDirect = parseWebhookConfig({ url: "https://ntfy.sh/test-topic", format: "ntfy" });
+  const whRef = parseWebhookConfig({ url: { file: "~/.config/herdr-app/hook" }, format: "slack" });
+  const whHttp = parseWebhookConfig({ url: "http://ntfy.sh/insecure" });
+  assert(whDirect && whDirect.format === "ntfy" && whRef?.url?.file === "~/.config/herdr-app/hook" && whHttp === null, "webhook config enforces https or secret ref");
+  assert(describeWebhookTarget(whDirect) === "ntfy.sh (ntfy)" && describeWebhookTarget(whRef) === "file ref (slack)", "webhook target label hides secret paths");
+
+  const serialized = serializeAccountsConfig([], { prices: cp, webhook: whDirect });
+  assert(serialized.includes('"prices"') && serialized.includes('"webhook"'), "serializeAccountsConfig preserves prices and webhook");
+
+  const wrappedRedacted = buildWeeklyWrapped({
+    localTokens: {
+      week: { tokens: 12000000, turns: 120, cacheHitPct: 94, costUsd: 42.5 },
+      month: { costUsd: 160.0 },
+      topModels: [{ model: "claude-sonnet-4-6", costUsd: 35.0 }],
+      topProjects: [{ name: "secret-repo", costUsd: 30.0 }],
+      daily: days,
+    },
+    localLlmSavings: { week: { tokens: 2000000, savedUsd: 6.4 } },
+    monthlyBudgetUsd: 100,
+    now: Date.UTC(2026, 11, 2, 12, 0, 0),
+    redact: true,
+  });
+  assert(wrappedRedacted.includes("1.6x value") && wrappedRedacted.includes("$6.40 saved") && !wrappedRedacted.includes("secret-repo"), "Weekly Wrapped includes ROI and local savings while hiding repos when redacted");
 };
 
 SUITES.switching = (assert) => {
