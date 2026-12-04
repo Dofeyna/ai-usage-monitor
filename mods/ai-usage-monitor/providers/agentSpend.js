@@ -36,6 +36,39 @@ def proc_start(pid):
     except Exception:
         return 0.0
 
+UUID_RE = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+def proc_cwd(pid):
+    try:
+        return os.readlink("/proc/%d/cwd" % int(pid))
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["lsof", "-a", "-p", str(int(pid)), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            if line.startswith("n") and len(line) > 1:
+                return line[1:]
+    except Exception:
+        pass
+    return ""
+
+def proc_session_id(pid):
+    try:
+        raw = open("/proc/%d/cmdline" % int(pid), "rb").read().decode("utf-8", errors="ignore")
+        for arg in raw.split("\\x00"):
+            if UUID_RE.fullmatch(arg):
+                return arg
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout
+        m = UUID_RE.search(out)
+        if m:
+            return m.group(0)
+    except Exception:
+        pass
+    return ""
+
 def bucket():
     return {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "costUsd": 0.0, "turns": 0, "model": None, "lastAt": 0.0}
 
@@ -144,7 +177,13 @@ def codex_usage(path):
 
 agents = req.get("agents") or []
 for a in agents:
-    a["started"] = proc_start(a.get("pid")) if a.get("pid") else 0.0
+    pid = a.get("pid")
+    a["started"] = proc_start(pid) if pid else 0.0
+    if a.get("kind") == "codex" and pid:
+        if not a.get("cwd"):
+            a["cwd"] = proc_cwd(pid) or None
+        if not a.get("sessionId"):
+            a["sessionId"] = proc_session_id(pid) or None
 
 result = {}
 claimed = set()

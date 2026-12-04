@@ -1800,15 +1800,15 @@ export default class AIUsageMonitor extends View {
       for (const [mKey, list] of byMachine) {
         const machine = mKey || null;
         const req = [];
+        const addrByKey = new Map();
         for (const a of list) {
           try {
             const res = await hc(["get", a.address, "--json"]);
             const fg = res.code === 0 ? JSON.parse(res.stdout || "{}").foreground : null;
             if (fg?.pid) {
-              const sessionId = a.kind === "codex" && Array.isArray(fg.argv)
-                ? fg.argv.find((arg) => typeof arg === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(arg))
-                : null;
-              req.push({ key: a.address, kind: a.kind, pid: fg.pid, cwd: a.kind === "codex" ? fg.cwd || null : null, sessionId });
+              const key = String(req.length);
+              addrByKey.set(key, a.address);
+              req.push({ key, kind: a.kind, pid: fg.pid });
             }
           } catch {
             // The terminal went away, or hc can't describe it: skip it.
@@ -1830,8 +1830,9 @@ export default class AIUsageMonitor extends View {
             prices: this.livePrices(),
           });
           for (const r of req) {
-            if (byKey[r.key]) next[r.key] = { ...byKey[r.key], machine, at: Date.now() };
-            else delete next[r.key];
+            const addr = addrByKey.get(r.key);
+            if (byKey[r.key]) next[addr] = { ...byKey[r.key], machine, at: Date.now() };
+            else delete next[addr];
           }
         } catch {
           // Optional: keep the last readings for this machine.

@@ -93,7 +93,9 @@ def clean_model(name):
     for prefix in ("ollama/", "lmstudio/", "local/", "openai/"):
         if s.lower().startswith(prefix):
             s = s[len(prefix):]
-    if "/" in s and len(s) > 28:
+    if s.startswith(("/", "~/", "\\\\")) or re.match(r"^[A-Za-z]:[\\\\/]", s):
+        s = re.split(r"[\\\\/]", s.rstrip("/\\\\"))[-1]
+    elif "/" in s and len(s) > 28:
         s = s.split("/")[-1]
     if len(s) > 30:
         s = s[:29] + "…"

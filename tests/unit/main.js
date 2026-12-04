@@ -30,6 +30,8 @@ const SUITES = {
     assert(formatAccountSummary({ label: "API Active", plan: "Pay as you go" }) === "API Active · Pay as you go", "status labels still show");
     const r = redactText("ssh 100.64.0.1: denied for a.person@example.com in /Users/someone/.codex at 13:10:05");
     assert(!/100\.64|example\.com|someone/.test(r) && r.includes("13:10:05"), "hidden: error text masks IPs, emails, home folders");
+    const r6 = redactText("ssh fd7a:115c:a1e0::1: denied at 13:10:05 for local::claude::default");
+    assert(!/fd7a|a1e0/.test(r6) && r6.includes("<ip>") && r6.includes("13:10:05") && r6.includes("local::claude::default"), "hidden: compressed IPv6 masked without mangling clock or keys");
     assert(redactText("timeout on devbox") === "timeout on Remote 2", "hidden: machine names in errors");
     assert(redactText("/Users/someone/.claude-work") === "~/.claude-work", "hidden: config dir home path masked");
     const st = stripIdentity(acct);
