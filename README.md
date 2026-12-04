@@ -2,6 +2,8 @@
 
 See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity, Copilot, Cursor and 9 more — in a quiet [Herdr](https://herdr.dev) bottom bar and a side panel that stays across tabs. It reads usage the way the tools themselves do, so checking **burns zero tokens**.
 
+![AI Usage Monitor](preview.png)
+
 ## Why
 
 - **One glance, every account.** `● CLD 42–97%  ● CDX 99%  ● GRK 98%` in the bottom bar; hover for 5-hour and weekly windows, reset times and plan details. Multiple accounts and Herdr machines included.
@@ -195,6 +197,7 @@ Flags for `scripts/uninstall.sh`:
 
 ```text
 ai-usage-monitor/
+├── preview.png                      # Anonymous preview screenshot (synthetic fixture data)
 ├── RECIPE.md                        # Herdr mod recipe for herdr.dev/mods
 ├── keys.json                        # Cmd+Shift+U: floating window (global), side panel (layout:main-usage)
 ├── ai-usage-accounts.example.json   # Optional multi-account config template
