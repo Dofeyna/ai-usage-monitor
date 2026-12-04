@@ -17,6 +17,11 @@ export const DETECT_SIGNALS = {
       "~/.config/Cursor/User/globalStorage/state.vscdb",
     ],
   },
+  opencode: {
+    bins: ["opencode"],
+    paths: ["~/.local/share/opencode/opencode.db", "~/.local/share/opencode/auth.json"],
+    env: ["OPENCODE_API_KEY"],
+  },
   openrouter: { env: ["OPENROUTER_API_KEY"], paths: ["~/.openrouter"] },
   deepseek: { env: ["DEEPSEEK_API_KEY"], paths: ["~/.deepseek"] },
   kimi: { env: ["MOONSHOT_API_KEY", "KIMI_API_KEY"], paths: ["~/.moonshot"] },

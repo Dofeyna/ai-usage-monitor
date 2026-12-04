@@ -197,6 +197,9 @@ providers_out = {
     "claude": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
     "codex": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
     "antigravity": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "gemini": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "pi": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "opencode": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
 }
 projects = {}
 models_week = {}
@@ -376,6 +379,108 @@ for path in glob.glob(os.path.join(agy_brain, "*", ".system_generated", "logs", 
                 record_turn("antigravity", ts, model, inp, cr, 0, out, "antigravity")
     except OSError:
         continue
+
+# 4. Gemini CLI local session JSON logs (~/.gemini/tmp/*/chats/session-*.json)
+gemini_tmp = os.path.join(home, ".gemini", "tmp")
+if os.path.isdir(gemini_tmp):
+    for path in glob.glob(os.path.join(gemini_tmp, "*", "chats", "session-*.json")):
+        try:
+            if os.path.getmtime(path) < earliest_cutoff - 3600:
+                continue
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        proj = clean_project(data.get("cwd") or data.get("projectRoot"), "gemini")
+        for msg in data.get("messages") or []:
+            if not isinstance(msg, dict):
+                continue
+            tok = msg.get("tokens")
+            if not isinstance(tok, dict):
+                continue
+            ts = parse_ts(msg.get("timestamp") or data.get("lastUpdated") or data.get("startTime"))
+            if ts < earliest_cutoff:
+                continue
+            model = msg.get("model") or data.get("model") or "gemini"
+            cr = int(tok.get("cached") or 0)
+            raw_in = int(tok.get("input") or 0)
+            inp = max(0, raw_in - cr)
+            out = int(tok.get("output") or 0) + int(tok.get("thoughts") or 0)
+            if inp + cr + out > 0:
+                record_turn("gemini", ts, model, inp, cr, 0, out, proj)
+
+# 5. Pi coding agent local JSONL logs (~/.pi/agent/sessions/**/*.jsonl)
+pi_sessions = os.path.join(home, ".pi", "agent", "sessions")
+if os.path.isdir(pi_sessions):
+    for path in glob.glob(os.path.join(pi_sessions, "**", "*.jsonl"), recursive=True):
+        try:
+            if os.path.getmtime(path) < earliest_cutoff - 3600:
+                continue
+            proj = clean_project("", os.path.basename(os.path.dirname(path)))
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if '"usage"' not in line and '"cwd"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if d.get("type") == "session" and d.get("cwd"):
+                        proj = clean_project(str(d["cwd"]), "pi")
+                        continue
+                    msg = d.get("message") if isinstance(d.get("message"), dict) else None
+                    if not msg or msg.get("role") != "assistant":
+                        continue
+                    u = msg.get("usage")
+                    if not isinstance(u, dict):
+                        continue
+                    ts = parse_ts(d.get("timestamp") or msg.get("timestamp"))
+                    if ts < earliest_cutoff:
+                        continue
+                    model = msg.get("model") or "pi"
+                    inp = int(u.get("input") or u.get("input_tokens") or 0)
+                    cr = int(u.get("cacheRead") or u.get("cache_read_input_tokens") or 0)
+                    cw = int(u.get("cacheWrite") or u.get("cache_creation_input_tokens") or 0)
+                    out = int(u.get("output") or u.get("output_tokens") or 0)
+                    if inp + cr + cw + out > 0:
+                        record_turn("pi", ts, model, inp, cr, cw, out, proj)
+        except OSError:
+            continue
+
+# 6. OpenCode cloud-model local message logs (~/.local/share/opencode/storage/message/**/*.json)
+opencode_msgs = os.path.join(home, ".local", "share", "opencode", "storage", "message")
+if os.path.isdir(opencode_msgs):
+    for path in glob.glob(os.path.join(opencode_msgs, "**", "*.json"), recursive=True):
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime < earliest_cutoff - 3600:
+                continue
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                d = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        prov = str(d.get("providerID") or d.get("provider") or "").lower()
+        if prov in ("ollama", "lmstudio", "local", "llamacpp", "vllm"):
+            continue
+        tok = d.get("tokens")
+        if not isinstance(tok, dict):
+            continue
+        ts = parse_ts((d.get("time") or {}).get("created") or d.get("createdAt")) or mtime
+        if ts < earliest_cutoff:
+            continue
+        model = str(d.get("modelID") or d.get("model") or "opencode")
+        cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+        inp = int(tok.get("input") or 0)
+        cr = int(cache.get("read") or tok.get("cacheRead") or 0)
+        cw = int(cache.get("write") or tok.get("cacheWrite") or 0)
+        out = int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
+        proj = clean_project((d.get("path") or {}).get("root") if isinstance(d.get("path"), dict) else None, "opencode")
+        if inp + cr + cw + out > 0:
+            record_turn("opencode", ts, model, inp, cr, cw, out, proj)
 
 def finalize_bucket(b):
     total_tok = b["input"] + b["cacheRead"] + b["cacheWrite"] + b["output"]

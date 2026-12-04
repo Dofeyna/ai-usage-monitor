@@ -184,6 +184,7 @@ function matchProviderFromText(text) {
   if (/\b(agy|antigravity)\b/.test(s)) return "antigravity";
   if (/\bcopilot\b/.test(s)) return "copilot";
   if (/\bcursor\b/.test(s)) return "cursor";
+  if (/\bopencode\b/.test(s)) return "opencode";
   if (/\bollama\b/.test(s)) return "ollama";
   if (/\b(lms|lmstudio|lm-studio)\b/.test(s)) return "lmstudio";
   return null;
@@ -458,6 +459,8 @@ function buildCheckFixtures(now) {
         fetchedAt: now,
         cpu: { load1: 1.1, cpus: 12, pct: 9 },
         mem: { usedGb: 12.4, totalGb: 32, pct: 39 },
+        swap: { usedGb: 1.2, totalGb: 4.0, pct: 30 },
+        disk: { usedGb: 310, totalGb: 512, freeGb: 202, pct: 61 },
         tailscale: { connected: true, ip: "100.64.0.1" },
       },
     },

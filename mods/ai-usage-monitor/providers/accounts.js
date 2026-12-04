@@ -9,6 +9,7 @@ const VALID_PROVIDERS = new Set([
   "codex",
   "copilot",
   "cursor",
+  "opencode",
   "openrouter",
   "deepseek",
   "kimi",
@@ -54,15 +55,15 @@ function normalizeMachine(value) {
 
 const PROFILE_SETTINGS = new Set([
   "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_CONFIG_DIR", "CURSOR_CONFIG_DIR",
-  "OPENROUTER_CONFIG_DIR", "DEEPSEEK_CONFIG_DIR", "MOONSHOT_CONFIG_DIR", "ZAI_CONFIG_DIR",
-  "MINIMAX_CONFIG_DIR", "VERCEL_AI_CONFIG_DIR", "OPENAI_CONFIG_DIR", "OPENAI_MONTHLY_BUDGET",
-  "MOONSHOT_REGION", "MOONSHOT_BASE_URL", "ZAI_REGION", "ZAI_BASE_URL",
+  "OPENCODE_CONFIG_DIR", "OPENROUTER_CONFIG_DIR", "DEEPSEEK_CONFIG_DIR", "MOONSHOT_CONFIG_DIR",
+  "ZAI_CONFIG_DIR", "MINIMAX_CONFIG_DIR", "VERCEL_AI_CONFIG_DIR", "OPENAI_CONFIG_DIR",
+  "OPENAI_MONTHLY_BUDGET", "MOONSHOT_REGION", "MOONSHOT_BASE_URL", "ZAI_REGION", "ZAI_BASE_URL",
   "MINIMAX_REGION", "MINIMAX_BASE_URL", "OLLAMA_HOST", "LMSTUDIO_HOST",
 ]);
 const PROFILE_CREDENTIALS = new Set([
-  "COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "CURSOR_ACCESS_TOKEN", "OPENROUTER_API_KEY",
-  "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "KIMI_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY",
-  "MINIMAX_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_ADMIN_KEY",
+  "COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "CURSOR_ACCESS_TOKEN", "OPENCODE_API_KEY",
+  "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "KIMI_API_KEY",
+  "ZAI_API_KEY", "ZHIPU_API_KEY", "MINIMAX_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_ADMIN_KEY",
 ]);
 
 /** Diagnostic text safe to retain in Herdr shared state. */
@@ -297,6 +298,8 @@ export function buildLaunchArgv(provider, entry) {
       env.COPILOT_CONFIG_DIR = entry.configDir;
     } else if (provider.id === "cursor" && !env.CURSOR_CONFIG_DIR) {
       env.CURSOR_CONFIG_DIR = entry.configDir;
+    } else if (provider.id === "opencode" && !env.OPENCODE_CONFIG_DIR) {
+      env.OPENCODE_CONFIG_DIR = entry.configDir;
     } else if (provider.id === "ollama" && !env.OLLAMA_HOST && /^https?:\/\//i.test(entry.configDir)) {
       env.OLLAMA_HOST = entry.configDir;
     } else if (provider.id === "lmstudio" && !env.LMSTUDIO_HOST && /^https?:\/\//i.test(entry.configDir)) {

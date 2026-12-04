@@ -47,6 +47,7 @@ import { grokProvider } from "./grok.js";
 import { codexProvider } from "./codex.js";
 import { copilotProvider } from "./copilot.js";
 import { cursorProvider } from "./cursor.js";
+import { opencodeProvider } from "./opencode.js";
 import { openrouterProvider } from "./openrouter.js";
 import { deepseekProvider } from "./deepseek.js";
 import { kimiProvider } from "./kimi.js";
@@ -64,6 +65,7 @@ export const PROVIDERS = [
   codexProvider,
   copilotProvider,
   cursorProvider,
+  opencodeProvider,
   openrouterProvider,
   deepseekProvider,
   kimiProvider,

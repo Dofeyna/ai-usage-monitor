@@ -56,6 +56,55 @@ def get_mem():
     except Exception:
         return None
 
+def get_swap():
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.check_output(["sysctl", "-n", "vm.swapusage"], text=True, timeout=3).strip()
+            def parse_mb(label):
+                m = re.search(label + r"\\s*=\\s*([\\d.]+)([KMGTP]?)", out, re.I)
+                if not m:
+                    return 0.0
+                val = float(m.group(1))
+                unit = (m.group(2) or "M").upper()
+                mult = {"K": 1 / 1048576.0, "M": 1 / 1024.0, "G": 1.0, "T": 1024.0}.get(unit, 1 / 1024.0)
+                return val * mult
+            total_gb = parse_mb("total")
+            used_gb = parse_mb("used")
+            if total_gb <= 0:
+                return None
+            pct = min(100, max(0, round((used_gb / total_gb) * 100)))
+            return {"usedGb": round(used_gb, 1), "totalGb": round(total_gb, 1), "pct": pct}
+        else:
+            info = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith(("SwapTotal:", "SwapFree:")):
+                        parts = line.split(":")
+                        info[parts[0].strip()] = int(parts[1].strip().split()[0]) * 1024
+            total = info.get("SwapTotal", 0)
+            if total <= 0:
+                return None
+            used = max(0, total - info.get("SwapFree", 0))
+            pct = min(100, max(0, round((used / total) * 100)))
+            return {"usedGb": round(used / (1024 ** 3), 1), "totalGb": round(total / (1024 ** 3), 1), "pct": pct}
+    except Exception:
+        return None
+
+def get_disk():
+    try:
+        du = shutil.disk_usage(os.path.expanduser("~"))
+        if du.total <= 0:
+            return None
+        pct = min(100, max(0, round((du.used / du.total) * 100)))
+        return {
+            "usedGb": round(du.used / (1024 ** 3), 0),
+            "totalGb": round(du.total / (1024 ** 3), 0),
+            "freeGb": round(du.free / (1024 ** 3), 0),
+            "pct": pct,
+        }
+    except Exception:
+        return None
+
 def get_tailscale(include_ip):
     bins = []
     found = shutil.which("tailscale")
@@ -90,6 +139,8 @@ print(json.dumps({
     "ok": True,
     "cpu": get_cpu(),
     "mem": get_mem(),
+    "swap": get_swap(),
+    "disk": get_disk(),
     "tailscale": get_tailscale(include_ip),
 }))
 `;
@@ -105,6 +156,8 @@ export async function fetchMachineHealth({ exec, machine, includeIp = false }) {
     fetchedAt: Date.now(),
     cpu: payload.cpu || null,
     mem: payload.mem || null,
+    swap: payload.swap || null,
+    disk: payload.disk || null,
     tailscale: payload.tailscale || null,
   };
 }

@@ -1,6 +1,6 @@
 # AI Usage Monitor
 
-See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity, Copilot, Cursor and 9 more — in a quiet [Herdr](https://herdr.dev) bottom bar and a side panel that stays across tabs. It reads usage the way the tools themselves do, so checking **burns zero tokens**.
+See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity, Copilot, Cursor, OpenCode and 9 more — in a quiet [Herdr](https://herdr.dev) bottom bar, compact sidebar, and a side panel that stays across tabs. It reads usage the way the tools themselves do, so checking **burns zero tokens**.
 
 ![AI Usage Monitor](preview.png)
 
@@ -20,7 +20,7 @@ See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity,
 
 `Ctrl+Shift+L` cycles layouts. **Settings → Switch back** returns to your previous layout, and **Delete main-usage** (shown from any other layout) removes it.
 
-> Linux: the shipped `keys.json` binds `cmd-shift-u`; bind `ctrl-shift-u` the same way (both the `global` and `layout:main-usage` entries).
+> **Platforms:** macOS and Linux (provider helpers use POSIX `/bin/sh`, `python3`, `ps`/`lsof`, `pbcopy`/`wl-copy`/`xclip`, and `osascript`/`notify-send`). On Linux, bind `ctrl-shift-u` in `keys.json` the same way as the shipped `cmd-shift-u` entries.
 
 ## Providers
 
@@ -34,6 +34,7 @@ The first four are on by default; turn any provider on or off with **`+`** in th
 | **Codex** `CDX` | 5h / weekly windows, plan, reset credits | `codex app-server` (`account/rateLimits/read`) |
 | GitHub Copilot `COP` | Premium requests, chat, completions | Copilot token or `gh auth token` |
 | Cursor `CUR` | Monthly fast requests | Cursor desktop login (`state.vscdb`) |
+| OpenCode `OPC` | Go 5h/weekly/monthly windows, Zen balance | Local `opencode.db` / `auth.json` or `OPENCODE_API_KEY` |
 | OpenRouter `OR` | Prepaid balance | `OPENROUTER_API_KEY` |
 | DeepSeek `DSK` | Wallet balance | `DEEPSEEK_API_KEY` |
 | Kimi / Moonshot `KMI` | Wallet balance (`.ai` / `.cn`) | `MOONSHOT_API_KEY` |
@@ -68,16 +69,17 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - **Codex:** email and plan from the token claims in `~/.codex/auth.json` (`CODEX_HOME`); the usage request itself is made by `codex app-server`.
 - **Copilot:** `~/.config/github-copilot/apps.json` / `hosts.json`, or `gh auth token`.
 - **Cursor:** the access token in Cursor's local `state.vscdb`.
+- **OpenCode:** Go/Zen credentials from `~/.local/share/opencode/opencode.db` (read-only), `auth.json`, or `OPENCODE_API_KEY`.
 - **API keys** from environment variables or key files: `OPENROUTER_API_KEY` (`~/.openrouter/api_key`), `DEEPSEEK_API_KEY` (`~/.deepseek/api_key`), `MOONSHOT_API_KEY` / `KIMI_API_KEY` (`~/.moonshot/api_key`), `ZAI_API_KEY` / `ZHIPU_API_KEY` (`~/.zai/api_key`), `MINIMAX_API_KEY` (`~/.minimax/api_key`), `AI_GATEWAY_API_KEY` (`~/.vercel-ai/api_key`), `OPENAI_ADMIN_KEY` (`~/.openai/admin_key`).
 
 **Local logs it reads (for token and cost stats, off until you turn them on)**
-- Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, LM Studio `conversations/` and `server-logs/`, Ollama `~/.ollama/logs/server*.log`, and OpenCode `~/.local/share/opencode/storage/message/`.
+- Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, Gemini CLI `~/.gemini/tmp/*/chats/session-*.json`, Pi `~/.pi/agent/sessions/**/*.jsonl`, OpenCode `~/.local/share/opencode/storage/message/`, LM Studio `conversations/` and `server-logs/`, and Ollama `~/.ollama/logs/server*.log`.
 - These files contain your conversations. They are parsed on the machine they're on, and only token counts, model names, timestamps and project folder names are kept. Message text is never stored, shown, exported or sent anywhere.
 - Per-tab spend reads only the session log of each open Claude Code, Codex, or Antigravity tab: Claude's `~/.claude/sessions/<pid>.json` names the session, Codex's is matched by folder and start time, and Antigravity's by session ID or start time. Same rules: numbers and model names only (tokens, context fill, prompt cache timestamp).
 - Log scanning is off by default. Enable it for this computer or individually for named remote machines in **Settings → Privacy**. A previous **All machines** selection now enables this computer only. Disabling access drops cached statistics for that machine and discards pending results.
 
 **Network requests**
-- Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider, over HTTPS to that provider's listed hosts only; redirects are refused (so a key is never forwarded to another host), and Kimi / Z.ai / MiniMax use one region you choose (`*_REGION`, default global) with no fallback to the other. Profile keys are references (`{"file"}`, `{"fromEnv"}`, `{"keychain"}`) resolved on the machine that uses them, never passed in a command line. If an explicit credential reference cannot be resolved, the refresh or launch stops.
+- Usage endpoints, only for providers you have enabled: `api.anthropic.com/api/oauth/usage`, `api.github.com/copilot_internal/user`, `www.cursor.com/api/usage`, `opencode.ai/inference/go/v1/usage` (`zen/go/v1/usage` & `console/api/billing/status`), `openrouter.ai/api/v1/credits` and `/auth/key`, `api.deepseek.com/user/balance`, `api.moonshot.ai` or `api.moonshot.cn` `/v1/users/me/balance`, `api.z.ai` or `open.bigmodel.cn` `/api/monitor/usage/quota/limit`, `api.minimax.io` or `www.minimaxi.com` `/v1/api/openplatform/coding_plan/remains`, `ai-gateway.vercel.sh/v1/credits`, and `api.openai.com/v1/organization/costs`. Each credential goes only to its own provider, over HTTPS to that provider's listed hosts only; redirects are refused (so a key is never forwarded to another host), and Kimi / Z.ai / MiniMax use one region you choose (`*_REGION`, default global) with no fallback to the other. Profile keys are references (`{"file"}`, `{"fromEnv"}`, `{"keychain"}`) resolved on the machine that uses them, never passed in a command line. If an explicit credential reference cannot be resolved, the refresh or launch stops.
 - Public status pages (no credentials sent): `status.anthropic.com`, `status.openai.com`, `www.githubstatus.com`, `status.cursor.com`.
 - Current API prices (no credentials sent; at most once a day, from this computer; off with **API prices → Built-in**): `models.dev/api.json`.
 - Local model servers: Ollama `127.0.0.1:11434` and LM Studio `127.0.0.1:1234`, or `OLLAMA_HOST` / `LMSTUDIO_HOST`.
@@ -96,7 +98,7 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 **Bottom bar & hover card**
 - Auto-sizing pills beside Herdr's status bar; hides itself on spaces with no detected providers.
 - Density `Minimal` / `Compact` / `Detailed` and window lane `Lowest` / `5h` / `7d`.
-- Hover card: every account with 5h/7d windows, plan, credits, running agents, incident and backoff badges, burn pace, reset countdowns, and host health (`CPU · RAM · Tailscale`; the IP only with names shown).
+- Hover card: every account with 5h/7d windows, plan, credits, running agents, incident and backoff badges, burn pace, reset countdowns, and host health (`CPU · RAM · Disk · Swap · Tailscale`; the IP only with names shown).
 
 **Alerts** (every one can be turned off in **Settings → Alerts & notifications**)
 - **What:** running low (`10%` / `20%` / `30%`, or `Off`), quota reset, provider outages, an agent hitting a usage limit, and switch suggestions, each with its own switch.
@@ -209,8 +211,8 @@ ai-usage-monitor/
 │       ├── layoutSetup.js           # In-app bar + side panel setup (main-usage layout)
 │       ├── format.js                # Formatting, burn-rate ETA, pacing, sparkline & switch suggestions
 │       ├── icons/                   # Tinted SVG icons
-│       ├── ui/                      # Modular GPUI views: components, bar, overview, providerView, settings
-│       └── providers/               # 15 provider fetchers + accounts, detect, machineHealth, localTokens,
+│       ├── ui/                      # Modular GPUI views: components, bar, sidebar, overview, providerView, settings, agents
+│       └── providers/               # 16 provider fetchers + accounts, detect, machineHealth, localTokens,
 │                                    # localLlmSavings, statusPage, exportReport, runtime
 ├── tests/unit/                      # Unit tests (run by scripts/check.sh)
 └── scripts/

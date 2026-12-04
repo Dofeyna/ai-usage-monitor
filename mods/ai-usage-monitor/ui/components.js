@@ -57,6 +57,12 @@ export function formatHealthLine(health) {
         : "";
     parts.push(`RAM ${health.mem.pct}%${gb}`);
   }
+  if (health.disk && typeof health.disk.pct === "number") {
+    parts.push(`Disk ${health.disk.pct}%`);
+  }
+  if (health.swap && typeof health.swap.usedGb === "number" && health.swap.usedGb >= 0.2) {
+    parts.push(`Swap ${health.swap.usedGb}G`);
+  }
   if (health.tailscale?.connected || health.tailscale?.ip) {
     parts.push(identitiesShown() && health.tailscale.ip ? `TS ${health.tailscale.ip}` : "TS on");
   }

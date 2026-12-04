@@ -229,6 +229,8 @@ SUITES.credentials = (assert) => {
   assert(argv && argv[2].includes("cat -- \"$REAL_HOME/\"'.openrouter/work_key'") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
   const argv2 = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: "sk-plain-secret" } });
   assert(!JSON.stringify(argv2).includes("sk-plain-secret"), "launch never exports a plain-text secret");
+  const opc = cleanProfileEnv({ OPENCODE_API_KEY: { fromEnv: "OPC_WORK_KEY" }, OPENCODE_CONFIG_DIR: "~/.opencode-work" });
+  assert(opc.refused.length === 0 && opc.env.OPENCODE_API_KEY.fromEnv === "OPC_WORK_KEY" && opc.env.OPENCODE_CONFIG_DIR === "~/.opencode-work", "opencode profile settings and credential ref accepted");
 };
 
 SUITES.limits = (assert) => {

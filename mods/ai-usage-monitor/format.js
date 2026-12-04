@@ -223,6 +223,9 @@ export function formatCreditsTag(providerId, credits) {
   if (providerId === "copilot" && credits.display && credits.display.includes("/")) {
     return `${credits.display} prem`;
   }
+  if (providerId === "opencode" && credits.display && credits.display.startsWith("$")) {
+    return credits.display;
+  }
   if (providerId === "openrouter" && credits.display && credits.display !== "—") {
     return credits.display;
   }
