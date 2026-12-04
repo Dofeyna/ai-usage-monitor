@@ -58,6 +58,10 @@ if not credits_data and not key_data:
     print(json.dumps({"ok": False, "error": err or "OpenRouter API request failed"}))
     sys.exit(0)
 
+include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
+if isinstance(key_data, dict) and not include_identity:
+    key_data = {k: v for k, v in key_data.items() if k != "label"}
+
 print(json.dumps({"ok": True, "credits": credits_data, "key": key_data}))
 `;
 
@@ -151,7 +155,7 @@ function normalizeOpenRouter(payload, machine) {
       {
         id: "openrouter-credits",
         name: "OpenRouter Balance",
-        description: k.label ? `Key: ${k.label}` : "Prepaid API credit pool",
+        description: "Prepaid API credit pool",
         lowestRemaining,
         buckets,
       },
@@ -169,13 +173,13 @@ export const openrouterProvider = {
   implemented: true,
   commandHint: "OpenRouter /api/v1/credits",
   launchCmd: null,
-  async fetch({ exec, machine, profile }) {
+  async fetch({ exec, machine, profile, includeIdentity = false }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.OPENROUTER_CONFIG_DIR) {
       env.OPENROUTER_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, OPENROUTER_FETCH_SCRIPT, [], 15000, env);
+    const res = await runPython(exec, machine, OPENROUTER_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || "").trim();
       throw new Error(msg || `OpenRouter helper exited with code ${res.code}`);

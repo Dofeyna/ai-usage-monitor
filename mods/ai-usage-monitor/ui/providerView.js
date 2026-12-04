@@ -48,7 +48,7 @@ function renderAccountCard(
   if (acctSummary) subParts.push(acctSummary);
   const creditsTag = formatCreditsTag(provider.id, snap?.credits);
   if (creditsTag) subParts.push(creditsTag);
-  if (entry.configDir) subParts.push(entry.configDir);
+  if (entry.configDir) subParts.push(redactText(entry.configDir));
   const subLine = subParts.join(" · ");
 
   const frac = snap ? clampFraction(snap.lowestRemaining) : 0;
@@ -152,7 +152,7 @@ function renderAccountCard(
         ),
     )
     .when(Boolean(err && !isBackedOff), (el) =>
-      el.child(div().text_size(11).text_color(t.blocked).child(err)),
+      el.child(div().text_size(11).text_color(t.blocked).child(redactText(err))),
     )
     .when(!snap && isLoad, (el) =>
       el.child(
@@ -587,7 +587,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
                   ),
               )
               .when(view.showInfo, (el3) =>
-                el3.child(div().text_size(11).text_color(t.dim).child(snapshot.note)),
+                el3.child(div().text_size(11).text_color(t.dim).child(redactText(snapshot.note))),
               ),
           ),
         ),

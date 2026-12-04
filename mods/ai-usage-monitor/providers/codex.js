@@ -20,6 +20,8 @@ def find_codex():
             return p
     return None
 
+include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
+
 def read_account_info():
     codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
     auth_path = os.path.join(codex_home, "auth.json")
@@ -33,8 +35,8 @@ def read_account_info():
             claims = json.loads(base64.urlsafe_b64decode(pad))
             plan = (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_plan_type")
             return {
-                "email": claims.get("email") or None,
-                "label": claims.get("name") or None,
+                "email": (claims.get("email") or None) if include_identity else None,
+                "label": (claims.get("name") or None) if include_identity else None,
                 "plan": plan.title() if isinstance(plan, str) and plan else None,
             }
     except Exception:
@@ -44,7 +46,7 @@ def read_account_info():
 account = read_account_info()
 codex_bin = find_codex()
 if not codex_bin:
-    print(json.dumps({"ok": False, "error": "codex CLI not found in PATH or ~/.local/bin", "account": account}))
+    print(json.dumps({"ok": False, "error": "codex CLI not found in PATH or ~/.local/bin"}))
     sys.exit(0)
 
 p = subprocess.Popen(
@@ -101,6 +103,8 @@ finally:
             pass
 
 if result is not None:
+    if isinstance(result, dict) and not include_identity:
+        result = {k: v for k, v in result.items() if k != "accountId"}
     print(json.dumps({"ok": True, "result": result, "account": account}))
 else:
     stderr_txt = ""
@@ -108,7 +112,7 @@ else:
         stderr_txt = (p.stderr.read() or "").strip()[:240]
     except Exception:
         pass
-    print(json.dumps({"ok": False, "error": error or stderr_txt or "Timed out reading Codex rate limits", "account": account}))
+    print(json.dumps({"ok": False, "error": error or stderr_txt or "Timed out reading Codex rate limits"}))
 `;
 
 function titleCase(str) {
@@ -235,13 +239,13 @@ export const codexProvider = {
   implemented: true,
   commandHint: "codex app-server account/rateLimits/read",
   launchCmd: ["codex"],
-  async fetch({ exec, machine, profile }) {
+  async fetch({ exec, machine, profile, includeIdentity = false }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.CODEX_HOME) {
       env.CODEX_HOME = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, CODEX_FETCH_SCRIPT, [], 25000, env);
+    const res = await runPython(exec, machine, CODEX_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 25000, env);
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || "").trim();
       throw new Error(msg || `Codex usage helper exited with code ${res.code}`);

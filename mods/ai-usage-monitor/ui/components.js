@@ -14,6 +14,7 @@ import {
   windowLabel,
   machineName,
   identitiesShown,
+  redactText,
 } from "../format.js";
 import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
 
@@ -55,8 +56,8 @@ export function formatHealthLine(health) {
         : "";
     parts.push(`RAM ${health.mem.pct}%${gb}`);
   }
-  if (health.tailscale?.ip) {
-    parts.push(identitiesShown() ? `TS ${health.tailscale.ip}` : "TS on");
+  if (health.tailscale?.connected || health.tailscale?.ip) {
+    parts.push(identitiesShown() && health.tailscale.ip ? `TS ${health.tailscale.ip}` : "TS on");
   }
   return parts.join(" · ");
 }
@@ -450,7 +451,7 @@ export function renderGroupCard(t, scopePrefix, group, now) {
             ),
         )
         .when(Boolean(cleanModels), (el) =>
-          el.child(div().text_size(11).text_color(t.dim).child(cleanModels)),
+          el.child(div().text_size(11).text_color(t.dim).child(redactText(cleanModels))),
         ),
     )
     .child(

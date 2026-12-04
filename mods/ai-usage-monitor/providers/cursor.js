@@ -25,6 +25,7 @@ else:
     else:
         db_candidates.append(os.path.join(home, ".config", "Cursor", "User", "globalStorage", "state.vscdb"))
 
+include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
 token = (os.environ.get("CURSOR_ACCESS_TOKEN") or "").strip()
 email = None
 
@@ -38,9 +39,10 @@ if not token:
             row = cur.execute("SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken'").fetchone()
             if row and row[0]:
                 token = str(row[0]).strip()
-            erow = cur.execute("SELECT value FROM ItemTable WHERE key = 'cursorAuth/cachedEmail'").fetchone()
-            if erow and erow[0]:
-                email = str(erow[0]).strip()
+            if include_identity:
+                erow = cur.execute("SELECT value FROM ItemTable WHERE key = 'cursorAuth/cachedEmail'").fetchone()
+                if erow and erow[0]:
+                    email = str(erow[0]).strip()
             conn.close()
             if token:
                 break
@@ -63,7 +65,7 @@ try:
             user_id = sub.split("|", 1)[1]
         elif sub:
             user_id = sub
-        if not email and claims.get("email"):
+        if include_identity and not email and claims.get("email"):
             email = claims.get("email")
 except Exception:
     pass
@@ -166,13 +168,13 @@ export const cursorProvider = {
   implemented: true,
   commandHint: "Cursor /api/usage",
   launchCmd: ["cursor"],
-  async fetch({ exec, machine, profile }) {
+  async fetch({ exec, machine, profile, includeIdentity = false }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.CURSOR_CONFIG_DIR) {
       env.CURSOR_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, CURSOR_FETCH_SCRIPT, [], 15000, env);
+    const res = await runPython(exec, machine, CURSOR_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || "").trim();
       throw new Error(msg || `Cursor helper exited with code ${res.code}`);

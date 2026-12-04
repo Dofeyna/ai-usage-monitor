@@ -53,6 +53,7 @@ if not ordered:
     print(json.dumps({"ok": False, "error": "No GitHub Copilot credentials found."}))
     sys.exit(0)
 
+include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
 last_err = "Copilot quota unavailable"
 for tok in ordered:
     req = urllib.request.Request(
@@ -67,6 +68,8 @@ for tok in ordered:
     try:
         with safe_urlopen(req, timeout=12) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and not include_identity:
+                data = {k: v for k, v in data.items() if k != "login"}
             print(json.dumps({"ok": True, "data": data}))
             sys.exit(0)
     except urllib.error.HTTPError as e:
@@ -188,13 +191,13 @@ export const copilotProvider = {
   implemented: true,
   commandHint: "GitHub Copilot /copilot_internal/user",
   launchCmd: ["gh", "copilot"],
-  async fetch({ exec, machine, profile }) {
+  async fetch({ exec, machine, profile, includeIdentity = false }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.COPILOT_CONFIG_DIR) {
       env.COPILOT_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, COPILOT_FETCH_SCRIPT, [], 15000, env);
+    const res = await runPython(exec, machine, COPILOT_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || "").trim();
       throw new Error(msg || `Copilot helper exited with code ${res.code}`);

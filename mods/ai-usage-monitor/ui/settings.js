@@ -6,7 +6,7 @@ import { ACCOUNTS_FILENAME } from "../providers/accounts.js";
 import { LOCAL_BASELINE_OPTIONS } from "../providers/localLlmSavings.js";
 import { PRICE_SOURCES, priceSourceSummary } from "../providers/priceList.js";
 import { USAGE_LAYOUT } from "../layoutSetup.js";
-import { machineName } from "../format.js";
+import { machineName, redactText } from "../format.js";
 
 export const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 export const BAR_DENSITIES = ["minimal", "compact", "detailed"];
@@ -439,10 +439,10 @@ export function renderLayoutSetupCard(view, t) {
     .child(div().text_size(11).text_color(t.muted).child(summary))
     .when(buttons.length > 0, (el) => el.child(h_flex().gap(6).flex_wrap().children(buttons)))
     .when(!!view.layoutSetupMsg, (el) =>
-      el.child(div().text_size(10.5).text_color(t.dim).child(view.layoutSetupMsg)),
+      el.child(div().text_size(10.5).text_color(t.dim).child(redactText(view.layoutSetupMsg))),
     )
     .when(!!view.layoutSetupError, (el) =>
-      el.child(div().text_size(10.5).text_color(t.blocked).child(view.layoutSetupError)),
+      el.child(div().text_size(10.5).text_color(t.blocked).child(redactText(view.layoutSetupError))),
     )
     .when(shownIsUsage && st.exists, (el) =>
       el.child(
@@ -848,7 +848,7 @@ export function renderSettingsView(view, t) {
                 .text_size(10.5)
                 .text_color(view.profileErrorMsg ? t.blocked : t.done)
                 .truncate()
-                .child(view.profileErrorMsg || view.profileStatusMsg || ""),
+                .child(redactText(view.profileErrorMsg || view.profileStatusMsg || "")),
             )
             .child(
               div()
@@ -955,7 +955,7 @@ export function renderSettingsView(view, t) {
                   )
                   .when(Boolean(acc.configDir), (el) =>
                     el.child(
-                      div().text_size(10).text_color(t.dim).truncate().child(acc.configDir),
+                      div().text_size(10).text_color(t.dim).truncate().child(redactText(acc.configDir)),
                     ),
                   ),
               )

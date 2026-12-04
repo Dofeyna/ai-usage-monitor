@@ -119,7 +119,7 @@ function normalizeOllama(payload, machine) {
     lowestRemaining: headroomFrac,
     nextResetMs: null,
     summary: running.length > 0 ? `${running.length} run` : formatPercent(headroomFrac),
-    note: `Local Ollama runtime at ${payload.host}. Shows active models in memory and remaining system RAM headroom.`,
+    note: "Local Ollama runtime. Shows active models in memory and remaining system RAM headroom.",
     credits: {
       label: "VRAM USED",
       display: running.length > 0 ? fmtGb(usedVramBytes) : "0 GB",
@@ -132,7 +132,7 @@ function normalizeOllama(payload, machine) {
         description:
           runningNames.length > 0
             ? `Loaded: ${runningNames.join(", ")}`
-            : `${installedCount} local models ready on ${machine || "this computer"}`,
+            : `${installedCount} local models ready`,
         lowestRemaining: headroomFrac,
         buckets,
       },

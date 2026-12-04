@@ -78,6 +78,7 @@ import {
   machineName,
   setKnownMachines,
   stripIdentity,
+  stripHealthIdentity,
 } from "./format.js";
 import * as fs from "fs/promises";
 import {
@@ -1226,7 +1227,7 @@ export default class AIUsageMonitor extends View {
     cx.notify();
   }
 
-  /** Drops emails and account names from stored readings (identities hidden). */
+  /** Drops emails, account names, and Tailscale IPs from stored readings (identities hidden). */
   scrubStoredIdentities() {
     const snaps = readSharedObject(SHARED_SNAPSHOTS_KEY, {});
     let changed = false;
@@ -1238,6 +1239,17 @@ export default class AIUsageMonitor extends View {
       } else next[k] = v;
     }
     if (changed) setShared(SHARED_SNAPSHOTS_KEY, next);
+
+    const healthMap = readSharedObject(SHARED_HEALTH_KEY, {});
+    let healthChanged = false;
+    const nextHealth = {};
+    for (const [k, v] of Object.entries(healthMap)) {
+      if (v?.tailscale?.ip) {
+        nextHealth[k] = stripHealthIdentity(v);
+        healthChanged = true;
+      } else nextHealth[k] = v;
+    }
+    if (healthChanged) setShared(SHARED_HEALTH_KEY, nextHealth);
   }
 
   updatePrefs(patch) {
@@ -1485,6 +1497,9 @@ export default class AIUsageMonitor extends View {
   }
 
   writeHealth(machine, health) {
+    if (health && !this.readPrefs().showEmails) {
+      health = stripHealthIdentity(health);
+    }
     const mKey = machine || "local";
     const prev = readSharedObject(SHARED_HEALTH_KEY, {});
     setShared(SHARED_HEALTH_KEY, { ...prev, [mKey]: health });
@@ -2411,6 +2426,7 @@ export default class AIUsageMonitor extends View {
           readTextFile,
           machine: entry.machine,
           profile: entry,
+          includeIdentity: this.readPrefs().showEmails,
         });
         if (revision !== shared(SHARED_CACHE_REVISION)) return;
         this.now = Date.now();
@@ -2474,7 +2490,11 @@ export default class AIUsageMonitor extends View {
     const revision = shared(SHARED_CACHE_REVISION);
     cx.spawn(async (cx) => {
       try {
-        const health = await fetchMachineHealth({ exec, machine });
+        const health = await fetchMachineHealth({
+          exec,
+          machine,
+          includeIp: this.readPrefs().showEmails,
+        });
         if (revision === shared(SHARED_CACHE_REVISION)) this.writeHealth(machine, health);
       } catch {
         // Optional info; stay quiet on failure.

@@ -73,7 +73,7 @@ function normalizeLmStudio(payload, machine) {
     lowestRemaining: 1,
     nextResetMs: null,
     summary: loadedCount > 0 ? `${loadedCount} run` : formatPercent(1),
-    note: `Local LM Studio server at ${payload.host}. Reports loaded models and quantization.`,
+    note: "Local LM Studio server. Reports loaded models and quantization.",
     credits: {
       label: "LOADED",
       display: String(loadedCount),
@@ -86,7 +86,7 @@ function normalizeLmStudio(payload, machine) {
         description:
           loadedCount > 0
             ? loaded.map((m) => m.id).filter(Boolean).slice(0, 3).join(", ")
-            : `Listening on ${payload.host}`,
+            : "Local server ready",
         lowestRemaining: 1,
         buckets,
       },

@@ -73,13 +73,15 @@ export const grokProvider = {
   implemented: true,
   commandHint: "grok usage --json & whoami",
   launchCmd: ["grok"],
-  async fetch({ exec, machine, profile }) {
+  async fetch({ exec, machine, profile, includeIdentity = false }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.HOME) env.HOME = profile.configDir;
 
     const [usageRes, whoamiRes] = await Promise.allSettled([
       runCli(exec, machine, "grok", ["usage", "--json"], 25000, env),
-      runCli(exec, machine, "grok", ["whoami", "--format", "json"], 15000, env),
+      includeIdentity
+        ? runCli(exec, machine, "grok", ["whoami", "--format", "json"], 15000, env)
+        : Promise.resolve(null),
     ]);
 
     if (usageRes.status === "rejected") {
@@ -93,7 +95,7 @@ export const grokProvider = {
     const usagePayload = parseJsonPayload(usageRes.value.stdout, "grok usage");
 
     let whoamiPayload = null;
-    if (whoamiRes.status === "fulfilled" && whoamiRes.value.code === 0) {
+    if (includeIdentity && whoamiRes.status === "fulfilled" && whoamiRes.value?.code === 0) {
       try {
         whoamiPayload = parseJsonPayload(whoamiRes.value.stdout, "grok whoami");
       } catch {

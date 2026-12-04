@@ -56,7 +56,7 @@ def get_mem():
     except Exception:
         return None
 
-def get_tailscale():
+def get_tailscale(include_ip):
     bins = []
     found = shutil.which("tailscale")
     if found:
@@ -71,7 +71,7 @@ def get_tailscale():
             if r.returncode == 0:
                 ip = (r.stdout.strip().splitlines() or [""])[0].strip()
                 if re.fullmatch(r"\\d+\\.\\d+\\.\\d+\\.\\d+", ip):
-                    return {"connected": True, "ip": ip}
+                    return {"connected": True, "ip": ip if include_ip else None}
         except Exception:
             pass
     # Fallback: detect utun Tailscale CGNAT address (100.64.0.0/10) via ifconfig
@@ -79,21 +79,23 @@ def get_tailscale():
         r = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=2)
         if r.returncode == 0:
             for m in re.finditer(r"inet\\s+(100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.\\d+\\.\\d+)", r.stdout):
-                return {"connected": True, "ip": m.group(1)}
+                return {"connected": True, "ip": m.group(1) if include_ip else None}
     except Exception:
         pass
     return None
+
+include_ip = len(sys.argv) > 1 and sys.argv[1] == "1"
 
 print(json.dumps({
     "ok": True,
     "cpu": get_cpu(),
     "mem": get_mem(),
-    "tailscale": get_tailscale(),
+    "tailscale": get_tailscale(include_ip),
 }))
 `;
 
-export async function fetchMachineHealth({ exec, machine }) {
-  const res = await runPython(exec, machine, HEALTH_SCRIPT, 10000);
+export async function fetchMachineHealth({ exec, machine, includeIp = false }) {
+  const res = await runPython(exec, machine, HEALTH_SCRIPT, [includeIp ? "1" : "0"], 10000);
   if (res.code !== 0) {
     throw new Error((res.stderr || res.stdout || "").trim() || `health check exited ${res.code}`);
   }

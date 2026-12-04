@@ -11,7 +11,7 @@ import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
 import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
 import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
-import { machineName, setKnownMachines, redactText, stripIdentity, accountIdentity } from "./format.js";
+import { machineName, setKnownMachines, redactText, stripIdentity, stripHealthIdentity, accountIdentity } from "./format.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
@@ -31,8 +31,11 @@ const SUITES = {
     const r = redactText("ssh 100.64.0.1: denied for a.person@example.com in /Users/someone/.codex at 13:10:05");
     assert(!/100\.64|example\.com|someone/.test(r) && r.includes("13:10:05"), "hidden: error text masks IPs, emails, home folders");
     assert(redactText("timeout on devbox") === "timeout on Remote 2", "hidden: machine names in errors");
+    assert(redactText("/Users/someone/.claude-work") === "~/.claude-work", "hidden: config dir home path masked");
     const st = stripIdentity(acct);
     assert(!st.email && !("name" in st) && !("orgName" in { ...stripIdentity({ ...acct, orgName: "x" }) }) && st.plan === "Plus", "stored accounts keep only label and plan");
+    const sh = stripHealthIdentity({ cpu: { pct: 10 }, tailscale: { connected: true, ip: "100.64.0.1" } });
+    assert(sh.tailscale.connected === true && sh.tailscale.ip === null, "stored health drops Tailscale IP while hidden");
     setShowEmails(true);
     assert(machineName("devbox") === "devbox" && accountIdentity(acct) === "a.person" && redactText("100.64.0.1") === "100.64.0.1", "shown: names, handles and addresses");
     setShowEmails(false);

@@ -179,6 +179,13 @@ export function stripIdentity(account) {
   return { label: account.label ?? null, plan: account.plan ?? null, email: null };
 }
 
+/** Drops the Tailscale IP from a stored health reading while identities are hidden. */
+export function stripHealthIdentity(health) {
+  if (!health || typeof health !== "object") return health;
+  if (!health.tailscale || typeof health.tailscale !== "object" || !health.tailscale.ip) return health;
+  return { ...health, tailscale: { ...health.tailscale, ip: null } };
+}
+
 export function formatAccountSummary(account) {
   if (!account) return "";
   const parts = [];

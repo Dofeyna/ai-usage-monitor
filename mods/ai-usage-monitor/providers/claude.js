@@ -33,14 +33,15 @@ def format_plan(sub_type, tier):
         return "Enterprise"
     return sub_type.title() if sub_type else None
 
+include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
 home = os.path.expanduser("~")
 custom_config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or ""
 claude_dir = os.path.abspath(os.path.expanduser(custom_config_dir)) if custom_config_dir else os.path.join(home, ".claude")
 claude_json = (
-    read_json(os.path.join(claude_dir, ".claude.json"))
-    or (None if custom_config_dir else read_json(os.path.join(home, ".claude.json")))
-    or {}
-)
+    (read_json(os.path.join(claude_dir, ".claude.json"))
+     or (None if custom_config_dir else read_json(os.path.join(home, ".claude.json"))))
+    if include_identity else None
+) or {}
 oauth_acct = claude_json.get("oauthAccount") or {}
 
 candidates = []
@@ -82,8 +83,8 @@ ordered = sorted(by_tok.values(), key=lambda x: x.get("expiresAt") or 0, reverse
 
 primary_meta = ordered[0] if ordered else {}
 account = {
-    "email": oauth_acct.get("emailAddress") or None,
-    "orgName": oauth_acct.get("organizationName") or None,
+    "email": (oauth_acct.get("emailAddress") or None) if include_identity else None,
+    "orgName": (oauth_acct.get("organizationName") or None) if include_identity else None,
     "plan": format_plan(primary_meta.get("subscriptionType"), primary_meta.get("rateLimitTier")),
 }
 
@@ -92,7 +93,6 @@ if not ordered:
         "ok": False,
         "status": 0,
         "error": "No Claude Code OAuth credentials found. Sign in with 'claude' first.",
-        "account": account,
     }))
     sys.exit(0)
 
@@ -145,7 +145,6 @@ print(json.dumps({
     "status": last_status,
     "retryAfterSec": last_retry_after,
     "error": last_err or "Failed to fetch Claude usage",
-    "account": account,
 }))
 `;
 
@@ -313,13 +312,13 @@ export const claudeProvider = {
   implemented: true,
   commandHint: "Claude OAuth /api/oauth/usage",
   launchCmd: ["claude"],
-  async fetch({ exec, machine, profile }) {
+  async fetch({ exec, machine, profile, includeIdentity = false }) {
     const env = { ...(profile?.env || {}) };
     if (profile?.configDir && !env.CLAUDE_CONFIG_DIR) {
       env.CLAUDE_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, CLAUDE_FETCH_SCRIPT, [], 25000, env);
+    const res = await runPython(exec, machine, CLAUDE_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 25000, env);
     if (res.code !== 0) {
       const msg = (res.stderr || res.stdout || "").trim();
       throw new Error(msg || `Claude usage helper exited with code ${res.code}`);

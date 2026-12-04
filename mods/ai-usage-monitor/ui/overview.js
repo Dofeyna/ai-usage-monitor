@@ -16,6 +16,7 @@ import {
   switchAlternatives,
   healthColor,
   machineName,
+  redactText,
 } from "../format.js";
 import {
   compactBucketLine,
@@ -136,7 +137,7 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
         ),
     )
     .when(Boolean(view.exportStatusMsg), (el) =>
-      el.child(div().text_size(10).text_color(t.done).child(view.exportStatusMsg)),
+      el.child(div().text_size(10).text_color(t.done).child(redactText(view.exportStatusMsg))),
     )
     .child(
       h_flex()
