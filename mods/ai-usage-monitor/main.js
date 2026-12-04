@@ -92,6 +92,7 @@ import {
 } from "./layoutSetup.js";
 import { compactBucketLine, selectWindowMetric } from "./ui/components.js";
 import { renderBarView } from "./ui/bar.js";
+import { renderSidebarView } from "./ui/sidebar.js";
 import { renderOverviewView } from "./ui/overview.js";
 import { renderProviderView } from "./ui/providerView.js";
 import {
@@ -278,8 +279,24 @@ function buildCheckFixtures(now) {
       { address: "t2", status: "done", seq: 7, tab: "tb2", where: "api / 2", machine: null, providerId: "codex", programName: "Codex", kind: "codex" },
     ],
     agentSpend: {
-      t1: { tokens: 18400000, costUsd: 23.41, model: "claude-opus-5-5", turns: 96 },
-      t2: { tokens: 403699, costUsd: 0.43, model: "gpt-6.2-sol", turns: 9 },
+      t1: {
+        tokens: 18400000,
+        costUsd: 23.41,
+        model: "claude-opus-5-5",
+        turns: 96,
+        contextTokens: 156000,
+        contextWindow: 200000,
+        cacheTtlMs: 300000,
+        cacheAt: now - 85 * 1000,
+      },
+      t2: {
+        tokens: 403699,
+        costUsd: 0.43,
+        model: "gpt-6.2-sol",
+        turns: 9,
+        contextTokens: 64000,
+        contextWindow: 272000,
+      },
     },
     limits: {
       t2: {
@@ -508,6 +525,10 @@ export default class AIUsageMonitor extends View {
     return this.isBar || props()?.mode === "bar";
   }
 
+  isSidebarMode() {
+    return props()?.mode === "sidebar";
+  }
+
   isPanelMode() {
     return props()?.mode === "panel";
   }
@@ -623,6 +644,15 @@ export default class AIUsageMonitor extends View {
         cx.notify();
       } else if (this.isBarMode()) {
         this.syncBarLayout();
+      } else if (Date.now() - this.now >= 5000) {
+        const now = Date.now();
+        const hasWarmCache = Object.values(this.readAgentSpend()).some(
+          (s) => s?.cacheAt && s?.cacheTtlMs && s.cacheAt + s.cacheTtlMs > now,
+        );
+        if (hasWarmCache) {
+          this.now = now;
+          cx.notify();
+        }
       }
     });
 
@@ -1740,6 +1770,7 @@ export default class AIUsageMonitor extends View {
         address: a.address,
         status: a.status,
         seq: a.seq,
+        space: a.space || null,
         tab: a.tab,
         where: [a.space_name, a.pane_name || a.tab_name].filter(Boolean).join(" / "),
         title: a.title,
@@ -1994,6 +2025,20 @@ export default class AIUsageMonitor extends View {
     }
   }
 
+  /** Sends `/compact` to an idle Claude Code tab when the user clicks the button. */
+  sendCompact(address, cx) {
+    cx.spawn(async (cx) => {
+      const agent = this.listAgents().find((candidate) => candidate.address === address);
+      if (!agent || agent.kind !== "claude" || agent.status === "working" || agent.status === "blocked") return;
+      try {
+        await hc(["send", address, "/compact"]);
+      } catch {
+        // Tab closed or busy.
+      }
+      cx.notify();
+    });
+  }
+
   /** Types the resume message into an agent tab (hc waits out a half-typed draft). */
   async sendResume(address) {
     try {
@@ -2099,7 +2144,7 @@ export default class AIUsageMonitor extends View {
   }
 
   machineMode() {
-    if (this.isBarMode()) return "auto";
+    if (this.isBarMode() || this.isSidebarMode()) return "auto";
     if (this.localMachineOverride) return this.localMachineOverride;
     return this.readPrefs().machineMode || "auto";
   }
@@ -2125,7 +2170,7 @@ export default class AIUsageMonitor extends View {
   }
 
   targetMachines() {
-    if (this.isBarMode()) {
+    if (this.isBarMode() || this.isSidebarMode()) {
       return [this.activeSpaceMachine()];
     }
     const mode = this.machineMode();
@@ -2235,19 +2280,23 @@ export default class AIUsageMonitor extends View {
     return null;
   }
 
-  launchAccount(provider, entry) {
-    const args = this.launchArgs(provider, entry);
+  launchAccount(provider, entry, preferredSpaceId = null) {
+    const args = this.launchArgs(provider, entry, preferredSpaceId);
     if (args) run("tab.new", args);
   }
 
   /** tab.new arguments that start this account's CLI with its profile env, or null. */
-  launchArgs(provider, entry) {
+  launchArgs(provider, entry, preferredSpaceId = null) {
     const argv = buildLaunchArgv(provider, entry);
     if (!argv) return null;
     const allSpaces = spaces() || [];
+    const preferredSpace = preferredSpaceId ? allSpaces.find((s) => s.id === preferredSpaceId) : null;
     const activeSpace = allSpaces.find((s) => s.active);
-    let targetSpace = activeSpace;
-    if (!activeSpace || entry.machine !== (activeSpace.machine ?? null)) {
+    let targetSpace =
+      preferredSpace && (preferredSpace.machine ?? null) === (entry.machine ?? null)
+        ? preferredSpace
+        : activeSpace;
+    if (!targetSpace || entry.machine !== (targetSpace.machine ?? null)) {
       targetSpace = allSpaces.find((s) => (s.machine ?? null) === (entry.machine ?? null));
     }
     if (!targetSpace?.id) return null;
@@ -3500,6 +3549,10 @@ export default class AIUsageMonitor extends View {
 
     if (this.isBarMode()) {
       return renderBarView(this, t, this.activeSpaceMachine(), snapshots);
+    }
+
+    if (this.isSidebarMode()) {
+      return renderSidebarView(this, t, this.activeSpaceMachine(), snapshots);
     }
 
     const machinesList = this.targetMachines();

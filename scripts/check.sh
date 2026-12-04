@@ -20,6 +20,7 @@ MODES=(
   'window|{}'
   'overlay|{"overlay":"check"}'
   'bar|{"mode":"bar"}'
+  'sidebar|{"mode":"sidebar"}'
   'panel|{"mode":"panel"}'
   'settings|{"settings":true}'
   'provider|{"provider":"claude"}'

@@ -15,7 +15,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - These CLIs talk to their own services with their own logins, as they do when you use them.
 - `security find-generic-password` (macOS Keychain, Claude only) and `gh auth token` (Copilot, if no Copilot token file is found).
 - Host health: `sysctl`, `vm_stat`, `tailscale ip -4`, `ifconfig`.
-- Agent tabs, through Herdr’s `hc`: with per-machine log stats enabled, the monitor looks up agent process IDs and, for Codex, working folders and session IDs. **Settings → Privacy → Inspect agent screens for usage limits** is off by default. When enabled, the monitor reads stopped agent screens, including remote ones, and checks the last 15 nonempty lines for a limit notice. It caches the detected status and reset time. Screen text is discarded. Sending `continue` requires **Resume now** or **Resume at reset** on that tab.
+- Agent tabs, through Herdr’s `hc`: with per-machine log stats enabled, the monitor looks up agent process IDs (`ps` / `lsof` on macOS or `/proc` on Linux) to match Claude Code, Codex, and Antigravity session logs on the machine they run on. **Settings → Privacy → Inspect agent screens for usage limits** is off by default. When enabled, the monitor reads stopped agent screens, including remote ones, and checks the last 15 nonempty lines for a limit notice. It caches the detected status and reset time. Screen text is discarded. Sending `continue` or `/compact` requires clicking the button on that tab.
 - System notifications on this computer: `osascript` (macOS Notification Center) or `notify-send` (Linux), with the title and text passed as arguments. **Settings → Alerts → System notifications** turns them off.
 - Only when you click: `pbcopy` / `wl-copy` / `xclip` (**Copy**), write a private file in Downloads (**JSON** / **CSV**), and the provider's CLI in a new Herdr tab (**Launch**).
 
@@ -29,7 +29,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 **Local logs it reads (for token and cost stats, off until you turn them on)**
 - Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, LM Studio `conversations/` and `server-logs/`, Ollama `~/.ollama/logs/server*.log`, and OpenCode `~/.local/share/opencode/storage/message/`.
 - These files contain your conversations. They are parsed on the machine they're on, and only token counts, model names, timestamps and project folder names are kept. Message text is never stored, shown, exported or sent anywhere.
-- Per-tab spend reads only the session log of each open Claude Code or Codex tab: Claude's `~/.claude/sessions/<pid>.json` names the session, and Codex's is matched by folder and start time. Same rules: numbers and model names only.
+- Per-tab spend reads only the session log of each open Claude Code, Codex, or Antigravity tab: Claude's `~/.claude/sessions/<pid>.json` names the session, Codex's is matched by folder and start time, and Antigravity's by session ID or start time. Same rules: numbers and model names only (tokens, context fill, prompt cache timestamp).
 - Log scanning is off by default. Enable it for this computer or individually for named remote machines in **Settings → Privacy**. A previous **All machines** selection now enables this computer only. Disabling access drops cached statistics for that machine and discards pending results.
 
 **Network requests**
@@ -49,7 +49,7 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
 ## What you see
 
-The mod renders in three layout modes driven by `props().mode`:
+The mod renders in four layout modes driven by `props().mode`: (`"bar"`, `"sidebar"`, `"panel"`, and default full pane / floating window).
 
 ### 1. Quiet Bottom Status Bar (`props: { mode: "bar" }`)
 Docked beside `workspace-status` in the `main-usage` layout (`28px` tall, `chrome` fill, 1px top/left `border`):

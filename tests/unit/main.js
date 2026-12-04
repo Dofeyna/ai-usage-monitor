@@ -12,7 +12,7 @@ import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
 import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, buildLaunchArgv } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, csvCell, makeNamer } from "./providers/exportReport.js";
 import { machineName, setKnownMachines, redactText, stripIdentity, stripHealthIdentity, accountIdentity } from "./format.js";
-import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken } from "./format.js";
+import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken, formatWeeklyAllowance, formatContextFill, formatCacheWarmth } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
 const CANARY = "__CANARY__" === "1";
@@ -261,9 +261,25 @@ SUITES.limits = (assert) => {
   assert(parseLimitNotice(screen("Running tests... rate limiting is handled by the client"), now) === null, "ordinary text about limits doesn't count");
   assert(parseLimitNotice("", now) === null, "empty screen");
 
-  assert(spendKind({ app: "claude-code" }) === "claude" && spendKind({ app: "codex" }) === "codex", "spend reader by app");
+  assert(spendKind({ app: "claude-code" }) === "claude" && spendKind({ app: "codex" }) === "codex" && spendKind({ app: "agy" }) === "antigravity", "spend reader by app");
   assert(spendKind({ app: null, program: { key: "claude", name: "Claude Code" } }) === "claude", "spend reader by program");
   assert(spendKind({ app: "grok" }) === null, "no reader for agents without a session log");
+
+  const ctxOk = formatContextFill(100000, 200000);
+  assert(ctxOk && ctxOk.pct === 50 && ctxOk.level === "good" && ctxOk.label === "Ctx 50%", "context fill: 50% good");
+  const ctxWarn = formatContextFill(160000, 200000);
+  assert(ctxWarn && ctxWarn.pct === 80 && ctxWarn.level === "warning", "context fill: 80% warning");
+  const ctxCrit = formatContextFill(185000, 200000);
+  assert(ctxCrit && ctxCrit.pct === 93 && ctxCrit.level === "critical", "context fill: 93% critical");
+  assert(formatContextFill(0, 200000) === null && formatContextFill(100, 0) === null, "context fill: invalid inputs -> null");
+
+  const cw = formatCacheWarmth(now - 95 * 1000, 300000, now);
+  assert(cw && cw.label === "cache 3m 25s", "cache warmth: countdown formatted");
+  assert(formatCacheWarmth(now - 301 * 1000, 300000, now) === null, "cache warmth: expired -> null");
+
+  assert(formatWeeklyAllowance("weekly", 0.72, now + 4 * 86400e3, now) === "~18%/day left", "weekly allowance: daily target");
+  assert(formatWeeklyAllowance("weekly", 0.5, now + 6 * 3600e3, now) === null, "weekly allowance: hidden under 12h");
+  assert(formatWeeklyAllowance("5h", 0.5, now + 4 * 86400e3, now) === null, "weekly allowance: weekly windows only");
 };
 
 SUITES.switching = (assert) => {

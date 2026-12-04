@@ -10,6 +10,7 @@ import {
   buildSparkline,
   computeDailyBurn,
   computeWindowPace,
+  formatWeeklyAllowance,
   healthColor,
   windowLabel,
   machineName,
@@ -336,8 +337,10 @@ export function renderBucket(t, scopeId, bucket, now) {
   const usedPct = Math.max(0, 100 - pctNum);
   const barColor = healthColor(t, frac);
   const pace = computeWindowPace(bucket.window, frac, bucket.resetMs, now);
+  const dailyAllowance = formatWeeklyAllowance(bucket.window, frac, bucket.resetMs, now);
   const paceColor =
     pace?.status === "fast" ? t.working : pace?.status === "ahead" ? t.done : t.dim;
+  const rightMeta = [dailyAllowance, pace?.label].filter(Boolean).join(" · ");
   const resetText = bucket.resetMs
     ? `Resets in ${formatDuration(bucket.resetMs - now)} (${formatResetClock(bucket.resetMs, now)})`
     : bucket.description
@@ -405,8 +408,8 @@ export function renderBucket(t, scopeId, bucket, now) {
         .gap(8)
         .text_size(11)
         .child(div().text_color(t.muted).truncate().child(resetText))
-        .when(Boolean(pace), (el) =>
-          el.child(div().flex_none().text_size(10).text_color(paceColor).child(pace.label)),
+        .when(Boolean(rightMeta), (el) =>
+          el.child(div().flex_none().text_size(10).text_color(paceColor).child(rightMeta)),
         ),
     );
 }

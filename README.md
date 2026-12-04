@@ -8,7 +8,7 @@ See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity,
 
 - **One glance, every account.** `● CLD 42–97%  ● CDX 99%  ● GRK 98%` in the bottom bar; hover for 5-hour and weekly windows, reset times and plan details. Multiple accounts and Herdr machines included.
 - **Warned before you hit the wall.** A notification when an account runs low (click it to start your healthiest other account in a new tab), a forecast when your pace will empty a quota before it resets, a Dock badge, and outage alerts from provider status pages.
-- **Made for parallel agents.** Each agent tab's tokens and cost, how many agents are burning each quota, and when an agent stops on a usage limit: an alert with its reset time, and an optional resume once the limit resets.
+- **Made for parallel agents.** Each agent tab's tokens, cost, context window fill % (with one-click `/compact` when a Claude session fills up), Claude prompt cache warmth countdown, and when an agent stops on a usage limit: an alert with its reset time, one-click switch to a healthy account, or resume once the limit resets.
 - **Know what your plan is worth.** Token totals, cache hit rate and API-equivalent cost from local logs, per repo and per model; what your local models (Ollama, LM Studio) saved you versus cloud prices.
 - **Private by design.** No monitor telemetry. Live API pricing uses models.dev and can be switched to built-in prices. See [Permissions & Privacy](#permissions--privacy).
 
@@ -59,7 +59,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 - These CLIs talk to their own services with their own logins, as they do when you use them.
 - `security find-generic-password` (macOS Keychain, Claude only) and `gh auth token` (Copilot, if no Copilot token file is found).
 - Host health: `sysctl`, `vm_stat`, `tailscale ip -4`, `ifconfig`.
-- Agent tabs, through Herdr’s `hc`: with per-machine log stats enabled, the monitor looks up agent process IDs and, for Codex, working folders and session IDs. **Settings → Privacy → Inspect agent screens for usage limits** is off by default. When enabled, the monitor reads stopped agent screens, including remote ones, and checks the last 15 nonempty lines for a limit notice. It caches the detected status and reset time. Screen text is discarded. Sending `continue` requires **Resume now** or **Resume at reset** on that tab.
+- Agent tabs, through Herdr’s `hc`: with per-machine log stats enabled, the monitor looks up agent process IDs (`ps` / `lsof` on macOS or `/proc` on Linux) to match Claude Code, Codex, and Antigravity session logs on the machine they run on. **Settings → Privacy → Inspect agent screens for usage limits** is off by default. When enabled, the monitor reads stopped agent screens, including remote ones, and checks the last 15 nonempty lines for a limit notice. It caches the detected status and reset time. Screen text is discarded. Sending `continue` or `/compact` requires clicking the button on that tab.
 - System notifications on this computer: `osascript` (macOS Notification Center) or `notify-send` (Linux), with the title and text passed as arguments. **Settings → Alerts → System notifications** turns them off.
 - Only when you click: `pbcopy` / `wl-copy` / `xclip` (**Copy**), write a private file in Downloads (**JSON** / **CSV**), and the provider's CLI in a new Herdr tab (**Launch**).
 
@@ -73,7 +73,7 @@ This mod runs programs, reads credentials and logs outside its own folder, and m
 **Local logs it reads (for token and cost stats, off until you turn them on)**
 - Claude Code `~/.claude/projects/*/*.jsonl`, Codex `~/.codex/sessions/**/*.jsonl`, Antigravity `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`, LM Studio `conversations/` and `server-logs/`, Ollama `~/.ollama/logs/server*.log`, and OpenCode `~/.local/share/opencode/storage/message/`.
 - These files contain your conversations. They are parsed on the machine they're on, and only token counts, model names, timestamps and project folder names are kept. Message text is never stored, shown, exported or sent anywhere.
-- Per-tab spend reads only the session log of each open Claude Code or Codex tab: Claude's `~/.claude/sessions/<pid>.json` names the session, and Codex's is matched by folder and start time. Same rules: numbers and model names only.
+- Per-tab spend reads only the session log of each open Claude Code, Codex, or Antigravity tab: Claude's `~/.claude/sessions/<pid>.json` names the session, Codex's is matched by folder and start time, and Antigravity's by session ID or start time. Same rules: numbers and model names only (tokens, context fill, prompt cache timestamp).
 - Log scanning is off by default. Enable it for this computer or individually for named remote machines in **Settings → Privacy**. A previous **All machines** selection now enables this computer only. Disabling access drops cached statistics for that machine and discards pending results.
 
 **Network requests**
@@ -111,8 +111,9 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
 **Side panel & window**
 - **All** overview: every live account with progress, reset timers, burn ETAs, `N running` agent badges, and switch suggestions with one-click **Launch**.
-- **Agent tabs:** every agent tab with its status, and (with token stats on) the tokens, API-equivalent cost, model and turns of its current session, sub-agents included. Click a row to go to that tab. Provider tabs show just their own agents.
-- Provider tabs with per-window bars, pace markers, and a 24-hour quota timeline with today's burn.
+- **Agent tabs:** every agent tab with its status, and (with token stats on) its tokens, API-equivalent cost, model, turns, context window fill % (plus `/compact` when Claude is ≥ 75% full), and Claude prompt cache warmth timer. Click a row to go to that tab, or switch a rate-limited tab straight to a healthy account. Provider tabs show just their own agents.
+- **Compact sidebar mode (`props: { mode: "sidebar" }`):** embed a compact vertical quota summary directly in a Herdr left sidebar under **Agents**, with mini progress bars, reset/depletion labels, and high-context warnings.
+- Provider tabs with per-window bars, pace markers, weekly daily-allowance targets (`~18%/day left`), and a 24-hour quota timeline with today's burn.
 - **Local tokens & ROI** (opt-in; Claude Code, Codex, Antigravity logs, updated about 10 seconds after an agent writes): today / 7d / month-to-date tokens, cache hit %, API-equivalent value, this repo's cost, top models and repos, and ROI against a `$20` / `$100` / `$200` plan. Costs use current list prices from [models.dev](https://models.dev), updated daily, with a built-in table for models it doesn't list (or for everything, with **Settings → API prices → Built-in**).
 - **Local LLM savings** (Ollama, LM Studio, OpenCode, local models in Claude Code / Codex): tokens per local model and what they'd have cost on Opus, Sonnet, GPT or Gemini at current API prices.
 - **JSON / CSV export** to `~/Downloads` and a plain-text **Copy** summary.

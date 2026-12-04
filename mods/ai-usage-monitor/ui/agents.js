@@ -4,7 +4,14 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { run } from "herdr";
-import { formatResetClock, formatTokensCompact, machineName } from "../format.js";
+import {
+  formatResetClock,
+  formatTokensCompact,
+  formatContextFill,
+  formatCacheWarmth,
+  switchAlternatives,
+  machineName,
+} from "../format.js";
 import { getProvider } from "../providers/index.js";
 
 function statusColor(t, status, limited) {
@@ -45,6 +52,7 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
   const limits = view.readLimits();
   const prefs = view.readPrefs();
   const now = view.now || Date.now();
+  const snapshots = view.readSnapshots();
   const multiMachine = new Set(list.map((a) => a.machine || "")).size > 1;
   const anyReadable = list.some((a) => a.kind);
   const logsOff = anyReadable && list.every((a) => !a.kind || !view.logsAllowed(a.machine));
@@ -60,6 +68,18 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
       : a.kind && view.logsAllowed(a.machine)
         ? "…"
         : "";
+    const ctx = s ? formatContextFill(s.contextTokens, s.contextWindow) : null;
+    const ctxColor = ctx
+      ? ctx.level === "critical"
+        ? t.blocked
+        : ctx.level === "warning"
+          ? t.working
+          : t.muted
+      : t.dim;
+    const cache = s?.cacheTtlMs && s?.cacheAt ? formatCacheWarmth(s.cacheAt, s.cacheTtlMs, now) : null;
+    const canCompact = Boolean(
+      a.kind === "claude" && ctx && ctx.pct >= 75 && a.status !== "working" && a.status !== "blocked" && !L,
+    );
     const sub = s ? [s.model, `${s.turns} turn${s.turns === 1 ? "" : "s"}`].filter(Boolean).join(" · ") : null;
 
     const row = v_flex()
@@ -89,8 +109,78 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
             el.child(div().flex_none().text_size(11).text_color(t.muted).child(right)),
           ),
       )
-      .when(Boolean(sub) && !L, (el) =>
-        el.child(div().pl(14).text_size(10.5).text_color(t.dim).truncate().child(sub)),
+      .when(Boolean((sub || ctx || cache) && !L), (el) =>
+        el.child(
+          v_flex()
+            .pl(14)
+            .gap(4)
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(6)
+                    .items_center()
+                    .when(Boolean(sub), (el2) =>
+                      el2.child(div().text_size(10.5).text_color(t.dim).truncate().child(sub)),
+                    )
+                    .when(Boolean(cache), (el2) =>
+                      el2.child(
+                        div()
+                          .flex_none()
+                          .px(5)
+                          .py(1)
+                          .rounded(4)
+                          .bg(t.background)
+                          .border(1)
+                          .border_color(t.border)
+                          .text_size(9.5)
+                          .text_color(t.done)
+                          .child(cache.label),
+                      ),
+                    ),
+                )
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .gap(5)
+                    .items_center()
+                    .when(Boolean(ctx), (el2) =>
+                      el2.child(
+                        div()
+                          .text_size(10)
+                          .font_medium()
+                          .text_color(ctxColor)
+                          .child(`${ctx.label} (${ctx.detail})`),
+                      ),
+                    )
+                    .when(canCompact, (el2) =>
+                      el2.child(
+                        smallButton(t, `agent-compact-${a.address}`, "/compact", (cx) =>
+                          view.sendCompact(a.address, cx),
+                        ),
+                      ),
+                    ),
+                ),
+            )
+            .when(Boolean(ctx), (el2) =>
+              el2.child(
+                h_flex()
+                  .w_full()
+                  .h(3)
+                  .rounded_full()
+                  .bg(t.border)
+                  .overflow_hidden()
+                  .when(ctx.pct > 0, (el3) =>
+                    el3.child(div().h_full().w(`${ctx.pct}%`).rounded_full().bg(ctxColor)),
+                  ),
+              ),
+            ),
+        ),
       );
 
     if (!L) return row;
@@ -104,6 +194,11 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
             ? `Hit its usage limit · resumes after ${formatResetClock(L.resetAt, now)}`
             : "Hit its usage limit · resumes when its quota is back"
           : `Hit its usage limit · ${when}`;
+    const liveOnMachine = view.allLiveItems([a.machine], snapshots);
+    const lowItem =
+      liveOnMachine.find((x) => x.provider.id === a.providerId) ||
+      { provider: { id: a.providerId || "" }, entry: { key: "" } };
+    const alt = switchAlternatives(liveOnMachine, lowItem, 1).find((x) => Boolean(x.provider.launchCmd)) || null;
     return row.child(
       v_flex()
         .pl(14)
@@ -112,6 +207,7 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
         .child(
           h_flex()
             .gap(5)
+            .flex_wrap()
             .when(!L.resumedAt, (el) =>
               el.child(
                 smallButton(
@@ -124,6 +220,16 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
               ),
             )
             .child(smallButton(t, `agent-now-${a.address}`, "Resume now", (cx) => view.resumeNow(a.address, cx)))
+            .when(Boolean(alt), (el) =>
+              el.child(
+                smallButton(
+                  t,
+                  `agent-switch-${a.address}`,
+                  `Switch to ${alt.entry.label || alt.provider.shortName}`,
+                  () => view.launchAccount(alt.provider, alt.entry, a.space),
+                ),
+              ),
+            )
             .child(smallButton(t, `agent-dismiss-${a.address}`, "Dismiss", (cx) => view.dismissLimit(a.address, cx))),
         ),
     );

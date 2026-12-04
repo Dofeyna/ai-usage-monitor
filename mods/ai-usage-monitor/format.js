@@ -367,6 +367,50 @@ export function computeWindowPace(windowKey, remainingFraction, resetMs, now = D
   return { expectedRemaining, expectedPct, deltaPct, status, label };
 }
 
+/** Daily allowance guidance for weekly windows ("~18%/day left"), or null when <12h remain. */
+export function formatWeeklyAllowance(windowKey, remainingFraction, resetMs, now = Date.now()) {
+  if (windowKey !== "weekly" || !resetMs || resetMs <= now) return null;
+  const remMs = resetMs - now;
+  if (remMs < 12 * 3600 * 1000 || remMs > 7.5 * 86400 * 1000) return null;
+  const remPct = clampFraction(remainingFraction) * 100;
+  if (remPct <= 0) return null;
+  const perDay = Math.round(remPct / (remMs / 86400000));
+  return perDay >= 1 ? `~${perDay}%/day left` : "<1%/day left";
+}
+
+/** Context window fill summary for an active agent session. */
+export function formatContextFill(contextTokens, contextWindow) {
+  const used = Number(contextTokens);
+  const cap = Number(contextWindow);
+  if (!Number.isFinite(used) || !Number.isFinite(cap) || used <= 0 || cap <= 0) return null;
+  const frac = Math.max(0, Math.min(1, used / cap));
+  const pct = Math.round(frac * 100);
+  const level = pct >= 90 ? "critical" : pct >= 75 ? "warning" : "good";
+  return {
+    frac,
+    pct,
+    level,
+    label: `Ctx ${pct}%`,
+    detail: `${formatTokensCompact(used)} / ${formatTokensCompact(cap)}`,
+  };
+}
+
+/** Remaining warmth of a provider prompt cache (e.g. Claude's 5-minute TTL), or null once cold. */
+export function formatCacheWarmth(lastAtMs, ttlMs = 300000, now = Date.now()) {
+  const at = Number(lastAtMs);
+  const ttl = Number(ttlMs);
+  if (!Number.isFinite(at) || !Number.isFinite(ttl) || at <= 0 || ttl <= 0) return null;
+  const remainingMs = at + ttl - now;
+  if (remainingMs <= 0) return null;
+  const totalSec = Math.ceil(remainingMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return {
+    remainingMs,
+    label: mins > 0 ? `cache ${mins}m ${String(secs).padStart(2, "0")}s` : `cache ${secs}s`,
+  };
+}
+
 /** What dismissing a switch suggestion is tied to: the account and its current reset. */
 export function switchDismissToken(item) {
   return String(item?.snap?.nextResetMs || "none");
