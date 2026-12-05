@@ -1034,15 +1034,15 @@ export function renderSettingsView(view, t) {
         .children(
           (allAccounts || [])
             .filter((a) => (a.envRefused || []).length > 0)
-            .map((a) =>
+            .map((a, idx) =>
               div()
-                .id(`env-refused-${a.provider}-${a.id}`)
+                .id(`env-refused-${idx}-${a.provider}-${a.id}`)
                 .text_size(11)
                 .text_color(t.blocked)
                 .child(
-                  `${getProvider(a.provider).shortName} · ${a.label || a.id}: ${a.envRefused.join(", ")} ` +
+                  `${getProvider(a.provider).shortName} · ${prefs.showEmails ? a.label || a.id : "Profile"}: ${a.envRefused.join(", ")} ` +
                     `is unsupported or requires a credential reference in ${ACCOUNTS_FILENAME}. Move credentials before saving profiles. Use ` +
-                    `{"file": "~/path/to/key"} (or {"fromEnv": "VAR"} / {"keychain": "service"}), Unsupported values are removed when profiles are saved.`,
+                    `{"file": "~/path/to/key"} (or {"fromEnv": "VAR"} / {"keychain": "service"}). Unsupported values are removed when profiles are saved.`,
                 ),
             ),
         )
@@ -1082,7 +1082,7 @@ export function renderSettingsView(view, t) {
                           .text_size(11.5)
                           .font_semibold()
                           .text_color(enabled ? t.foreground : t.dim)
-                          .child(`${prov.shortName} · ${acc.label || acc.id}`),
+                          .child(`${prov.shortName} · ${prefs.showEmails ? acc.label || acc.id : "Profile"}`),
                       )
                       .child(
                         div()
@@ -1091,7 +1091,7 @@ export function renderSettingsView(view, t) {
                           .child(acc.machine === "*" ? "all hosts" : machineName(acc.machine)),
                       ),
                   )
-                  .when(Boolean(acc.configDir), (el) =>
+                  .when(prefs.showEmails && Boolean(acc.configDir), (el) =>
                     el.child(
                       div().text_size(10).text_color(t.dim).truncate().child(redactText(acc.configDir)),
                     ),

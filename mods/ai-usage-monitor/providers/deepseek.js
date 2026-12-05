@@ -1,32 +1,54 @@
+import { cleanProfileEnv } from "./accounts.js";
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError, providerPayloadError } from "./runtime.js";
 
 // Queries DeepSeek's official read-only /user/balance endpoint using DEEPSEEK_API_KEY
 // or ~/.deepseek/api_key (zero tokens consumed).
 const DEEPSEEK_FETCH_SCRIPT = `${SAFE_HTTP_PY}
 ALLOWED_HOSTS = {"api.deepseek.com"}
 
-import json, os, sys, urllib.request, urllib.error
+import json, os, re, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
-cfg_dir = os.environ.get("DEEPSEEK_CONFIG_DIR") or os.path.join(home, ".deepseek")
+custom_cfg_dir = (os.environ.get("DEEPSEEK_CONFIG_DIR") or "").strip()
+cfg_dir = os.path.expanduser(custom_cfg_dir) if custom_cfg_dir else os.path.join(home, ".deepseek")
+explicit_token = len(sys.argv) > 1 and sys.argv[1] == "1"
 
-api_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
-if not api_key:
+api_key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip() if (explicit_token or not custom_cfg_dir) else ""
+if not api_key and not explicit_token:
     for fname in ("api_key", "key", "token"):
-        p = os.path.join(cfg_dir, fname)
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                v = f.read().strip()
-                if v:
-                    api_key = v
-                    break
-        except Exception:
-            pass
+        v = (read_small_file(os.path.join(cfg_dir, fname)) or "").strip()
+        if v:
+            api_key = v
+            break
 
 if not api_key:
     print(json.dumps({"ok": False, "error": "DEEPSEEK_API_KEY not found (set env or ~/.deepseek/api_key)."}))
     sys.exit(0)
+
+def _num_val(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    if isinstance(v, str) and re.fullmatch(r"-?\\d+(?:\\.\\d+)?", v.strip()) and len(v.strip()) <= 32:
+        return v.strip()
+    return None
+
+# Only the fields normalizeDeepSeek() reads leave this host.
+def project(d):
+    if not isinstance(d, dict):
+        return {}
+    infos = []
+    for b in (d.get("balance_infos") if isinstance(d.get("balance_infos"), list) else [])[:16]:
+        if not isinstance(b, dict):
+            continue
+        cur = b.get("currency")
+        infos.append({
+            "currency": cur[:16] if isinstance(cur, str) else None,
+            "total_balance": _num_val(b.get("total_balance")),
+            "granted_balance": _num_val(b.get("granted_balance")),
+            "topped_up_balance": _num_val(b.get("topped_up_balance")),
+        })
+    return {"is_available": d.get("is_available") is not False, "balance_infos": infos}
 
 req = urllib.request.Request(
     "https://api.deepseek.com/user/balance",
@@ -38,9 +60,12 @@ req = urllib.request.Request(
 )
 try:
     with safe_urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        data = project(json.loads(resp.read().decode("utf-8")))
         print(json.dumps({"ok": True, "data": data}))
 except urllib.error.HTTPError as e:
+    if e.code == 429:
+        print(json.dumps(http_failure("DeepSeek API", e)))
+        sys.exit(0)
     print(json.dumps({"ok": False, "error": f"DeepSeek API returned HTTP {e.code}"}))
 except Exception as e:
     print(json.dumps({"ok": False, "error": safe_error("DeepSeek API", e)}))
@@ -128,13 +153,15 @@ export const deepseekProvider = {
       env.DEEPSEEK_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, DEEPSEEK_FETCH_SCRIPT, [], 15000, env);
+    const cleanedEnv = cleanProfileEnv(env, { provider: "deepseek" }).env || {};
+    const explicitToken = Object.hasOwn(cleanedEnv, "DEEPSEEK_API_KEY");
+    const res = await runPython(exec, machine, DEEPSEEK_FETCH_SCRIPT, [explicitToken ? "1" : "0"], 15000, env);
     if (res.code !== 0) {
       throw helperExitError(res, "DeepSeek");
     }
     const payload = parseJsonPayload(res.stdout, "deepseek balance");
     if (!payload.ok) {
-      throw new Error(payload.error || "DeepSeek API key not found");
+      throw providerPayloadError(payload, "DeepSeek API key not found");
     }
     const snap = normalizeDeepSeek(payload.data, machine);
     snap.profileId = profile?.id || "default";

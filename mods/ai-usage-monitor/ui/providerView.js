@@ -48,7 +48,7 @@ function renderAccountCard(
   if (acctSummary) subParts.push(acctSummary);
   const creditsTag = formatCreditsTag(provider.id, snap?.credits);
   if (creditsTag) subParts.push(creditsTag);
-  if (entry.configDir) subParts.push(redactText(entry.configDir));
+  if (view.readPrefs().showEmails && entry.configDir) subParts.push(redactText(entry.configDir));
   const subLine = subParts.join(" · ");
 
   const frac = snap ? clampFraction(snap.lowestRemaining) : 0;
@@ -338,6 +338,37 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
       .when(Boolean(localLlmCard), (el) => el.child(localLlmCard));
   }
 
+  if (!entries || entries.length === 0) {
+    return v_flex()
+      .gap(12)
+      .when(Boolean(incidentStrip), (el) => el.child(incidentStrip))
+      .when(Boolean(agentsCard), (el) => el.child(agentsCard))
+      .child(
+        v_flex()
+          .p(16)
+          .gap(6)
+          .items_center()
+          .rounded(10)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .child(
+            div()
+              .text_size(12.5)
+              .font_medium()
+              .text_color(t.foreground)
+              .child(`All ${provider.shortName} profiles are disabled`),
+          )
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.dim)
+              .child("Re-enable a profile in Profiles settings to resume tracking this provider."),
+          ),
+      )
+      .when(Boolean(localLlmCard), (el) => el.child(localLlmCard));
+  }
+
   // Single-account view
   const entry = entries[0];
   const machine = entry.machine;
@@ -353,7 +384,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
   const midLabel = snapshot?.credits?.label || "PLAN";
   const midVal =
     snapshot?.credits?.display ??
-    (snapshot?.credits?.remaining !== undefined ? String(snapshot.credits.remaining) : "—");
+    (snapshot?.credits?.remaining != null ? String(snapshot.credits.remaining) : "—");
   const midSub = snapshot?.credits?.sub || provider.subtitle;
   const nextResetVal = snapshot?.nextResetMs
     ? formatDuration(snapshot.nextResetMs - view.now)
@@ -401,23 +432,6 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
               .child(
                 `Rate-limited (429) — showing cached reading; auto-retry in ${formatDuration(backoff.untilMs - view.now)}`,
               ),
-          )
-          .child(
-            div()
-              .id("force-retry-btn")
-              .px(7)
-              .py(3)
-              .rounded(5)
-              .bg(t.raised)
-              .border(1)
-              .border_color(t.border)
-              .text_size(10.5)
-              .text_color(t.foreground)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_mouse_down("left", stop)
-              .on_click((_e, cx) => view.refreshEntry(entry, cx, true))
-              .child("Retry now"),
           ),
       ),
     )
@@ -515,7 +529,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
                     .text_color(t.muted)
                     .truncate()
                     .child(
-                      [entry.label, accountText].filter(Boolean).join(" · ") ||
+                      [view.readPrefs().showEmails ? entry.label : entry.alias, accountText].filter(Boolean).join(" · ") ||
                         `${provider.name} · ${machineName(machine)}`,
                     ),
                 )

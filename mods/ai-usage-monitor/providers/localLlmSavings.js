@@ -88,7 +88,13 @@ def parse_ts(val, fallback=0.0):
         v = v / 1000.0 if v > 1e12 else v
         return v if 0 < v < 4102444800 else fallback
     try:
-        s = str(val)[:64].strip().replace("Z", "+00:00")
+        s = str(val)[:64].strip()
+        if re.fullmatch(r"\\d+(?:\\.\\d+)?", s):
+            v = float(s)
+            v = v / 1000.0 if v > 1e12 else v
+            return v if 0 < v < 4102444800 else fallback
+        s = re.sub(r"[zZ]$", "+00:00", s)
+        s = re.sub(r"([+-]\\d{2})(\\d{2})$", r"\\1:\\2", s)
         # Python 3.9's fromisoformat takes only 3 or 6 fractional digits.
         s = re.sub(r"\\.(\\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)
         v = datetime.datetime.fromisoformat(s).timestamp()
@@ -168,6 +174,7 @@ def record_local(runtime, ts, model_raw, inp, out):
 # unchanged log isn't parsed again). A record is [key, ts, runtime, model, input, output].
 SCAN_SECONDS = 5.0  # well under the 15 s helper timeout
 state = ScanState("local-llm-v1.json")
+discovery_state = state
 collected = []
 
 def fresh(st):
@@ -176,7 +183,7 @@ def fresh(st):
 def rec(key, ts, runtime, model, inp, out):
     if ts < earliest_cutoff or inp + out <= 0:
         return []
-    return [[key, ts, runtime, model, inp, out]]
+    return [[key, ts, runtime, clean_model(model), inp, out]]
 
 def lines_of(src, path, st, handler, ctx0, needles=None, as_json=True):
     collected.extend(scan_lines(state, src + "|" + path, path, st, handler, ctx0, needles, as_json, cutoff=earliest_cutoff))
@@ -288,7 +295,7 @@ ollama_log_dirs = [os.path.join(home, ".ollama", "logs")]
 if os.environ.get("OLLAMA_LOGS"):
     ollama_log_dirs.insert(0, os.environ["OLLAMA_LOGS"])
 
-iso_re = re.compile(r"(\\d{4}[/-]\\d{2}[/-]\\d{2}[ T]\\d{2}:\\d{2}:\\d{2})")
+iso_re = re.compile(r"(\\d{4}[/-]\\d{2}[/-]\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:[zZ]|[+-]\\d{2}:?\\d{2})?)")
 ol_mod_re = re.compile(r'(?:model=|loaded model |"model"\\s*:\\s*")([a-zA-Z0-9._:/-]{2,80})')
 ol_pe_re = re.compile(r'"?prompt_eval_count"?\\s*[:=]\\s*(\\d+)')
 ol_ev_re = re.compile(r'(?<![A-Za-z_])"?eval_count"?\\s*[:=]\\s*(\\d+)')
@@ -343,7 +350,7 @@ def h_claude_local(d, path):
     if ts < earliest_cutoff:
         return []
     # kept even at zero tokens: the last copy of a message id wins, as Claude Code rewrites it
-    return [[mid, ts, runtime_of(model), model, inp, out]]
+    return [[mid, ts, runtime_of(model), clean_model(model), inp, out]]
 
 claude_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
 claude_local_seen = {}
@@ -399,11 +406,37 @@ for path, st in find_files(os.path.join(home, ".local", "share", "opencode", "st
 
 state.save()
 
-for _k, ts, rt, model, inp, out in collected:
-    record_local(rt, ts, model, inp, out)
+def _valid_llm_rec(r):
+    if not isinstance(r, list) or len(r) != 6:
+        return False
+    return (
+        isinstance(r[1], (int, float)) and not isinstance(r[1], bool)
+        and isinstance(r[2], str) and isinstance(r[3], str)
+        and isinstance(r[4], int) and not isinstance(r[4], bool)
+        and isinstance(r[5], int) and not isinstance(r[5], bool)
+    )
+
+if scan_incomplete[0]:
+    for key, entry in state.old.items():
+        if key not in state.new and isinstance(entry, dict):
+            src = entry.get("source")
+            for r in _keep(entry.get("recs") or [], earliest_cutoff):
+                if not _valid_llm_rec(r):
+                    continue
+                if src == "claude":
+                    if r[0] not in claude_local_seen:
+                        claude_local_seen[r[0]] = r
+                        collected.append(r)
+                else:
+                    collected.append(r)
+
+for r in collected:
+    if _valid_llm_rec(r):
+        _k, ts, rt, model, inp, out = r
+        record_local(rt, ts, model, inp, out)
 
 models_list = sorted(models_map.values(), key=lambda x: x["week"]["tokens"], reverse=True)
-print(json.dumps({"ok": True, "models": models_list, "partial": scan_partial[0]}))
+print(json.dumps({"ok": True, "models": models_list, "partial": scan_partial[0], "partialReasons": sorted(partial_reasons)}))
 `;
 
 export async function fetchLocalLlmUsage({ exec, machine }) {
@@ -417,6 +450,7 @@ export async function fetchLocalLlmUsage({ exec, machine }) {
     fetchedAt: Date.now(),
     models: Array.isArray(payload.models) ? payload.models : [],
     partial: payload.partial === true,
+    partialReasons: Array.isArray(payload.partialReasons) ? payload.partialReasons : [],
   };
 }
 
@@ -427,8 +461,10 @@ export async function fetchLocalLlmUsage({ exec, machine }) {
  * GPT, Gemini).
  */
 export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFilter = null } = {}) {
+  const scans = rawList || [];
+  const partial = scans.some((entry) => entry?.partial === true);
   const merged = new Map();
-  for (const data of rawList || []) {
+  for (const data of scans) {
     if (!data || !Array.isArray(data.models)) continue;
     for (const m of data.models) {
       if (!m?.model) continue;
@@ -453,7 +489,7 @@ export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFi
     }
   }
 
-  if (merged.size === 0) return null;
+  if (merged.size === 0 && !partial) return null;
 
   const totals = {
     today: { input: 0, output: 0, tokens: 0, turns: 0, savedUsd: 0 },
@@ -514,6 +550,8 @@ export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFi
     week: totals.week,
     month: totals.month,
     models: models.slice(0, 6),
+    partial,
+    partialReasons: [...new Set(scans.flatMap((entry) => entry?.partialReasons || []))],
     cloudComparisonWeek,
   };
 }

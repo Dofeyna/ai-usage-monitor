@@ -196,8 +196,11 @@ export function renderBackoffBadge(t, backoff, now) {
 export function renderSwitchBanner(view, t, suggestion, multiMachine) {
   if (!suggestion) return null;
   const { low, alternatives } = suggestion;
+  const showEmails = view.readPrefs().showEmails;
+  const entryTag = (entry) => (showEmails ? entry.label : entry.alias);
+  const lowTag = entryTag(low.entry);
   const lowTitle = `${low.provider.shortName}${
-    low.entry.label ? ` ${low.entry.label}` : multiMachine ? ` (${machineName(low.entry.machine)})` : ""
+    lowTag ? ` ${lowTag}` : multiMachine ? ` (${machineName(low.entry.machine)})` : ""
   }`;
   const resetPart =
     low.snap.nextResetMs && low.snap.nextResetMs > view.now
@@ -205,8 +208,9 @@ export function renderSwitchBanner(view, t, suggestion, multiMachine) {
       : "";
   const altDesc = alternatives
     .map((a) => {
+      const tag = entryTag(a.entry);
       const name = `${a.provider.shortName}${
-        a.entry.label ? ` ${a.entry.label}` : multiMachine ? ` (${machineName(a.entry.machine)})` : ""
+        tag ? ` ${tag}` : multiMachine ? ` (${machineName(a.entry.machine)})` : ""
       }`;
       return `${name} ${a.snap.summary}`;
     })
@@ -276,7 +280,7 @@ export function renderSwitchBanner(view, t, suggestion, multiMachine) {
                     `switch-launch-${a.entry.key}`,
                     a.provider,
                     a.entry,
-                    `Open ${a.entry.label || a.provider.shortName}`,
+                    `Open ${(showEmails ? a.entry.label : a.entry.alias) || a.provider.shortName}`,
                   ),
                 )
                 .filter(Boolean),

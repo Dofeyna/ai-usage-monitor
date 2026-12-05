@@ -6,11 +6,27 @@
 #   ./scripts/check.sh --canary   also prove a failing test is reported
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MOD="$ROOT/mods/ai-usage-monitor"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ai-usage-check.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 command -v herdr-app >/dev/null || { echo "herdr-app not found on PATH" >&2; exit 1; }
+
+check_mod() {
+  python3 -I - "$1" <<'PY'
+import os, signal, subprocess, sys
+process = subprocess.Popen(["herdr-app", "check", sys.argv[1]], start_new_session=True)
+try:
+    sys.exit(process.wait(timeout=30))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    sys.exit("Herdr check timed out after 30 seconds")
+PY
+}
 
 fail=0
 
@@ -40,7 +56,7 @@ s = s.replace("\n  props,\n", "\n", 1)
 s = s.replace('} from "herdr";\n', '} from "herdr";\nconst props = () => (' + props + ');\n', 1)
 open(path, "w").write(s)
 PY
-  if out="$(herdr-app check "$dir" 2>&1)"; then
+  if out="$(check_mod "$dir" 2>&1)"; then
     echo "ok    $name"
   else
     echo "FAIL  $name"; echo "$out" | sed 's/^/      /'; fail=1
@@ -59,8 +75,16 @@ p, result, canary = sys.argv[1:]
 s = open(p).read().replace("__RESULT_PATH__", result).replace("__CANARY__", canary)
 open(p, "w").write(s)
 PY
-  herdr-app check "$dir" >/dev/null 2>&1 || true
-  [[ -f "$result" ]] && cat "$result" || echo "no result file"
+  local diagnostics status=0
+  diagnostics="$(check_mod "$dir" 2>&1)" || status=$?
+  if [[ -f "$result" ]]; then
+    cat "$result"
+    if [[ "$status" -ne 0 ]]; then
+      printf '%s\n' "$diagnostics" "Herdr unit checker exited with status $status"
+    fi
+  else
+    printf '%s\n' "$diagnostics" "no result file"
+  fi
 }
 
 unit="$(run_unit 0)"

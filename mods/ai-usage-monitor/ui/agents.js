@@ -13,6 +13,8 @@ import {
   isHeavyIdleAgent,
   switchAlternatives,
   machineName,
+  redactText,
+  identitiesShown,
 } from "../format.js";
 import { getProvider } from "../providers/index.js";
 
@@ -64,7 +66,10 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
     const s = spend[a.address];
     const L = limits[a.address];
     const name = (a.providerId && getProvider(a.providerId)?.shortName) || a.programName;
-    const place = [multiMachine ? (a.machine ? machineName(a.machine) : "this computer") : null, a.where].filter(Boolean).join(" · ");
+    // Space/pane names are the person's own labels; with identities hidden the
+    // host names, addresses, emails and home paths they may contain are masked.
+    const where = a.where && !identitiesShown() ? redactText(a.where, true) : a.where;
+    const place = [multiMachine ? (a.machine ? machineName(a.machine) : "this computer") : null, where].filter(Boolean).join(" · ");
     const hasUsage = Boolean(s && (s.tokens > 0 || s.turns > 0));
     const right = hasUsage
       ? `${formatTokensCompact(s.tokens)} tok · $${s.costUsd.toFixed(2)}`
@@ -86,7 +91,7 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
       a.kind === "claude" && ctx && ctx.pct >= 75 && a.status !== "working" && a.status !== "blocked" && !L,
     );
     const sub = hasUsage
-      ? [s.model, `${s.turns} turn${s.turns === 1 ? "" : "s"}`].filter(Boolean).join(" · ")
+      ? [s.model ? redactText(s.model) : null, `${s.turns} turn${s.turns === 1 ? "" : "s"}`].filter(Boolean).join(" · ")
       : null;
 
     const row = v_flex()
@@ -247,7 +252,7 @@ export function renderAgentsCard(view, t, { providerId = null } = {}) {
                 smallButton(
                   t,
                   `agent-switch-${a.address}`,
-                  `Switch to ${alt.entry.label || alt.provider.shortName}`,
+                  `Switch to ${(prefs.showEmails ? alt.entry.label : alt.entry.alias) || alt.provider.shortName}`,
                   () => view.launchAccount(alt.provider, alt.entry, a.space),
                 ),
               ),

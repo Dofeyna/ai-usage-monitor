@@ -1,5 +1,6 @@
+import { cleanProfileEnv } from "./accounts.js";
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError, providerPayloadError } from "./runtime.js";
 
 // Queries MiniMax Coding Plan's official read-only /v1/api/openplatform/coding_plan/remains
 // endpoint using MINIMAX_API_KEY (or ~/.minimax/api_key).
@@ -9,24 +10,49 @@ ALLOWED_HOSTS = {"api.minimax.io", "www.minimaxi.com"}
 import json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
-cfg_dir = os.environ.get("MINIMAX_CONFIG_DIR") or os.path.join(home, ".minimax")
+custom_cfg_dir = (os.environ.get("MINIMAX_CONFIG_DIR") or "").strip()
+cfg_dir = os.path.expanduser(custom_cfg_dir) if custom_cfg_dir else os.path.join(home, ".minimax")
+explicit_token = len(sys.argv) > 1 and sys.argv[1] == "1"
 
-api_key = (os.environ.get("MINIMAX_API_KEY") or "").strip()
-if not api_key:
+api_key = (os.environ.get("MINIMAX_API_KEY") or "").strip() if (explicit_token or not custom_cfg_dir) else ""
+if not api_key and not explicit_token:
     for fname in ("api_key", "key", "token"):
-        p = os.path.join(cfg_dir, fname)
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                v = f.read().strip()
-                if v:
-                    api_key = v
-                    break
-        except Exception:
-            pass
+        v = (read_small_file(os.path.join(cfg_dir, fname)) or "").strip()
+        if v:
+            api_key = v
+            break
 
 if not api_key:
     print(json.dumps({"ok": False, "error": "MINIMAX_API_KEY not found (set env or ~/.minimax/api_key)."}))
     sys.exit(0)
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+def _str(v, n=64):
+    return v[:n] if isinstance(v, str) else None
+
+def _ts(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    return _str(v, 64)
+
+# Only the fields normalizeMiniMax() reads leave this host.
+def project(d):
+    if not isinstance(d, dict):
+        return {}
+    rows = []
+    for r in (d.get("model_remains") if isinstance(d.get("model_remains"), list) else [])[:32]:
+        if not isinstance(r, dict):
+            continue
+        rows.append({
+            "model_name": _str(r.get("model_name"), 64),
+            "current_interval_total_count": _num(r.get("current_interval_total_count")),
+            "current_interval_usage_count": _num(r.get("current_interval_usage_count")),
+            "end_time": _ts(r.get("end_time")),
+            "remains_time": _num(r.get("remains_time")),
+        })
+    return {"model_remains": rows}
 
 # One region per key: set MINIMAX_REGION=cn for a China-region key. No fallback to the
 # other region, so the key is only ever sent to the endpoint you chose.
@@ -46,11 +72,14 @@ for url in urls:
         with safe_urlopen(req, timeout=12) as resp:
             body = json.loads(resp.read().decode("utf-8"))
             if body.get("model_remains") or (body.get("base_resp") or {}).get("status_code") == 0:
-                print(json.dumps({"ok": True, "data": body}))
+                print(json.dumps({"ok": True, "data": project(body)}))
                 sys.exit(0)
             code = (body.get("base_resp") or {}).get("status_code")
             last_err = "MiniMax API returned an error" + (" (code " + str(code) + ")" if isinstance(code, int) else "")
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            print(json.dumps(http_failure("MiniMax API", e)))
+            sys.exit(0)
         last_err = f"MiniMax API returned HTTP {e.code}" + (f" (key for the other region? set MINIMAX_REGION)" if e.code in (401, 403) else "")
     except Exception as e:
         last_err = safe_error("MiniMax API", e)
@@ -134,13 +163,15 @@ export const minimaxProvider = {
       env.MINIMAX_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, MINIMAX_FETCH_SCRIPT, [], 15000, env);
+    const cleanedEnv = cleanProfileEnv(env, { provider: "minimax" }).env || {};
+    const explicitToken = Object.hasOwn(cleanedEnv, "MINIMAX_API_KEY");
+    const res = await runPython(exec, machine, MINIMAX_FETCH_SCRIPT, [explicitToken ? "1" : "0"], 15000, env);
     if (res.code !== 0) {
       throw helperExitError(res, "MiniMax");
     }
     const payload = parseJsonPayload(res.stdout, "minimax quota");
     if (!payload.ok) {
-      throw new Error(payload.error || "MiniMax API key not found");
+      throw providerPayloadError(payload, "MiniMax API key not found");
     }
     const snap = normalizeMiniMax(payload.data, machine);
     snap.profileId = profile?.id || "default";

@@ -10,15 +10,17 @@ ALLOWED_HOSTS = {"api.anthropic.com"}
 import hashlib, json, os, subprocess, sys, urllib.request, urllib.error
 
 def read_json(path):
+    raw = read_small_file(path, 2 * 1024 * 1024)
+    if raw is None:
+        return None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        return json.loads(raw)
     except Exception:
         return None
 
 def format_plan(sub_type, tier):
-    tier_l = (tier or "").lower()
-    sub_l = (sub_type or "").lower()
+    tier_l = (tier if isinstance(tier, str) else "").lower()
+    sub_l = (sub_type if isinstance(sub_type, str) else "").lower()
     if "20x" in tier_l:
         return "Max 20x"
     if "5x" in tier_l:
@@ -31,7 +33,7 @@ def format_plan(sub_type, tier):
         return "Team"
     if sub_l == "enterprise":
         return "Enterprise"
-    return sub_type.title() if sub_type else None
+    return sub_type.title() if isinstance(sub_type, str) and sub_type else None
 
 include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
 home = os.path.expanduser("~")
@@ -73,13 +75,18 @@ if isinstance(cred_file, dict):
         candidates.append(o)
 
 # Deduplicate by token and try the freshest expiresAt first.
+def _exp(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
 by_tok = {}
 for c in candidates:
     tok = c.get("accessToken")
-    exp = c.get("expiresAt") or 0
-    if tok not in by_tok or exp > (by_tok[tok].get("expiresAt") or 0):
+    if not isinstance(tok, str) or not tok.strip():
+        continue
+    exp = _exp(c.get("expiresAt"))
+    if tok not in by_tok or exp > _exp(by_tok[tok].get("expiresAt")):
         by_tok[tok] = c
-ordered = sorted(by_tok.values(), key=lambda x: x.get("expiresAt") or 0, reverse=True)
+ordered = sorted(by_tok.values(), key=lambda x: _exp(x.get("expiresAt")), reverse=True)
 
 primary_meta = ordered[0] if ordered else {}
 account = {
@@ -149,13 +156,15 @@ def parse_retry_after(value):
     # Retry-After is either delta-seconds or an HTTP-date (RFC 9110 10.2.3).
     if value is None:
         return None
-    v = str(value).strip()
-    if v.isdigit():
-        return int(v)
     try:
-        import email.utils, time as _time
-        ts = email.utils.parsedate_to_datetime(v).timestamp()
-        return max(0, int(round(ts - _time.time())))
+        v = str(value).strip()
+        if v.isascii() and v.isdigit():
+            return int(v)
+        import datetime, email.utils, time as _time
+        dt = email.utils.parsedate_to_datetime(v)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0, int(round(dt.timestamp() - _time.time())))
     except Exception:
         return None
 
@@ -189,10 +198,16 @@ for c in ordered:
         if e.code == 401:
             continue
         break
+    except json.JSONDecodeError:
+        last_status = 0
+        last_reason = "parse"
+        break
     except ValueError:
+        last_status = 0
         last_reason = "refused"
         break
     except Exception:
+        last_status = 0
         last_reason = "network"
         break
 
@@ -367,6 +382,7 @@ export { helperExitError };
 // Builds the user-facing error from the helper's typed fields only.
 export function claudeErrorText(payload) {
   if (payload?.error) return String(payload.error);
+  if (payload?.reason === "parse") return "Anthropic usage API returned an unexpected response";
   if (payload?.reason === "refused") return "Claude usage request refused: not an approved HTTPS endpoint";
   if (payload?.reason === "network" || !payload?.status) return "Couldn't reach the Anthropic usage API (network error)";
   return `Anthropic usage API error (HTTP ${payload.status})`;

@@ -1,5 +1,6 @@
+import { cleanProfileEnv } from "./accounts.js";
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError, providerPayloadError } from "./runtime.js";
 
 // Queries OpenAI's official read-only /v1/organization/costs endpoint (month-to-date USD spend)
 // using OPENAI_ADMIN_KEY (or ~/.openai/admin_key). Optional OPENAI_MONTHLY_BUDGET sets a progress bar cap.
@@ -9,20 +10,17 @@ ALLOWED_HOSTS = {"api.openai.com"}
 import datetime, json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
-cfg_dir = os.environ.get("OPENAI_CONFIG_DIR") or os.path.join(home, ".openai")
+custom_cfg_dir = (os.environ.get("OPENAI_CONFIG_DIR") or "").strip()
+cfg_dir = os.path.expanduser(custom_cfg_dir) if custom_cfg_dir else os.path.join(home, ".openai")
+explicit_token = len(sys.argv) > 1 and sys.argv[1] == "1"
 
-api_key = (os.environ.get("OPENAI_ADMIN_KEY") or "").strip()
-if not api_key:
+api_key = (os.environ.get("OPENAI_ADMIN_KEY") or "").strip() if (explicit_token or not custom_cfg_dir) else ""
+if not api_key and not explicit_token:
     for fname in ("admin_key", "api_key"):
-        p = os.path.join(cfg_dir, fname)
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                v = f.read().strip()
-                if v:
-                    api_key = v
-                    break
-        except Exception:
-            pass
+        v = (read_small_file(os.path.join(cfg_dir, fname)) or "").strip()
+        if v:
+            api_key = v
+            break
 
 if not api_key:
     print(json.dumps({"ok": False, "error": "OPENAI_ADMIN_KEY not found (set env or ~/.openai/admin_key)."}))
@@ -31,7 +29,12 @@ if not api_key:
 now = datetime.datetime.now(datetime.timezone.utc)
 month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 start_ts = int(month_start.timestamp())
-budget = float(os.environ.get("OPENAI_MONTHLY_BUDGET") or 0)
+try:
+    budget = float(os.environ.get("OPENAI_MONTHLY_BUDGET") or 0)
+    if not (0 <= budget < 1e12):
+        budget = 0.0
+except ValueError:
+    budget = 0.0
 
 url = f"https://api.openai.com/v1/organization/costs?start_time={start_ts}&limit=31"
 req = urllib.request.Request(
@@ -52,6 +55,9 @@ try:
                 total_usd += float(amt.get("value") or 0.0)
         print(json.dumps({"ok": True, "monthUsd": round(total_usd, 4), "budget": budget}))
 except urllib.error.HTTPError as e:
+    if e.code == 429:
+        print(json.dumps(http_failure("OpenAI costs API", e)))
+        sys.exit(0)
     print(json.dumps({"ok": False, "error": f"OpenAI costs API returned HTTP {e.code} (requires an Admin API key)"}))
 except Exception as e:
     print(json.dumps({"ok": False, "error": safe_error("OpenAI costs API", e)}))
@@ -123,13 +129,15 @@ export const openaiApiProvider = {
       env.OPENAI_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, OPENAI_API_FETCH_SCRIPT, [], 15000, env);
+    const cleanedEnv = cleanProfileEnv(env, { provider: "openai-api" }).env || {};
+    const explicitToken = Object.hasOwn(cleanedEnv, "OPENAI_ADMIN_KEY");
+    const res = await runPython(exec, machine, OPENAI_API_FETCH_SCRIPT, [explicitToken ? "1" : "0"], 15000, env);
     if (res.code !== 0) {
       throw helperExitError(res, "OpenAI API");
     }
     const payload = parseJsonPayload(res.stdout, "openai costs");
     if (!payload.ok) {
-      throw new Error(payload.error || "OpenAI Admin API key not found");
+      throw providerPayloadError(payload, "OpenAI Admin API key not found");
     }
     const snap = normalizeOpenAiApi(payload, machine);
     snap.profileId = profile?.id || "default";

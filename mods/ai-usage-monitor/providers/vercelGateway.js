@@ -1,32 +1,43 @@
+import { cleanProfileEnv } from "./accounts.js";
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError, providerPayloadError } from "./runtime.js";
 
 // Queries Vercel AI Gateway's official read-only GET /v1/credits endpoint using
 // AI_GATEWAY_API_KEY (or ~/.vercel-ai/api_key).
 const VERCEL_GW_FETCH_SCRIPT = `${SAFE_HTTP_PY}
 ALLOWED_HOSTS = {"ai-gateway.vercel.sh"}
 
-import json, os, sys, urllib.request, urllib.error
+import json, os, re, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
-cfg_dir = os.environ.get("VERCEL_AI_CONFIG_DIR") or os.path.join(home, ".vercel-ai")
+custom_cfg_dir = (os.environ.get("VERCEL_AI_CONFIG_DIR") or "").strip()
+cfg_dir = os.path.expanduser(custom_cfg_dir) if custom_cfg_dir else os.path.join(home, ".vercel-ai")
+explicit_token = len(sys.argv) > 1 and sys.argv[1] == "1"
 
-api_key = (os.environ.get("AI_GATEWAY_API_KEY") or "").strip()
-if not api_key:
+api_key = (os.environ.get("AI_GATEWAY_API_KEY") or "").strip() if (explicit_token or not custom_cfg_dir) else ""
+if not api_key and not explicit_token:
     for fname in ("api_key", "key", "token"):
-        p = os.path.join(cfg_dir, fname)
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                v = f.read().strip()
-                if v:
-                    api_key = v
-                    break
-        except Exception:
-            pass
+        v = (read_small_file(os.path.join(cfg_dir, fname)) or "").strip()
+        if v:
+            api_key = v
+            break
 
 if not api_key:
     print(json.dumps({"ok": False, "error": "AI_GATEWAY_API_KEY not found (set env or ~/.vercel-ai/api_key)."}))
     sys.exit(0)
+
+def _num_val(v):
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    if isinstance(v, str) and re.fullmatch(r"-?\\d+(?:\\.\\d+)?", v.strip()) and len(v.strip()) <= 32:
+        return v.strip()
+    return None
+
+# Only the fields normalizeVercelGateway() reads leave this host.
+def project(d):
+    if not isinstance(d, dict):
+        return {}
+    return {"balance": _num_val(d.get("balance")), "total_used": _num_val(d.get("total_used"))}
 
 req = urllib.request.Request(
     "https://ai-gateway.vercel.sh/v1/credits",
@@ -38,9 +49,12 @@ req = urllib.request.Request(
 )
 try:
     with safe_urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        data = project(json.loads(resp.read().decode("utf-8")))
         print(json.dumps({"ok": True, "data": data}))
 except urllib.error.HTTPError as e:
+    if e.code == 429:
+        print(json.dumps(http_failure("Vercel AI Gateway", e)))
+        sys.exit(0)
     print(json.dumps({"ok": False, "error": f"Vercel AI Gateway returned HTTP {e.code}"}))
 except Exception as e:
     print(json.dumps({"ok": False, "error": safe_error("Vercel AI Gateway", e)}))
@@ -106,13 +120,15 @@ export const vercelGatewayProvider = {
       env.VERCEL_AI_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, VERCEL_GW_FETCH_SCRIPT, [], 15000, env);
+    const cleanedEnv = cleanProfileEnv(env, { provider: "vercel-gateway" }).env || {};
+    const explicitToken = Object.hasOwn(cleanedEnv, "AI_GATEWAY_API_KEY");
+    const res = await runPython(exec, machine, VERCEL_GW_FETCH_SCRIPT, [explicitToken ? "1" : "0"], 15000, env);
     if (res.code !== 0) {
       throw helperExitError(res, "Vercel AI Gateway");
     }
     const payload = parseJsonPayload(res.stdout, "vercel gateway credits");
     if (!payload.ok) {
-      throw new Error(payload.error || "AI_GATEWAY_API_KEY not found");
+      throw providerPayloadError(payload, "AI_GATEWAY_API_KEY not found");
     }
     const snap = normalizeVercelGateway(payload.data, machine);
     snap.profileId = profile?.id || "default";

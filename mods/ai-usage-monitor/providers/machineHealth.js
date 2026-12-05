@@ -126,7 +126,8 @@ def get_tailscale(include_ip):
         for b in bins:
             try:
                 r = subprocess.run([b, "status"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-                return {"connected": True, "ip": None} if r.returncode == 0 else None
+                if r.returncode == 0:
+                    return {"connected": True, "ip": None}
             except Exception:
                 pass
         return None

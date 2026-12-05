@@ -1,3 +1,4 @@
+import { cleanProfileEnv } from "./accounts.js";
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 import { helperExitError } from "./runtime.js";
@@ -10,37 +11,46 @@ ALLOWED_HOSTS = {"api.github.com"}
 import json, os, shutil, subprocess, sys, urllib.request, urllib.error
 
 def read_json(path):
+    raw = read_small_file(path, 1024 * 1024)
+    if raw is None:
+        return None
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        return json.loads(raw)
     except Exception:
         return None
 
 home = os.path.expanduser("~")
-cfg_dir = os.environ.get("COPILOT_CONFIG_DIR") or os.path.join(home, ".config", "github-copilot")
+custom_cfg_dir = (os.environ.get("COPILOT_CONFIG_DIR") or "").strip()
+cfg_dir = os.path.expanduser(custom_cfg_dir) if custom_cfg_dir else os.path.join(home, ".config", "github-copilot")
 
+include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
+explicit_token = len(sys.argv) > 2 and sys.argv[2] == "1"
 tokens = []
-for env_k in ("COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"):
+for env_k in (("COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN") if explicit_token or not custom_cfg_dir else ()):
     v = (os.environ.get(env_k) or "").strip()
     if v:
         tokens.append(v)
+        if explicit_token:
+            break
 
-for fname in ("apps.json", "hosts.json"):
-    d = read_json(os.path.join(cfg_dir, fname))
-    if isinstance(d, dict):
-        for entry in d.values():
-            if isinstance(entry, dict) and entry.get("oauth_token"):
-                tokens.append(entry["oauth_token"])
+if not explicit_token:
+    for fname in ("apps.json", "hosts.json"):
+        d = read_json(os.path.join(cfg_dir, fname))
+        if isinstance(d, dict):
+            for entry in d.values():
+                tok = entry.get("oauth_token") if isinstance(entry, dict) else None
+                if isinstance(tok, str) and tok.strip():
+                    tokens.append(tok.strip())
 
-if not tokens and not os.environ.get("COPILOT_CONFIG_DIR"):
-    gh = shutil.which("gh") or ("/opt/homebrew/bin/gh" if os.path.isfile("/opt/homebrew/bin/gh") else None)
-    if gh:
-        try:
-            r = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=4)
-            if r.returncode == 0 and r.stdout.strip():
-                tokens.append(r.stdout.strip())
-        except Exception:
-            pass
+    if not tokens and not custom_cfg_dir:
+        gh = shutil.which("gh") or ("/opt/homebrew/bin/gh" if os.path.isfile("/opt/homebrew/bin/gh") else None)
+        if gh:
+            try:
+                r = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=4)
+                if r.returncode == 0 and r.stdout.strip():
+                    tokens.append(r.stdout.strip())
+            except Exception:
+                pass
 
 # Deduplicate while preserving order.
 seen = set()
@@ -54,7 +64,6 @@ if not ordered:
     print(json.dumps({"ok": False, "error": "No GitHub Copilot credentials found."}))
     sys.exit(0)
 
-include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
 
 def _num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
@@ -89,12 +98,15 @@ def project(d):
 def parse_retry_after(value):
     if value is None:
         return None
-    v = str(value).strip()
-    if v.isdigit():
-        return int(v)
     try:
-        import email.utils, time as _time
-        return max(0, int(round(email.utils.parsedate_to_datetime(v).timestamp() - _time.time())))
+        v = str(value).strip()
+        if v.isascii() and v.isdigit():
+            return int(v)
+        import datetime, email.utils, time as _time
+        dt = email.utils.parsedate_to_datetime(v)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0, int(round(dt.timestamp() - _time.time())))
     except Exception:
         return None
 
@@ -127,10 +139,15 @@ for tok in ordered:
             last_err = f"GitHub Copilot not enabled or token lacks access (HTTP {e.code})"
         else:
             last_err = f"GitHub Copilot API error (HTTP {e.code})"
+    except json.JSONDecodeError:
+        last_err = "GitHub Copilot API returned an unexpected response"
+        break
     except ValueError:
         last_err = "Copilot request refused: not an approved HTTPS endpoint"
+        break
     except Exception:
         last_err = "Couldn't reach the GitHub Copilot API (network error)"
+        break
 
 print(json.dumps({"ok": False, "error": last_err}))
 `;
@@ -249,7 +266,9 @@ export const copilotProvider = {
       env.COPILOT_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, COPILOT_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
+    const cleanedEnv = cleanProfileEnv(env, { provider: "copilot" }).env || {};
+    const explicitToken = ["COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"].some((key) => Object.hasOwn(cleanedEnv, key));
+    const res = await runPython(exec, machine, COPILOT_FETCH_SCRIPT, [includeIdentity ? "1" : "0", explicitToken ? "1" : "0"], 15000, env);
     if (res.code !== 0) throw helperExitError(res, "Copilot");
     const payload = parseJsonPayload(res.stdout, "copilot usage");
     if (!payload.ok && payload.status === 429) {

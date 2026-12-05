@@ -1,4 +1,4 @@
-import { accountIdentity, machineName } from "../format.js";
+import { accountIdentity, identitiesShown, machineName, redactText } from "../format.js";
 // Multi-account profile discovery, persistence, and launch command helpers.
 // User config lives at ~/.config/herdr-app/ai-usage-accounts.json (outside this repo).
 
@@ -23,8 +23,51 @@ const VALID_PROVIDERS = new Set([
 
 export const ACCOUNTS_FILENAME = "ai-usage-accounts.json";
 
+// Stable opaque identifiers for storage, not a cryptographic anonymization boundary.
+function opaque(text) {
+  let a = 2166136261;
+  let b = 5381;
+  for (let i = 0; i < text.length; i++) {
+    a = Math.imul(a ^ text.charCodeAt(i), 16777619);
+    b = Math.imul(b, 33) ^ text.charCodeAt(i);
+  }
+  return (a >>> 0).toString(16).padStart(8, "0") + (b >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * Key for per-machine telemetry kept in shared state (health, log stats,
+ * in-flight leases): never the literal host name or address, which is only a
+ * routing value and stays in the profile settings.
+ */
+export function machineStorageKey(machine) {
+  return machine && machine !== "local" ? `host-${opaque(String(machine))}` : "local";
+}
+
 export function accountCacheKey(machine, providerId, profileId = "default") {
-  return `${machine || "local"}::${providerId}::${profileId || "default"}`;
+  const hostKey = machine ? `host-${opaque(String(machine))}` : "local";
+  const profileKey = profileId && profileId !== "default" ? `profile-${opaque(profileId)}` : "default";
+  return `${hostKey}::${providerId}::${profileKey}`;
+}
+
+/** Redacts identifying text in provider-supplied labels even when reports are manually masked. */
+export function privateSnapshot(snapshot) {
+  const redactFields = (value, fields) => {
+    if (!value) return value;
+    const safe = { ...value };
+    for (const field of fields) {
+      if (typeof safe[field] === "string") safe[field] = redactText(safe[field], true);
+    }
+    return safe;
+  };
+  return {
+    ...redactFields(snapshot, ["summary", "note", "primaryLabel", "statusText"]),
+    account: redactFields(snapshot.account, ["label", "plan"]),
+    credits: redactFields(snapshot.credits, ["label", "display", "sub"]),
+    groups: (snapshot.groups || []).map((group) => ({
+      ...redactFields(group, ["id", "name", "description"]),
+      buckets: (group.buckets || []).map((bucket) => redactFields(bucket, ["id", "window", "name", "description"])),
+    })),
+  };
 }
 
 function slugify(value, fallback) {
@@ -66,9 +109,30 @@ const PROFILE_CREDENTIALS = new Set([
   "ZAI_API_KEY", "ZHIPU_API_KEY", "MINIMAX_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_ADMIN_KEY",
 ]);
 
+const PROVIDER_CREDENTIALS = {
+  copilot: ["COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"],
+  cursor: ["CURSOR_ACCESS_TOKEN"],
+  opencode: ["OPENCODE_API_KEY"],
+  openrouter: ["OPENROUTER_API_KEY"],
+  deepseek: ["DEEPSEEK_API_KEY"],
+  kimi: ["MOONSHOT_API_KEY", "KIMI_API_KEY"],
+  zai: ["ZAI_API_KEY", "ZHIPU_API_KEY"],
+  minimax: ["MINIMAX_API_KEY"],
+  "vercel-gateway": ["AI_GATEWAY_API_KEY"],
+  "openai-api": ["OPENAI_ADMIN_KEY"],
+};
+
+export function profileCredentialError(entry) {
+  if (entry?.invalidEnv) return "Profile environment is invalid.";
+  if (entry?.credentialError) return `Credential reference unavailable: ${entry.credentialError}`;
+  if (entry?.invalidEndpoint) return "Local model server endpoint is invalid.";
+  return null;
+}
+
 /** Diagnostic text safe to retain in Herdr shared state. */
 export function describeProviderError(message) {
   const reference = /^Credential reference unavailable: ([A-Z_]+)$/.exec(message.trim())?.[1];
+  if (message === "Local model server endpoint is invalid." || message === "Profile environment is invalid.") return message;
   if (PROFILE_CREDENTIALS.has(reference)) return `Credential reference unavailable: ${reference}`;
   if (/\b401\b|not authenticated|not signed in|not logged in/i.test(message)) return "Provider sign-in or credentials required.";
   if (/\b403\b|forbidden|access denied/i.test(message)) return "Provider denied access to usage data.";
@@ -80,40 +144,119 @@ export function describeProviderError(message) {
 const REF_KINDS = ["file", "fromEnv", "keychain"];
 export const ENV_REF_PREFIX = "@@ai-usage-ref:";
 
-// Shared by terminal launches and the CLI runner. The variable name is validated
-// before it is passed here; neither the reference target nor its value is reported.
-export const CHECK_CREDENTIAL_SH =
-  'require_credential() { case "$2" in *[![:space:]]*) return 0 ;; esac; printf "Credential reference unavailable: %s\n" "$1" >&2; exit 78; }; ' +
-  // A credential with a newline or other control character is refused: it could inject header lines.
-  'reject_ctrl() { case "$2" in *[[:cntrl:]]*) printf "Credential reference unavailable: %s\n" "$1" >&2; exit 78 ;; esac; }; ';
+export const CREDENTIAL_FILE_MAX_BYTES = 65536;
+
+export const PROFILE_ENV_PY = String.raw`
+import os, stat, subprocess, sys, unicodedata
+
+def resolve_reference(kind, target, original_env, home, limit):
+    if kind == "file":
+        path = os.path.join(home, target[2:]) if target.startswith("~/") else target
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise ValueError()
+            data = fh.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError()
+        value = data.decode("utf-8")
+    elif kind == "fromEnv":
+        value = original_env.get(target, "")
+    elif kind == "keychain":
+        value = subprocess.run(
+            ["security", "find-generic-password", "-w", "-s", target],
+            env=original_env, capture_output=True, timeout=10, check=True,
+        ).stdout.decode("utf-8")
+    else:
+        raise ValueError()
+    if kind != "fromEnv" and value.endswith("\n"):
+        value = value[:-1]
+        if value.endswith("\r"):
+            value = value[:-1]
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in value):
+        raise ValueError()
+    value = value.strip()
+    if not value or len(value.encode("utf-8")) > limit:
+        raise ValueError()
+    return value
+
+def apply_profile_env(pairs):
+    original_env = dict(os.environ)
+    home = os.path.expanduser("~")
+    pairs = list(pairs)
+    for aliases in (("MOONSHOT_API_KEY", "KIMI_API_KEY"), ("ZAI_API_KEY", "ZHIPU_API_KEY"),
+                    ("COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN")):
+        if any(key in aliases and value.startswith("${ENV_REF_PREFIX}") for key, value in pairs):
+            for key in aliases:
+                os.environ.pop(key, None)
+    for key, value in pairs:
+        if value.startswith("${ENV_REF_PREFIX}"):
+            kind, _, target = value[len("${ENV_REF_PREFIX}"):].partition(":")
+            try:
+                value = resolve_reference(kind, target, original_env, home, ${CREDENTIAL_FILE_MAX_BYTES})
+            except Exception:
+                print("Credential reference unavailable: " + key, file=sys.stderr)
+                sys.exit(78)
+        elif value == "~":
+            value = home
+        elif value.startswith("~/"):
+            value = os.path.join(home, value[2:])
+        os.environ[key] = value
+
+def profile_args():
+    n = int(sys.argv[1])
+    apply_profile_env(zip(sys.argv[2:2+n*2:2], sys.argv[3:2+n*2:2]))
+    return sys.argv[2+n*2:]
+`;
+
+export const PROFILE_EXEC_PY = PROFILE_ENV_PY + `
+argv = profile_args()
+binary = argv.pop()
+os.execv(binary, [binary] + argv)
+`;
+
+export function encodeProfileEnv(env) {
+  return Object.entries(env || {}).flatMap(([key, value]) => {
+    const ref = envRef(value);
+    return [key, ref ? `${ENV_REF_PREFIX}${ref.kind}:${ref.target}` : value];
+  });
+}
 
 /** A `{ file }`, `{ fromEnv }` or `{ keychain }` reference, or null. */
 export function envRef(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const kinds = REF_KINDS.filter((k) => typeof value[k] === "string" && value[k].trim());
+  const kinds = REF_KINDS.filter((k) => typeof value[k] === "string" && value[k].trim() && !/[\x00-\x1f\x7f]/.test(value[k]));
   return kinds.length === 1 ? { kind: kinds[0], target: value[kinds[0]].trim() } : null;
 }
 
-/** True for `scheme://user[:password]@host…`. */
+const HOST_URL_SETTINGS = new Set(["OLLAMA_HOST", "LMSTUDIO_HOST"]);
+
+/** True for `scheme://user[:password]@host…` (including leading whitespace or spaces in userinfo). */
 export function hasUrlUserinfo(value) {
-  return /^[a-z][\w+.-]*:\/\/[^/?#\s]*@/i.test(String(value || ""));
+  return /^[a-z][\w+.-]*:\/\/[^/?#]*@/i.test(String(value || "").trim());
+}
+
+function validServerOrigin(value) {
+  const match = /^(?:https?:\/\/)?(?:[a-z\d.-]+|\[[a-f\d:]+\])(?::(\d{1,5}))?\/?$/i.exec(String(value).trim());
+  return Boolean(match && (match[1] === undefined || Number(match[1]) > 0 && Number(match[1]) <= 65535));
 }
 
 /** Returns supported settings and credential references, along with refused names. */
-export function cleanProfileEnv(raw, { allowCredentials = true } = {}) {
+export function cleanProfileEnv(raw, { allowCredentials = true, provider = null } = {}) {
   const env = {};
   const refused = [];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { env: null, refused };
   for (const [k, v] of Object.entries(raw)) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || v === null || v === undefined || v === "") continue;
-    const ref = allowCredentials && PROFILE_CREDENTIALS.has(k) ? envRef(v) : null;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
+    const ref = allowCredentials && PROFILE_CREDENTIALS.has(k) && (!provider || PROVIDER_CREDENTIALS[provider]?.includes(k)) ? envRef(v) : null;
     if (ref) {
       env[k] = { [ref.kind]: ref.target };
     } else if (
       PROFILE_SETTINGS.has(k) &&
       (typeof v === "string" || typeof v === "number") &&
-      !String(v).startsWith(ENV_REF_PREFIX) &&
-      !hasUrlUserinfo(String(v)) // a password in a URL would be stored in clear and shared state
+      !String(v).trim().startsWith(ENV_REF_PREFIX) &&
+      !hasUrlUserinfo(v) && !/[\x00-\x1f\x7f]/.test(String(v)) &&
+      (!HOST_URL_SETTINGS.has(k) || validServerOrigin(v))
     ) {
       env[k] = String(v);
     } else {
@@ -154,9 +297,15 @@ function parseAccountEntries(rawText, { includeDisabled = false } = {}) {
     if (!VALID_PROVIDERS.has(provider)) continue;
 
     const rawDir = item.configDir ? String(item.configDir).trim() : null;
-    // A host URL (Ollama / LM Studio) never keeps a user:password part.
-    const configDir = rawDir && hasUrlUserinfo(rawDir) ? rawDir.replace(/^([a-z][\w+.-]*:\/\/)[^/?#\s]*@/i, "$1") : rawDir;
-    const { env, refused: envRefused } = cleanProfileEnv(item.env, { allowCredentials: item.machine !== "*" });
+    const localServer = provider === "ollama" || provider === "lmstudio";
+    const { env, refused: envRefused } = cleanProfileEnv(item.env, { provider, allowCredentials: item.machine !== "*" });
+    const invalidEndpoint = localServer && Boolean(
+      (rawDir && !validServerOrigin(rawDir)) || envRefused.includes(provider === "ollama" ? "OLLAMA_HOST" : "LMSTUDIO_HOST")
+    );
+    const invalidEnv = (item.env !== undefined && item.env !== null &&
+      (typeof item.env !== "object" || Array.isArray(item.env))) || hasUrlUserinfo(rawDir);
+    const configDir = invalidEndpoint || invalidEnv ? null : rawDir;
+    const credentialError = envRefused.find((key) => PROFILE_CREDENTIALS.has(key)) || null;
     const label = item.label ? String(item.label).trim() : basename(configDir) || null;
     const baseId = item.id
       ? slugify(item.id, `acct-${i + 1}`)
@@ -175,6 +324,9 @@ function parseAccountEntries(rawText, { includeDisabled = false } = {}) {
       configDir,
       env,
       envRefused,
+      credentialError,
+      invalidEndpoint,
+      invalidEnv,
       enabled,
     });
   }
@@ -275,8 +427,11 @@ export function serializeAccountsConfig(accounts, extras = {}) {
     if (a.label) rec.label = a.label;
     rec.machine = a.machine === null || a.machine === undefined ? "local" : a.machine;
     if (a.configDir) rec.configDir = a.configDir;
-    const { env } = cleanProfileEnv(a.env, { allowCredentials: a.machine !== "*" });
+    const { env } = cleanProfileEnv(a.env, { provider: a.provider, allowCredentials: a.machine !== "*" });
     if (env) rec.env = env;
+    if (a.credentialError) rec.env = { ...rec.env, [a.credentialError]: null };
+    if (a.invalidEndpoint) rec.env = { ...rec.env, [a.provider === "ollama" ? "OLLAMA_HOST" : "LMSTUDIO_HOST"]: null };
+    if (a.invalidEnv) rec.env = false;
     if (a.enabled === false) rec.enabled = false;
     return rec;
   });
@@ -297,9 +452,10 @@ export async function loadAccountsConfig(readTextFile, appHomePath) {
     const text = await readTextFile(filePath);
     if (!text || !text.trim()) {
       // `empty`: the file exists but holds nothing yet (e.g. an editor mid-save).
-      return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: null, empty: text !== null && text !== undefined };
+      return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: null, empty: true };
     }
     const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object") throw new SyntaxError();
     const root = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     return {
       accounts: parseAccountsConfig(text, { includeDisabled: false }),
@@ -344,6 +500,7 @@ export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePat
     try {
       await writeTextFile(filePath, nextText.text, expected ?? null);
     } catch (err) {
+      if ((await readTextFile(filePath)) === expected) throw err;
       lastErr = err;
       continue; // Changed underneath us: re-read and re-apply.
     }
@@ -366,6 +523,7 @@ export function applyAccountsMutation(text, mutate) {
   if (text && text.trim()) {
     try {
       parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object") throw new SyntaxError();
     } catch {
       throw new Error(`${ACCOUNTS_FILENAME} contains invalid JSON. Fix it before saving profiles.`);
     }
@@ -414,43 +572,37 @@ export function resolveProviderEntries(providerId, targetMachines, customAccount
   const seen = new Set();
 
   for (const machine of machinesList) {
-    const matching = (customAccounts || []).filter(
-      (a) =>
-        a.enabled !== false &&
-        a.provider === providerId &&
-        (a.machine === "*" || a.machine === machine),
-    );
-    const defaultOverride = matching.find((a) => a.id === "default") || null;
-
-    const defaultKey = accountCacheKey(machine, providerId, "default");
-    if (!seen.has(defaultKey)) {
-      seen.add(defaultKey);
-      entries.push({
-        key: defaultKey,
-        id: "default",
-        providerId,
-        machine,
-        label: defaultOverride?.label || null,
-        configDir: defaultOverride?.configDir || null,
-        env: defaultOverride?.env || null,
-        isDefault: true,
-      });
+    const matching = new Map();
+    const applicable = (customAccounts || []).filter((entry) => entry.provider === providerId);
+    for (const scope of ["*", machine]) {
+      for (const entry of applicable) {
+        if (entry.machine === scope) matching.set(entry.id, entry);
+      }
     }
+    if (!matching.has("default")) matching.set("default", { id: "default" });
+    const defaultOverride = matching.get("default");
+    matching.delete("default");
 
-    for (const acc of matching) {
-      if (acc.id === "default") continue;
-      const key = accountCacheKey(machine, providerId, acc.id);
+    let profileNumber = 0;
+    for (const profile of [defaultOverride, ...matching.values()]) {
+      if (profile.enabled === false) continue;
+      const key = accountCacheKey(machine, providerId, profile.id);
       if (seen.has(key)) continue;
       seen.add(key);
+      const isDefault = profile.id === "default";
       entries.push({
         key,
-        id: acc.id,
+        id: profile.id,
         providerId,
         machine,
-        label: acc.label || acc.id,
-        configDir: acc.configDir || null,
-        env: acc.env || null,
-        isDefault: false,
+        label: profile.label || (isDefault ? null : profile.id),
+        configDir: profile.configDir || null,
+        env: profile.env || null,
+        credentialError: profile.credentialError,
+        invalidEndpoint: profile.invalidEndpoint,
+        invalidEnv: profile.invalidEnv,
+        alias: isDefault ? null : `Profile ${++profileNumber}`,
+        isDefault,
       });
     }
   }
@@ -461,11 +613,13 @@ export function resolveProviderEntries(providerId, targetMachines, customAccount
 export function formatEntryTitle(entry, snap, multiMachine) {
   const host = machineName(entry.machine);
   const parts = [];
-  if (entry.label) {
+  if (!identitiesShown() && !entry.isDefault && (entry.alias || entry.label)) {
+    parts.push(entry.alias || "Profile");
+  } else if (identitiesShown() && entry.label) {
     parts.push(entry.label);
   } else if (accountIdentity(snap?.account)) {
     parts.push(accountIdentity(snap.account));
-  } else if (snap?.account?.label) {
+  } else if (identitiesShown() && snap?.account?.label) {
     parts.push(snap.account.label);
   } else if (multiMachine) {
     parts.push(host);
@@ -478,10 +632,6 @@ export function formatEntryTitle(entry, snap, multiMachine) {
   return parts.join(" · ");
 }
 
-function shQuote(str) {
-  return `'${String(str).replace(/'/g, "'\\''")}'`;
-}
-
 /**
  * Builds an argv array suitable for Herdr's `tab.new` / `terminal.open` that launches
  * the provider's CLI with the selected account's profile env already exported.
@@ -490,6 +640,7 @@ export function buildLaunchArgv(provider, entry) {
   if (!provider?.launchCmd || !Array.isArray(provider.launchCmd) || provider.launchCmd.length === 0) {
     return null;
   }
+  if (profileCredentialError(entry)) return ["/bin/sh", "-c", "printf '%s\\n' \"$1\" >&2; exit 78", "--", profileCredentialError(entry)];
   const env = { ...(entry?.env || {}) };
   if (entry?.configDir) {
     if (provider.id === "claude" && !env.CLAUDE_CONFIG_DIR) {
@@ -511,43 +662,20 @@ export function buildLaunchArgv(provider, entry) {
     }
   }
 
-  const envPairs = Object.entries(cleanProfileEnv(env).env || {});
-  if (envPairs.length === 0) {
-    return [...provider.launchCmd];
-  }
+  const cleaned = cleanProfileEnv(env, { provider: provider.id });
+  const refused = cleaned.refused.find((name) => PROFILE_CREDENTIALS.has(name));
+  if (refused) return ["/bin/sh", "-c", "printf '%s\\n' \"$1\" >&2; exit 78", "--", `Credential reference unavailable: ${refused}`];
+  const args = encodeProfileEnv(cleaned.env);
+  if (!args.length) return [...provider.launchCmd];
 
-  // Resolve binary before any HOME override, expand leading ~/ against real $HOME, then exec.
-  const bin = provider.launchCmd[0];
-  const rest = provider.launchCmd.slice(1).map(shQuote).join(" ");
-  const exports = envPairs
-    .map(([k, v]) => {
-      // A reference is resolved by the tab's own shell, so the secret never
-      // appears in the tab's command line.
-      const ref = envRef(v);
-      if (ref) {
-        const t = ref.target;
-        const path = t === "~" ? `"$REAL_HOME"` : t.startsWith("~/") ? `"$REAL_HOME/"${shQuote(t.slice(2))}` : shQuote(t);
-        if (ref.kind === "file") {
-          // Regular files only (no symlinks, FIFOs or devices), read with a size cap.
-          return `VALUE=""; if [ -f ${path} ] && [ ! -L ${path} ]; then VALUE="$(head -c 65536 -- ${path} 2>/dev/null)" || VALUE=""; fi; require_credential ${k} "$VALUE"; reject_ctrl ${k} "$VALUE"; export ${k}="$VALUE"; unset VALUE`;
-        }
-        const lookup = ref.kind === "fromEnv" ? `printenv -- ${shQuote(t)}`
-          : `security find-generic-password -w -s ${shQuote(t)}`;
-        return `VALUE="$(${lookup} 2>/dev/null)" || VALUE=""; require_credential ${k} "$VALUE"; reject_ctrl ${k} "$VALUE"; export ${k}="$VALUE"; unset VALUE`;
-      }
-      const s = String(v);
-      if (s === "~") return `export ${k}="$REAL_HOME"`;
-      if (s.startsWith("~/")) return `export ${k}="$REAL_HOME/"${shQuote(s.slice(2))}`;
-      return `export ${k}=${shQuote(s)}`;
-    })
-    .join("; ");
-
-  const script =
-    CHECK_CREDENTIAL_SH +
-    `REAL_HOME="$HOME"; ` +
-    `BIN="$(command -v ${shQuote(bin)} || echo "$REAL_HOME/.local/bin/${bin}")"; ` +
-    `${exports}; ` +
-    `exec "$BIN"${rest ? " " + rest : ""}`;
-
-  return ["/bin/sh", "-lc", script];
+  const [binary, ...rest] = provider.launchCmd;
+  return ["/bin/sh", "-lc",
+    'bin=$(command -v "$1") || for dir in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do ' +
+    'if [ -x "$dir/$1" ]; then bin="$dir/$1"; break; fi; done; shift; ' +
+    'py=$(command -v python3) || py=/usr/bin/python3; ' +
+    'script="$1"; shift; count="$1"; shift; ' +
+    'case "$bin" in /*) ;; *) exit 127 ;; esac; ' +
+    'exec "$py" -I -c "$script" "$count" "$@" "$bin"',
+    "--", binary,
+    PROFILE_EXEC_PY, String(args.length / 2), ...args, ...rest];
 }

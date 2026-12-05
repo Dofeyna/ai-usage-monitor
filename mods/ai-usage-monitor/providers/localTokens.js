@@ -79,9 +79,13 @@ def _live_rates(m, prompt):
     k = k.rsplit("/", 1)[-1]
     for cand in (k, _re.sub(r"-\\d{8}$", "", k), _re.sub(r"-(minimal|low|medium|high|xhigh|max)$", "", k)):
         row = LIVE_PRICES.get(cand)
-        if isinstance(row, list) and len(row) >= 4 and all(isinstance(x, (int, float)) for x in row[:4]):
+        if isinstance(row, list) and len(row) >= 4 and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in row[:4]):
             tier = row[5] if len(row) > 5 else None
-            if isinstance(tier, list) and len(tier) >= 4 and row[4] and prompt > row[4]:
+            thresh = row[4] if len(row) > 4 else 0
+            if (isinstance(tier, list) and len(tier) >= 4
+                    and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in tier[:4])
+                    and isinstance(thresh, (int, float)) and not isinstance(thresh, bool)
+                    and thresh > 0 and prompt > thresh):
                 return tuple(float(x) for x in tier[:4])
             return tuple(float(x) for x in row[:4])
     return None
@@ -143,8 +147,14 @@ def model_rates(model, prompt=0, ts=0.0):
         return (2.5, 0.25, 2.5, 10.0)
     return (3.0, 0.3, 3.75, 15.0)
 
+def clean_model_name(model, fallback="unknown"):
+    s = str(model or fallback).strip()
+    if s.startswith(("/", "~/", "\\\\")) or _re.match(r"^[A-Za-z]:[\\\\/]", s):
+        s = _re.split(r"[\\\\/]", s.rstrip("/\\\\"))[-1]
+    return (s or fallback)[:120]
+
 def short_model(model):
-    m = str(model or "unknown").strip()
+    m = clean_model_name(model, "unknown")
     if len(m) > 26:
         m = m[:25] + "…"
     return m
@@ -169,7 +179,13 @@ def parse_ts(val):
         v = v / 1000.0 if v > 1e12 else v
         return v if 0 < v < 4102444800 else 0.0
     try:
-        s = str(val)[:64].strip().replace("Z", "+00:00")
+        s = str(val)[:64].strip()
+        if _re.fullmatch(r"\\d+(?:\\.\\d+)?", s):
+            v = float(s)
+            v = v / 1000.0 if v > 1e12 else v
+            return v if 0 < v < 4102444800 else 0.0
+        s = _re.sub(r"[zZ]$", "+00:00", s)
+        s = _re.sub(r"([+-]\\d{2})(\\d{2})$", r"\\1:\\2", s)
         # Python 3.9's fromisoformat takes only 3 or 6 fractional digits.
         s = _re.sub(r"\\.(\\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)
         v = datetime.datetime.fromisoformat(s).timestamp()
@@ -185,25 +201,75 @@ def parse_ts(val):
  * progress kept in ~/.cache/ai-usage-monitor so a growing log is read only from
  * where the last run stopped (a replaced or truncated file is read again).
  */
-export const SCAN_PY = `
+const LOG_CACHE_IO_PY = `
+import fcntl as _lock, os as _sos, secrets as _secrets, stat as _sstat
+from contextlib import contextmanager as _contextmanager
+
+def cache_directory():
+    base = _sos.environ.get("XDG_CACHE_HOME") or _sos.path.join(_sos.path.expanduser("~"), ".cache")
+    return _sos.path.join(base, "ai-usage-monitor")
+
+@_contextmanager
+def cache_handle(path, create=False):
+    if create:
+        _sos.makedirs(path, mode=0o700, exist_ok=True)
+    fd = _sos.open(path, _sos.O_RDONLY | _sos.O_DIRECTORY | _sos.O_NOFOLLOW)
+    try:
+        st = _sos.fstat(fd)
+        if st.st_uid != _sos.getuid():
+            raise PermissionError()
+        if create and st.st_mode & 0o077:
+            _sos.fchmod(fd, 0o700)
+        yield fd
+    finally:
+        _sos.close(fd)
+
+def cache_read(fd, name, limit):
+    try:
+        child = _sos.open(name, _sos.O_RDONLY | _sos.O_NOFOLLOW | _sos.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    with _sos.fdopen(child, "rb") as f:
+        if not _sstat.S_ISREG(_sos.fstat(f.fileno()).st_mode):
+            raise ValueError()
+        return f.read(limit + 1)
+
+def cache_temp(parent):
+    name = ".state-" + _secrets.token_hex(16)
+    return name, _sos.open(name, _sos.O_WRONLY | _sos.O_CREAT | _sos.O_EXCL, 0o600, dir_fd=parent)
+`;
+
+export const SCAN_PY = `${LOG_CACHE_IO_PY}
 # Shared log-scanning helpers: bounded work, regular files only, and per-file
 # progress kept between runs so a growing log is read from where it stopped.
 import fnmatch as _fnmatch, hashlib as _hashlib, json as _sjson, os as _sos, stat as _sstat
-import tempfile as _stempfile, time as _stime
+import time as _stime
 
 MAX_JSON_BYTES = 64 * 1024 * 1024    # whole-file JSON logs larger than this are skipped
 MAX_LINE_BYTES = 8 * 1024 * 1024     # a longer JSONL record is skipped
 MAX_FILES = 50000                    # per discovery root
-MAX_STATE_BYTES = 256 * 1024 * 1024
-SCAN_START = _stime.time()
+MAX_STATE_BYTES = 64 * 1024 * 1024
+SCAN_START = _stime.monotonic()
 SCAN_SECONDS = 6.0                   # stop reading new bytes after this (well under the 20 s helper timeout: state load/save and totals come on top); the rest is read next run
 SCAN_BYTES = [1024 * 1024 * 1024]    # and after this many bytes
 scan_partial = [False]
-STATE_VERSION = 1
+scan_incomplete = [False]
+partial_reasons = set()
+discovery_state = None
+STATE_VERSION = 3
+
+def mark_partial(reason, incomplete=False):
+    scan_partial[0] = True
+    if incomplete:
+        scan_incomplete[0] = True
+    partial_reasons.add(reason)
+
+SAVE_RESERVE = [0.0]                 # seconds kept free for writing the progress cache (set from its load time)
+MIN_DISCOVERY_STEPS = 512            # entries examined per directory listing even past the discovery window
 
 def scan_over():
-    if SCAN_BYTES[0] <= 0 or _stime.time() - SCAN_START > SCAN_SECONDS:
-        scan_partial[0] = True
+    if SCAN_BYTES[0] <= 0 or _stime.monotonic() - SCAN_START > SCAN_SECONDS - SAVE_RESERVE[0]:
+        mark_partial("scan budget", incomplete=True)
         return True
     return False
 
@@ -245,47 +311,94 @@ def _name_ok(name, pat):
         return False
     return _fnmatch.fnmatchcase(name, pat)
 
+def list_directory(directory):
+    """Sorted names in a directory, or None when the scan budget ran out while
+    listing (checked as entries stream in, not only after a full listdir)."""
+    names = []
+    with _sos.scandir(directory) as it:
+        for n, entry in enumerate(it):
+            if n % 4096 == 4095 and scan_over():
+                return None
+            names.append(entry.name)
+    names.sort()
+    return names
+
 def find_files(root, pattern):
-    """[(path, lstat)] of regular files under root matching pattern ("a/*/b.jsonl",
-    or "**/*.json" for any depth). Never follows a symlinked folder or file below
-    root, so every result is inside it."""
-    out = []
-    try:
-        real = _sos.path.realpath(root)
-        if not _sos.path.isdir(real):
-            return out
-    except Exception:
-        return out
+    """Walk physical directories, resuming from numeric positions in sorted siblings."""
+    root = _sos.path.abspath(root)
+    if _sos.path.realpath(root) != root:
+        mark_partial("symlinked log directory")
+        return []
     recursive = pattern.startswith("**/")
     parts = [pattern[3:]] if recursive else pattern.split("/")
-    last = len(parts) - 1
-    for dirpath, dirnames, filenames in _sos.walk(real, followlinks=False):
-        rel = _sos.path.relpath(dirpath, real)
-        level = 0 if rel == "." else rel.count(_sos.sep) + 1
-        if recursive:
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-            fpat = parts[0]
-        elif level < last:
-            dirnames[:] = sorted(d for d in dirnames if _name_ok(d, parts[level]))
+    cursor_key = _hashlib.sha256(_sos.fsencode(root + "|" + pattern)).hexdigest()
+    cursor = tuple(discovery_state.cursors.get(cursor_key, [])) if discovery_state is not None else ()
+    if cursor:
+        mark_partial("paged discovery", incomplete=True)
+    progress = cursor
+    out = []
+    # Reserve most of each scan for reading records, even on a large directory.
+    deadline = _stime.monotonic() + min(0.5, SCAN_SECONDS / 8)
+    stack = [(root, (), 0, None)]
+    complete = True
+    while stack:
+        if scan_over() or _stime.monotonic() >= deadline:
+            complete = False
+            break
+        directory, prefix, start, names = stack.pop()
+        depth = len(prefix)
+        if cursor[:depth] == prefix and len(cursor) > depth:
+            start = max(start, cursor[depth] if len(cursor) > depth + 1 else cursor[depth] + 1)
+        try:
+            if _sos.path.realpath(directory) != directory:
+                mark_partial("symlinked log directory")
+                continue
+            if names is None:
+                names = list_directory(directory)
+                if names is None:
+                    complete = False
+                    break
+        except FileNotFoundError:
             continue
-        else:
-            dirnames[:] = []
-            if level > last:
-                continue
-            fpat = parts[last]
-        for fn in sorted(filenames):
-            if not _name_ok(fn, fpat):
-                continue
-            full = _sos.path.join(dirpath, fn)
+        except OSError:
+            mark_partial("unreadable log directory")
+            continue
+        # A listing that used up the discovery window still advances by at least
+        # MIN_DISCOVERY_STEPS entries, so a huge flat folder can't stall forever.
+        floor = start + MIN_DISCOVERY_STEPS
+        for index in range(start, len(names)):
+            if scan_over() or (_stime.monotonic() >= deadline and index >= floor):
+                if index > start:
+                    progress = prefix + (index - 1,)
+                complete = False
+                break
+            name = names[index]
+            expected = parts[0] if recursive else parts[depth]
+            location = prefix + (index,)
+            path = _sos.path.join(directory, name)
             try:
-                st = _sos.lstat(full)
+                st = _sos.lstat(path)
             except OSError:
+                progress = location
                 continue
-            if _sstat.S_ISREG(st.st_mode):
-                out.append((full, st))
-                if len(out) >= MAX_FILES:
-                    scan_partial[0] = True
-                    return out
+            if _sstat.S_ISDIR(st.st_mode) and (
+                    recursive and not name.startswith(".") or
+                    not recursive and depth < len(parts) - 1 and _name_ok(name, expected)):
+                stack.append((directory, prefix, index + 1, names))
+                stack.append((path, location, 0, None))
+                break
+            progress = location
+            if _sstat.S_ISREG(st.st_mode) and (recursive or depth == len(parts) - 1) and _name_ok(name, expected):
+                out.append((path, st))
+                if len(out) == MAX_FILES:
+                    complete = False
+                    break
+        if not complete:
+            break
+    if not complete:
+        mark_partial("paged discovery", incomplete=True)
+    if discovery_state is not None:
+        discovery_state.set_cursor(cursor_key, list(progress) if not complete and progress else None)
     return out
 
 def regular_stat(path):
@@ -336,15 +449,23 @@ def _same_file(ent, st):
 
 def _head_hash(f, n):
     f.seek(0)
-    return _hashlib.sha256(f.read(min(n, 4096))).hexdigest()[:32]
+    start = f.read(min(n, 4096))
+    f.seek(max(0, n - 4096))
+    end = f.read(min(n, 4096))
+    return _hashlib.sha256(start + end).hexdigest()[:32]
 
 def _keep(recs, cutoff):
-    if cutoff is None:
-        return recs
     out = []
+    if not isinstance(recs, list):
+        return out
     for r in recs:
         try:
-            if r[1] >= cutoff:
+            if not isinstance(r, list) or len(r) < 2:
+                continue
+            ts = r[1]
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                continue
+            if cutoff is None or ts >= cutoff:
                 out.append(r)
         except Exception:
             continue
@@ -352,78 +473,153 @@ def _keep(recs, cutoff):
 
 class ScanState:
     """Per-file progress between runs, in ~/.cache/ai-usage-monitor/<name> (0600).
-    Keyed by each log file's absolute path (for Claude that path also encodes
-    the project's working directory and the session id), and holds numeric
+    Keyed by hashes of log file paths, and holds numeric
     usage, model names, timestamps and project folder names; never message
-    text. Losing it only costs a full reread."""
+    text. Losing it only costs a full reread.
+
+    Several scanners (each Herdr copy, the CLI) can share one cache. <name>.rev
+    holds a random token replaced on every save; a save that finds a token other
+    than the one it loaded merges the other writer's entries under the lock
+    instead of overwriting them."""
 
     def __init__(self, name, keep_secs=0):
-        base = _sos.environ.get("XDG_CACHE_HOME") or _sos.path.join(_sos.path.expanduser("~"), ".cache")
-        self.dir = _sos.path.join(base, "ai-usage-monitor")
-        self.path = _sos.path.join(self.dir, name)
+        self.dir = cache_directory()
+        self.name = name
+        self.generation = None
+        self.rev = None
         self.keep = keep_secs
         self.old = {}
+        self.cursors = {}
         self.new = {}
         self.dirty = False
+        started = _stime.monotonic()
         raw = None
-        f = open_regular(self.path)
-        if f is not None:
-            try:
-                with f:
-                    raw = f.read(MAX_STATE_BYTES + 1)
-            except Exception:
-                raw = None
+        try:
+            with cache_handle(self.dir) as parent:
+                _lock.flock(parent, _lock.LOCK_SH)
+                self.generation = cache_read(parent, ".generation", 64)
+                self.rev = cache_read(parent, name + ".rev", 64)
+                raw = cache_read(parent, name, MAX_STATE_BYTES)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            mark_partial("unreadable log cache")
+        if raw and len(raw) > MAX_STATE_BYTES:
+            mark_partial("oversized log cache")
         if raw and len(raw) <= MAX_STATE_BYTES:
-            try:
-                d = _sjson.loads(raw.decode("utf-8", "ignore"))
-                if isinstance(d, dict) and d.get("v") == STATE_VERSION and isinstance(d.get("files"), dict):
-                    self.old = d["files"]
-            except Exception:
-                self.old = {}
+            parsed = self._parse(raw)
+            if parsed is not None:
+                self.old, self.cursors = parsed
+        # Writing the cache back costs about as much as reading it: keep that
+        # much of the scan budget free (on top of what the load already used).
+        SAVE_RESERVE[0] = min(SCAN_SECONDS / 2, 2 * (_stime.monotonic() - started))
+
+    @staticmethod
+    def _parse(raw):
+        try:
+            d = _sjson.loads(raw.decode("utf-8", "ignore"))
+        except Exception:
+            return None
+        if not (isinstance(d, dict) and d.get("v") == STATE_VERSION and isinstance(d.get("files"), dict)):
+            return None
+        cursors = d.get("cursors")
+        cursors = {k: v for k, v in cursors.items() if isinstance(v, list) and v and all(type(i) is int and i >= 0 for i in v)} if isinstance(cursors, dict) else {}
+        return d["files"], cursors
+
+    def set_cursor(self, key, cursor):
+        if self.cursors.get(key) == cursor:
+            return
+        if cursor is None:
+            self.cursors.pop(key, None)
+        else:
+            self.cursors[key] = cursor
+        self.dirty = True
 
     def get(self, key):
-        ent = self.old.get(key)
+        ent = self.old.get(_hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest())
         return ent if isinstance(ent, dict) else None
 
     def put(self, key, ent, changed):
         ent["seen"] = int(_stime.time())
-        self.new[key] = ent
+        ent["source"] = key.split("|", 1)[0]
+        self.new[_hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()] = ent
         if changed:
             self.dirty = True
 
-    def save(self):
+    def _merge(self, base, concurrent):
+        """This run's entries, plus the unvisited ones worth keeping from base.
+        With concurrent=True, base is another writer's newer save: any entry it
+        added or changed is kept, since this run never saw it."""
         files = dict(self.new)
         now = _stime.time()
-        for k, e in self.old.items():
+        dropped = False
+        for k, e in base.items():
             if k in files:
                 continue
-            if self.keep and isinstance(e, dict) and now - (e.get("seen") or 0) < self.keep:
+            if (concurrent and self.old.get(k) != e) or scan_incomplete[0] or (
+                    self.keep and isinstance(e, dict) and now - (e.get("seen") or 0) < self.keep):
                 files[k] = e
             else:
-                self.dirty = True
-        if not self.dirty:
+                dropped = True
+        return files, dropped
+
+    def save(self):
+        files, dropped = self._merge(self.old, False)
+        if not (self.dirty or dropped):
             return
-        tmp = None
         try:
-            _sos.makedirs(self.dir, mode=0o700, exist_ok=True)
-            st = _sos.lstat(self.dir)
-            if not _sstat.S_ISDIR(st.st_mode) or st.st_uid != _sos.getuid():
-                return
-            if st.st_mode & 0o077:
-                _sos.chmod(self.dir, 0o700)
-            fd, tmp = _stempfile.mkstemp(prefix=".state-", dir=self.dir)
-            with _sos.fdopen(fd, "w", encoding="utf-8") as f:
-                _sjson.dump({"v": STATE_VERSION, "files": files}, f, separators=(",", ":"))
-            _sos.replace(tmp, self.path)
-            tmp = None
-        except Exception:
-            pass
-        finally:
-            if tmp:
+            with cache_handle(self.dir, create=True) as parent:
+                # One writer at a time; the revision check and the write happen
+                # under the same lock, so a concurrent save is merged, never lost.
+                _lock.flock(parent, _lock.LOCK_EX)
+                if cache_read(parent, ".generation", 64) != self.generation:
+                    return
+                if cache_read(parent, self.name + ".rev", 64) != self.rev:
+                    raw = cache_read(parent, self.name, MAX_STATE_BYTES)
+                    parsed = self._parse(raw) if raw and len(raw) <= MAX_STATE_BYTES else None
+                    if parsed is not None:
+                        files, _ = self._merge(parsed[0], True)
+                tmp, fd = cache_temp(parent)
                 try:
-                    _sos.unlink(tmp)
-                except OSError:
-                    pass
+                    # Stream bounded encoded entries. Recent files receive the cache space first.
+                    encoder = _sjson.JSONEncoder(separators=(",", ":"))
+                    remaining = MAX_STATE_BYTES
+                    with _sos.fdopen(fd, "w", encoding="ascii") as f:
+                        header = encoder.encode({"v": STATE_VERSION, "cursors": self.cursors})[:-1] + ',"files":{'
+                        remaining -= len(header) + 2
+                        f.write(header)
+                        comma = ""
+                        def _mt_key(pair):
+                            v = pair[1].get("mt", 0) if isinstance(pair[1], dict) else 0
+                            return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+                        for key, entry in sorted(files.items(), key=_mt_key, reverse=True):
+                            start = f.tell()
+                            prefix = comma + encoder.encode(key) + ":"
+                            size = len(prefix)
+                            f.write(prefix)
+                            for chunk in encoder.iterencode(entry):
+                                size += len(chunk)
+                                if size > remaining:
+                                    f.seek(start)
+                                    f.truncate()
+                                    mark_partial("log cache capacity")
+                                    break
+                                f.write(chunk)
+                            else:
+                                remaining -= size
+                                comma = ","
+                        f.write("}}")
+                    _sos.replace(tmp, self.name, src_dir_fd=parent, dst_dir_fd=parent)
+                    tmp = None
+                    rtmp, rfd = cache_temp(parent)
+                    with _sos.fdopen(rfd, "wb") as rf:
+                        rf.write(_secrets.token_hex(16).encode("ascii"))
+                    _sos.replace(rtmp, self.name + ".rev", src_dir_fd=parent, dst_dir_fd=parent)
+                finally:
+                    if tmp is not None:
+                        _sos.unlink(tmp, dir_fd=parent)
+        except (OSError, ValueError, TypeError):
+            mark_partial("unwritable log cache")
 
 def _parse_line(line, handler, ctx, needles, as_json):
     try:
@@ -436,7 +632,11 @@ def _parse_line(line, handler, ctx, needles, as_json):
                 return []
         else:
             d = s
-        return handler(d, ctx) or []
+        records = handler(d, ctx) or []
+        for rec in records:
+            if isinstance(rec[0], str):
+                rec[0] = _hashlib.sha256(rec[0].encode("utf-8", "surrogatepass")).hexdigest()
+        return records
     except Exception:
         return []
 
@@ -449,43 +649,66 @@ def scan_lines(state, key, path, st, handler, ctx0, needles=None, as_json=True, 
     mt = _mtime_ns(st)
     if (_same_file(ent, st) and ent.get("off") == st.st_size and ent.get("mt") == mt
             and isinstance(ent.get("recs"), list)):
+        if ent.get("skippedLine"):
+            mark_partial("oversized JSONL record")
         recs = _keep(ent["recs"], cutoff)
         ent["recs"] = recs
         state.put(key, ent, False)
         return recs
+    if scan_over():
+        if ent is not None and isinstance(ent.get("recs"), list):
+            state.put(key, ent, False)
+            return _keep(ent["recs"], cutoff)
+        return []
     f = open_regular(path)
     if f is None:
         return []
     tail = []
+    skipping = False
+    skipped_line = False
     with f:
+        try:
+            st = _sos.fstat(f.fileno())
+            mt = _mtime_ns(st)
+        except OSError:
+            pass
         off, recs, ctx = 0, [], dict(ctx0)
+        # Incremental reads assume an append-only log: resume only when the file
+        # grew, or is unchanged. A same-size file with a new mtime was rewritten
+        # in place (possibly in the middle, which the head/tail hash can't see),
+        # so it is read again from the start.
         if (_same_file(ent, st) and isinstance(ent.get("off"), int) and 0 < ent["off"] <= st.st_size
+                and (st.st_size > ent["off"] or ent.get("mt") == mt)
                 and isinstance(ent.get("recs"), list) and isinstance(ent.get("ctx"), dict)
                 and _head_hash(f, ent["off"]) == ent.get("h")):
-            off, recs, ctx = ent["off"], ent["recs"], ent["ctx"]
+            off, recs = ent["off"], _keep(ent["recs"], cutoff)
+            ctx = dict(ctx0)
+            ctx.update(ent["ctx"])
+            skipping = ent.get("skipping", False)
+            skipped_line = ent.get("skippedLine", False)
         f.seek(off)
         while not scan_over():
             line = f.readline(MAX_LINE_BYTES)
             if not line:
                 break
-            if not line.endswith(b"\\n"):
-                if len(line) < MAX_LINE_BYTES:
-                    # Unterminated last line: count it now, commit it once it is complete.
-                    tail = _parse_line(line, handler, dict(ctx), needles, as_json)
-                    break
-                while line and not line.endswith(b"\\n"):
-                    SCAN_BYTES[0] -= len(line)
-                    line = f.readline(MAX_LINE_BYTES)
-                if not line:
-                    break
+            if skipping or (len(line) == MAX_LINE_BYTES and not line.endswith(b"\\n")):
+                skipped_line = True
+                skipping = not line.endswith(b"\\n")
                 off = f.tell()
+                SCAN_BYTES[0] -= len(line)
                 continue
+            if not line.endswith(b"\\n"):
+                # Unterminated last line: count it now, commit it once it is complete.
+                tail = _parse_line(line, handler, dict(ctx), needles, as_json)
+                break
             off = f.tell()
             SCAN_BYTES[0] -= len(line)
             recs.extend(_parse_line(line, handler, ctx, needles, as_json))
         h = _head_hash(f, off) if off else ""
+    if skipped_line:
+        mark_partial("oversized JSONL record")
     recs = _keep(recs, cutoff)
-    state.put(key, {"dev": st.st_dev, "ino": st.st_ino, "off": off, "mt": mt, "h": h, "ctx": ctx, "recs": recs}, True)
+    state.put(key, {"dev": st.st_dev, "ino": st.st_ino, "off": off, "mt": mt, "h": h, "ctx": ctx, "recs": recs, "skipping": skipping, "skippedLine": skipped_line}, True)
     return recs + _keep(tail, cutoff)
 
 def scan_json(state, key, path, st, handler, cutoff=None):
@@ -498,7 +721,13 @@ def scan_json(state, key, path, st, handler, cutoff=None):
         ent["recs"] = recs
         state.put(key, ent, False)
         return recs
-    if st.st_size > MAX_JSON_BYTES or scan_over():
+    if st.st_size > MAX_JSON_BYTES:
+        mark_partial("oversized JSON log")
+        return []
+    if scan_over():
+        if ent is not None:
+            state.put(key, ent, False)
+            return _keep(ent.get("recs") or [], cutoff) if isinstance(ent.get("recs"), list) else []
         return []
     data = read_json_file(path)
     recs = []
@@ -630,6 +859,7 @@ def record_turn(prov_id, ts, model, inp, cr, cw, out, proj):
 # fatal; progress is kept so an unchanged log isn't parsed again). A record is
 # [dedupe key or None, ts, model, input, cache_read, cache_write, output, project].
 state = ScanState("local-tokens-v1.json")
+discovery_state = state
 collected = []
 
 def fresh(st):
@@ -638,7 +868,7 @@ def fresh(st):
 def turn(key, ts, model, inp, cr, cw, out, proj):
     if ts < earliest_cutoff:
         return []
-    return [[key, ts, model, inp, cr, cw, out, proj]]
+    return [[key, ts, clean_model_name(model), inp, cr, cw, out, proj]]
 
 def take(prov_id, recs):
     for r in recs:
@@ -823,7 +1053,7 @@ for h_sub in ("sessions", "logs"):
         if fresh(st):
             proj0 = clean_project("", os.path.basename(os.path.dirname(path)))
             lines_of("hermes", path, st, lambda d, ctx, m=st.st_mtime: h_hermes(d, ctx, m), {"proj": proj0},
-                     [b"tokens", b'"usage"'])
+                     [b"tokens", b'"usage"', b'"cwd"'])
 
 # 9. Aider local analytics JSONL (~/.aider.analytics.jsonl or ~/.aider/analytics.jsonl)
 def h_aider(d, ctx):
@@ -1003,14 +1233,31 @@ for path, st in find_files(os.path.join(home, ".qwen", "tmp"), "*/chats/session-
 
 state.save()
 
+def _valid_token_rec(r):
+    if not isinstance(r, list) or len(r) != 8:
+        return False
+    return (
+        isinstance(r[1], (int, float)) and not isinstance(r[1], bool)
+        and isinstance(r[2], str)
+        and all(isinstance(r[i], int) and not isinstance(r[i], bool) for i in (3, 4, 5, 6))
+        and isinstance(r[7], str)
+    )
+
+if scan_incomplete[0]:
+    for key, entry in state.old.items():
+        if key not in state.new and isinstance(entry, dict) and entry.get("source") in providers_out:
+            for rec in _keep(entry.get("recs") or [], earliest_cutoff):
+                if _valid_token_rec(rec):
+                    collected.append((entry["source"], rec))
+
 claude_seen = {}
 for prov_id, r in collected:
-    if prov_id == "claude":
+    if prov_id == "claude" and _valid_token_rec(r):
         claude_seen[r[0]] = r
 for r in claude_seen.values():
     record_turn("claude", *r[1:])
 for prov_id, r in collected:
-    if prov_id != "claude":
+    if prov_id != "claude" and _valid_token_rec(r):
         record_turn(prov_id, *r[1:])
 
 def finalize_bucket(b):
@@ -1044,21 +1291,38 @@ for k, v in providers_out.items():
         "month": finalize_bucket(v["month"]),
     }
 
-top_projects = sorted(projects.values(), key=lambda x: x["weekUsd"], reverse=True)[:5]
-clean_projects = []
 by_project = {}
 for p in projects.values():
-    cp = {
-        "name": p["name"],
-        "todayUsd": round(p["todayUsd"], 2),
-        "todayTokens": p["todayTokens"],
-        "todayCachePct": round((p["todayCr"] / p["todayIn"]) * 100) if p["todayIn"] > 0 else 0,
-        "costUsd": round(p["weekUsd"], 2),
-        "tokens": p["weekTokens"],
+    pkey = p["name"].lower()
+    prev = by_project.get(pkey)
+    if prev is None:
+        by_project[pkey] = {
+            "name": p["name"],
+            "todayUsd": p["todayUsd"],
+            "todayTokens": p["todayTokens"],
+            "todayIn": p["todayIn"],
+            "todayCr": p["todayCr"],
+            "weekUsd": p["weekUsd"],
+            "weekTokens": p["weekTokens"],
+        }
+    else:
+        prev["todayUsd"] += p["todayUsd"]
+        prev["todayTokens"] += p["todayTokens"]
+        prev["todayIn"] += p["todayIn"]
+        prev["todayCr"] += p["todayCr"]
+        prev["weekUsd"] += p["weekUsd"]
+        prev["weekTokens"] += p["weekTokens"]
+
+for pkey, agg in list(by_project.items()):
+    by_project[pkey] = {
+        "name": agg["name"],
+        "todayUsd": round(agg["todayUsd"], 2),
+        "todayTokens": agg["todayTokens"],
+        "todayCachePct": round((agg["todayCr"] / agg["todayIn"]) * 100) if agg["todayIn"] > 0 else 0,
+        "costUsd": round(agg["weekUsd"], 2),
+        "tokens": agg["weekTokens"],
     }
-    by_project[p["name"].lower()] = cp
-for p in top_projects:
-    clean_projects.append(by_project[p["name"].lower()])
+clean_projects = sorted(by_project.values(), key=lambda x: x["costUsd"], reverse=True)[:5]
 
 top_models = sorted(models_week.values(), key=lambda x: x["costUsd"], reverse=True)[:4]
 for tm in top_models:
@@ -1085,6 +1349,7 @@ print(json.dumps({
     "topModels": top_models,
     "daily": daily_out,
     "partial": scan_partial[0],
+    "partialReasons": sorted(partial_reasons),
 }))
 `;
 
@@ -1107,5 +1372,30 @@ export async function fetchLocalTokens({ exec, machine, prices = null }) {
     daily: Array.isArray(payload.daily) ? payload.daily : [],
     // true while a large backlog is still being read over several runs
     partial: payload.partial === true,
+    partialReasons: Array.isArray(payload.partialReasons) ? payload.partialReasons : [],
   };
+}
+
+/** Removes just the monitor's progress files on the machine the user selected. */
+export async function clearLogProgress({ exec, machine }) {
+  const result = await runPython(exec, machine, `${LOG_CACHE_IO_PY}
+with cache_handle(cache_directory(), create=True) as parent:
+    _lock.flock(parent, _lock.LOCK_EX)
+    tmp, fd = cache_temp(parent)
+    try:
+        with _sos.fdopen(fd, "wb") as f:
+            f.write(_secrets.token_hex(16).encode("ascii"))
+        _sos.replace(tmp, ".generation", src_dir_fd=parent, dst_dir_fd=parent)
+        tmp = None
+    finally:
+        if tmp is not None:
+            _sos.unlink(tmp, dir_fd=parent)
+    for name in ("local-tokens-v1.json", "agent-spend-v1.json", "local-llm-v1.json",
+                 "local-tokens-v1.json.rev", "agent-spend-v1.json.rev", "local-llm-v1.json.rev"):
+        try:
+            _sos.unlink(name, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+`, [], 5000);
+  if (result.code !== 0) throw helperExitError(result, "Log cache cleanup");
 }

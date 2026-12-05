@@ -145,11 +145,13 @@ export function machineName(machine) {
  * hidden: machine names become "Remote N", and IP addresses, emails and home
  * folder names are masked.
  */
-export function redactText(text) {
+export function redactText(text, force = false) {
   let s = String(text ?? "");
-  if (showEmails || !s) return s;
+  if ((!force && showEmails) || !s) return s;
   for (const m of [...knownMachines].sort((a, b) => b.length - a.length)) {
-    if (m) s = s.split(m).join(machineName(m));
+    if (!m) continue;
+    const escaped = m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    s = s.replace(new RegExp(escaped, "gi"), `Remote ${knownMachines.indexOf(m) + 1}`);
   }
   return s
     .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "<email>")
@@ -158,7 +160,8 @@ export function redactText(text) {
     .replace(/(?<![:\w])(?:(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{1,4})(?![\w]|:[0-9a-f])/gi, "<ip>")
     // Private-network host names (Tailscale MagicDNS, mDNS, LAN suffixes).
     .replace(/\b[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|lan|internal|home\.arpa)\b/gi, "<host>")
-    .replace(/\/(?:Users|home|var\/home)\/[^/\s"']+|\/root(?=\/|\b)/g, "~");
+    .replace(/\/(?:Users|home|var\/home)\/[^/\s"']+|\/root(?=\/|\b)/g, "~")
+    .replace(/\b[A-Za-z]:\\(?:Users|Documents and Settings)\\[^\\\s"']+/gi, "~");
 }
 
 /** The part of an email before "@", or null when emails are hidden. */

@@ -9,9 +9,9 @@
 // checked at connect time, unless "allowPrivateNetwork": true opts in. Payloads
 // are plain text: no Discord mentions, no Slack markup, no header control chars.
 import { runPython, parseJsonPayload } from "./runtime.js";
-import { WEBHOOK_SERVICES } from "./accounts.js";
+import { PROFILE_ENV_PY, WEBHOOK_SERVICES } from "./accounts.js";
 
-const WEBHOOK_SCRIPT = `
+const WEBHOOK_SCRIPT = `${PROFILE_ENV_PY}
 import ipaddress, json, os, re, socket, stat, subprocess, sys
 import http.client, urllib.error, urllib.parse, urllib.request
 
@@ -42,6 +42,7 @@ class BlockedAddress(OSError):
     pass
 
 NAT64 = ipaddress.ip_network("64:ff9b::/96")
+NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 
 def embedded_ipv4(ip):
     # IPv4 addresses carried inside an IPv6 one (mapped, 6to4, Teredo, NAT64):
@@ -55,13 +56,16 @@ def embedded_ipv4(ip):
         out.append(ip.sixtofour)
     if ip.teredo:
         out.extend(ip.teredo)
-    if ip in NAT64:
+    if ip in NAT64 or ip in NAT64_LOCAL:
         out.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
     return out
 
+PLATFORM_ADDRESSES = {ipaddress.ip_address(s) for s in
+                      ("168.63.129.16", "100.100.100.200", "fd00:ec2::254", "fd20:ce::254")}
+
 def single_allowed(ip):
     # Link-local (incl. the 169.254.169.254 cloud metadata service) is never allowed.
-    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+    if ip in PLATFORM_ADDRESSES or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
         return False
     if ALLOW_PRIVATE:
         return True
@@ -116,39 +120,28 @@ def clean(text, limit):
     s = re.sub(r'/(?:Users|home|var/home)/[^/\\s"\\']+|/root(?=/|\\b)', "~", s)
     return re.sub(r" {2,}", " ", s).strip()[:limit]
 
-def read_ref_file(path):
-    # O_NOFOLLOW refuses a symlink and O_NONBLOCK keeps a FIFO from blocking
-    # the open; the type is checked on the opened file, so it can't be swapped.
-    fd = os.open(os.path.expanduser(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("not a regular file")
-        return os.read(fd, 4096).decode("utf-8").strip()
-    finally:
-        os.close(fd)
-
 def resolve_url(raw):
     if isinstance(raw, str):
-        return raw.strip()
+        return raw
     if isinstance(raw, dict):
         kinds = [k for k in ("file", "fromEnv", "keychain") if isinstance(raw.get(k), str) and raw[k].strip()]
-        if len(kinds) != 1:
-            return ""
-        target = raw[kinds[0]].strip()
-        if kinds[0] == "file":
-            return read_ref_file(target)
-        if kinds[0] == "fromEnv":
-            return os.environ.get(target, "").strip()
-        return subprocess.run(
-            ["security", "find-generic-password", "-w", "-s", target],
-            capture_output=True, text=True, timeout=10, check=True,
-        ).stdout.strip()
+        if len(kinds) == 1:
+            target = raw[kinds[0]].strip()
+            return resolve_reference(kinds[0], target, dict(os.environ), os.path.expanduser("~"), 4096)
+        raise ValueError()
     return ""
 
 req_data = json.loads(sys.argv[1])
 try:
-    with open(req_data["configPath"], encoding="utf-8") as fh:
-        hook = json.load(fh).get("webhook")
+    path = req_data["configPath"]
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise ValueError()
+        data = fh.read(1048577)
+    if len(data) > 1048576:
+        raise ValueError()
+    hook = json.loads(data).get("webhook")
 except Exception:
     out({"ok": False, "error": "Could not read the webhook settings."})
 if not isinstance(hook, dict):
@@ -156,7 +149,10 @@ if not isinstance(hook, dict):
 try:
     url = resolve_url(hook.get("url"))
 except Exception:
-    out({"ok": False, "error": "Webhook reference unavailable."})
+    print("Webhook reference unavailable.", file=sys.stderr)
+    sys.exit(78)
+if not url or any(c.isspace() or unicodedata.category(c) in ("Cc", "Cf") for c in url):
+    out({"ok": False, "error": "Webhook URL is not valid."})
 ALLOW_PRIVATE = hook.get("allowPrivateNetwork") is True
 
 try:
@@ -164,7 +160,7 @@ try:
     port = u.port
 except ValueError:
     out({"ok": False, "error": "Webhook URL is not valid."})
-if u.scheme != "https" or not u.hostname or u.username or u.password:
+if u.scheme != "https" or not u.hostname or u.username is not None or u.password is not None or u.fragment:
     out({"ok": False, "error": "Webhook URL must be HTTPS."})
 host = u.hostname.lower()
 svc = service_for(host)
@@ -257,6 +253,7 @@ export async function sendWebhookAlert({ exec, configPath, event, title, body = 
     [JSON.stringify({ configPath, event, title, body, level }), JSON.stringify(services)],
     12000,
   );
+  if (res.code === 78) return { ok: false, error: "Webhook reference unavailable." };
   if (res.code !== 0) {
     return { ok: false, error: "Webhook helper failed." };
   }

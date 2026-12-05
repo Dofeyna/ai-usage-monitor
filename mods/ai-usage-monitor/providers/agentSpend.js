@@ -65,7 +65,8 @@ def proc_cwd(pid):
 
 def proc_session_id(pid):
     try:
-        raw = open("/proc/%d/cmdline" % int(pid), "rb").read().decode("utf-8", errors="ignore")
+        with open("/proc/%d/cmdline" % int(pid), "rb") as f:
+            raw = f.read(65536).decode("utf-8", errors="ignore")
         for arg in raw.split("\\x00"):
             if UUID_RE.fullmatch(arg):
                 return arg
@@ -123,7 +124,7 @@ def h_claude_spend(d, path):
     u = msg.get("usage")
     if not isinstance(u, dict):
         return []
-    model = text(msg.get("model")) or "claude"
+    model = clean_model_name(text(msg.get("model")), "claude")
     if model.startswith("<"):
         return []
     ts = parse_ts(d.get("timestamp"))
@@ -144,6 +145,8 @@ def claude_usage(main_files, sub_files):
             for r in scan_lines(state, "claude|" + path, path, st, lambda d, ctx, p=path: h_claude_spend(d, p), {}, [b'"usage"']):
                 seen[r[0]] = (is_main, r)
     for is_main, r in seen.values():
+        if not isinstance(r, list) or len(r) != 8:
+            continue
         _k, ts, model, inp, cr, cw, out, ttl = r
         if inp + cr + cw + out > 0:
             add(b, model, inp, cr, cw, out, ts)
@@ -172,8 +175,17 @@ def codex_meta(path):
 
 def codex_candidates(since):
     out = []
-    day = datetime.date.fromtimestamp(max(since, 0) - 86400) if since else datetime.date.today()
-    while day <= datetime.date.today() + datetime.timedelta(days=1):
+    today = datetime.date.today()
+    min_day = today - datetime.timedelta(days=30)
+    if since and since > 86400:
+        try:
+            day = max(min_day, datetime.date.fromtimestamp(since - 86400))
+        except (OSError, OverflowError, ValueError):
+            day = min_day
+    else:
+        day = today
+    end = today + datetime.timedelta(days=1)
+    while day <= end and not scan_over():
         for d in codex_dirs:
             out += find_files(d, "sessions/%04d/%02d/%02d/*.jsonl" % (day.year, day.month, day.day))
         day += datetime.timedelta(days=1)
@@ -185,7 +197,7 @@ def h_codex_spend(d, ctx):
     if not isinstance(p, dict):
         return []
     if d.get("type") == "turn_context" and p.get("model"):
-        ctx["model"] = text(p.get("model")) or ctx["model"]
+        ctx["model"] = clean_model_name(text(p.get("model")), ctx["model"])
     elif p.get("type") == "token_count" and isinstance(p.get("info"), dict):
         info = p["info"]
         tot = num(obj(info.get("total_token_usage")).get("total_tokens"))
@@ -204,7 +216,10 @@ def codex_usage(path, st):
     b = bucket()
     recs = scan_lines(state, "codex|" + path, path, st, h_codex_spend, {"model": "codex", "last": -1},
                       [b"token_count", b"turn_context"])
-    for _k, ts, model, inp, cr, cw, out, raw_in, win in recs:
+    for r in recs:
+        if not isinstance(r, list) or len(r) != 9:
+            continue
+        _k, ts, model, inp, cr, cw, out, raw_in, win = r
         add(b, model, inp, cr, cw, out, ts)
         if raw_in > 0 and ts >= b["contextAt"]:
             b["contextAt"] = ts
@@ -221,11 +236,17 @@ def agy_meta(path):
     try:
         with f:
             for _ in range(2000):
+                if scan_over():
+                    break
                 line = f.readline(MAX_LINE_BYTES)
                 if not line:
                     break
+                SCAN_BYTES[0] -= len(line)
                 if b'"created_at"' in line:
-                    d = json.loads(line.decode("utf-8", "ignore"))
+                    try:
+                        d = json.loads(line.decode("utf-8", "ignore"))
+                    except ValueError:
+                        continue
                     ts = parse_ts(obj(d).get("created_at"))
                     if ts > 0:
                         return ts
@@ -242,11 +263,14 @@ def h_agy_spend(d, ctx):
     out = num(d.get("output_tokens"))
     if inp + cr + out <= 0:
         return []
-    return [[None, parse_ts(d.get("created_at")), text(d.get("model")) or "gemini", inp, cr, out]]
+    return [[None, parse_ts(d.get("created_at")), clean_model_name(text(d.get("model")), "gemini"), inp, cr, out]]
 
 def agy_usage(path, st):
     b = bucket()
-    for _k, ts, model, inp, cr, out in scan_lines(state, "agy|" + path, path, st, h_agy_spend, {}, [b'"input_tokens"']):
+    for r in scan_lines(state, "agy|" + path, path, st, h_agy_spend, {}, [b'"input_tokens"']):
+        if not isinstance(r, list) or len(r) != 6:
+            continue
+        _k, ts, model, inp, cr, out = r
         add(b, model, inp, cr, 0, out, ts)
         ctx = inp + cr
         if ctx > 0 and ts >= b["contextAt"]:
@@ -282,6 +306,8 @@ claimed = set()
 # Codex: newest process first, so an older one in the same folder doesn't take a newer session.
 codex_agents = sorted([a for a in agents if a.get("kind") == "codex"], key=lambda a: -a["started"])
 metas = {}
+earliest_codex = min((a["started"] for a in codex_agents if a["started"]), default=0.0)
+cached_codex_candidates = codex_candidates(earliest_codex) if earliest_codex else []
 for a in codex_agents:
     try:
         session_id = text(a.get("sessionId"))
@@ -294,7 +320,7 @@ for a in codex_agents:
                     break
         if not found and a["started"]:
             best = None
-            for c, st in codex_candidates(a["started"]):
+            for c, st in cached_codex_candidates:
                 if c in claimed:
                     continue
                 if c not in metas:
