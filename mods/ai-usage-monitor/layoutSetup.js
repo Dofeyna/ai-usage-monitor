@@ -1,3 +1,5 @@
+import { runPython } from "./providers/runtime.js";
+
 // In-app equivalent of `scripts/install.sh --with-bar`.
 //
 // People who add this mod from herdr.dev/mods get only `mods/ai-usage-monitor/`
@@ -70,6 +72,21 @@ function barRowSize(size) {
   return px >= BAR_ROW_MIN_PX ? size : { px: BAR_ROW_MIN_PX };
 }
 
+/** Raises the row that directly contains the bar block to BAR_ROW_MIN_PX. */
+function enforceBarRowMin(node) {
+  if (!node || typeof node !== "object" || !Array.isArray(node.children)) return false;
+  if (node.type === "row" && node.children.some((c) => c && c.id === BAR_BLOCK_ID)) {
+    const size = node.size;
+    if (!size || typeof size !== "object" || typeof size.px !== "number") return false; // flexible/weight-sized: leave it
+    const next = barRowSize(size);
+    if (next === size) return false;
+    node.size = next;
+    return true;
+  }
+  for (const child of node.children) if (enforceBarRowMin(child)) return true;
+  return false;
+}
+
 /** Docks the bar at `anchorId` ("status" or "work-bottom"), searching the whole tree. */
 function patchStatus(node, anchorId) {
   if (!node || typeof node !== "object" || !Array.isArray(node.children)) return false;
@@ -81,6 +98,7 @@ function patchStatus(node, anchorId) {
         const sub = Array.isArray(child.children) ? child.children : (child.children = []);
         const j = sub.findIndex((sc) => sc && sc.id === BAR_BLOCK_ID);
         if (j >= 0) return false; // already present: keep the user's size/state
+        child.size = barRowSize(child.size);
         sub.push(barBlock());
         return true;
       }
@@ -159,8 +177,11 @@ export function patchUsageLayout(doc, { panelHidden = false } = {}) {
   // Prefer an existing `status` node anywhere in the tree; only use work-bottom
   // when there is none, so the result never holds two nodes with id "status".
   const addedBar = present.bar ? false : patchStatus(doc, "status") || patchStatus(doc, "work-bottom");
+  // Rerun repair: the row that already holds the bar gets at least the minimum
+  // height; a larger custom size is kept.
+  const resizedBar = present.bar ? enforceBarRowMin(doc) : false;
   const addedPanel = present.panel ? false : patchWorkBody(doc, panelHidden);
-  return { doc, addedBar, addedPanel, changed: addedBar || addedPanel };
+  return { doc, addedBar, addedPanel, resizedBar, changed: addedBar || addedPanel || resizedBar };
 }
 
 /** A layout name is a single file-name component: no separators, dots-only names or control characters. */
@@ -202,19 +223,181 @@ export function planUsageLayout(existingText, sourceText, sourceName) {
   };
 }
 
+// Same descriptor-based guarantees as scripts/install.sh: the Herdr folder and
+// layouts/ are opened without following symlinks, only regular files are read,
+// and the write is a same-folder temp file + rename under a directory lock that
+// only happens if the file still holds what was read (compared by SHA-256).
+const LAYOUT_MAX_BYTES = 1048576;
+const LAYOUT_IO_PY = `
+import fcntl, hashlib, json, os, secrets, stat, sys
+
+MAX = ${LAYOUT_MAX_BYTES}
+
+def bail(code):
+    sys.exit(code)
+
+def open_layouts(app_home):
+    app_home = os.path.abspath(app_home)
+    if os.path.islink(app_home):
+        bail(2)
+    root_real = os.path.join(os.path.realpath(os.path.dirname(app_home)), os.path.basename(app_home))
+    root_fd = os.open(root_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return os.open("layouts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
+
+def read_at(parent, name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            bail(2)
+        data = f.read(MAX + 1)
+    if len(data) > MAX:
+        bail(2)
+    return data.decode("utf-8")
+
+def digest(text):
+    return None if text is None else hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+def plain(name):
+    return name.endswith(".json") and "/" not in name and not name.startswith(".")
+
+op, app_home = sys.argv[1], sys.argv[2]
+try:
+    parent = open_layouts(app_home)
+except OSError:
+    bail(2)
+try:
+    if op == "read":
+        target, source = sys.argv[3], sys.argv[4]
+        if not plain(target) or not plain(source):
+            bail(2)
+        existing = read_at(parent, target)
+        src = read_at(parent, source) if existing is None else None
+        print(json.dumps({"existing": existing, "existingDigest": digest(existing) or "-", "source": src}))
+    elif op == "write":
+        target, expected, text = sys.argv[3], sys.argv[4], sys.argv[5]
+        if not plain(target):
+            bail(2)
+        fcntl.flock(parent, fcntl.LOCK_EX)
+        if (digest(read_at(parent, target)) or "-") != expected:
+            bail(3)
+        if expected != "-":
+            mode = stat.S_IMODE(os.stat(target, dir_fd=parent, follow_symlinks=False).st_mode)
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            mode = 0o666 & ~umask
+        tmp = "." + target + "." + secrets.token_hex(12) + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fchmod(f.fileno(), mode)
+                os.fsync(f.fileno())
+            if (digest(read_at(parent, target)) or "-") != expected:
+                bail(3)
+            os.replace(tmp, target, src_dir_fd=parent, dst_dir_fd=parent)
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp, dir_fd=parent)
+                except OSError:
+                    pass
+    else:
+        bail(2)
+except (OSError, ValueError, UnicodeDecodeError):
+    bail(2)
+finally:
+    os.close(parent)
+`;
+
 /**
  * Writes `main-usage.json` atomically (only if it still matches what was read).
- * Never switches layouts: the caller switches last, because a layout switch
- * closes floating windows and restarts this copy.
+ * Reads and writes go through the same symlink-refusing, regular-file-only
+ * primitive as the shell installer. Never switches layouts: the caller switches
+ * last, because a layout switch closes floating windows and restarts this copy.
  */
-export async function writeUsageLayout({ readTextFile, writeTextFile, appHomeDir, sourceName }) {
+export async function writeUsageLayout({ exec, appHomeDir, sourceName }) {
   if (!isSafeLayoutName(sourceName)) {
     return { ok: false, error: `"${String(sourceName).slice(0, 64)}" is not a plain layout name` };
   }
-  const path = usageLayoutPath(appHomeDir);
-  const existing = await readTextFile(path);
-  const source = existing == null ? await readTextFile(`${appHomeDir}/layouts/${sourceName}.json`) : null;
+  const target = `${USAGE_LAYOUT}.json`;
+  const read = await runPython(exec, null, LAYOUT_IO_PY, ["read", appHomeDir, target, `${sourceName}.json`], 5000);
+  if (read.code !== 0) {
+    return { ok: false, error: "The layouts folder or a layout file could not be read safely (symlink, non-regular or too large)." };
+  }
+  let files;
+  try {
+    files = JSON.parse(String(read.stdout || "").trim());
+  } catch {
+    return { ok: false, error: "Could not read the layout files." };
+  }
+  const existing = typeof files?.existing === "string" ? files.existing : null;
+  const source = typeof files?.source === "string" ? files.source : null;
   const plan = planUsageLayout(existing, source, sourceName);
-  if (plan.ok && plan.changed) await writeTextFile(path, plan.text, existing);
+  if (plan.ok && plan.changed) {
+    if (plan.text.length > LAYOUT_MAX_BYTES / 4) {
+      return { ok: false, error: `${target} would be too large to write.` };
+    }
+    const expected = existing == null ? "-" : String(files.existingDigest || "");
+    if (!/^(-|[0-9a-f]{64})$/.test(expected)) return { ok: false, error: "Could not read the layout files." };
+    const write = await runPython(exec, null, LAYOUT_IO_PY, ["write", appHomeDir, target, expected, plan.text], 5000);
+    if (write.code === 3) return { ok: false, error: `${target} changed while writing; left unchanged. Try again.` };
+    if (write.code !== 0) return { ok: false, error: `${target} could not be written safely.` };
+  }
   return plan;
+}
+
+/** Validates and removes the layout relative to one pinned directory. */
+export async function removeUsageLayout(exec, appHomeDir) {
+  const result = await runPython(exec, null, `
+import fcntl, json, os, stat, sys
+
+def owns(node):
+    if not isinstance(node, dict):
+        return False
+    content = node.get("content")
+    if node.get("id") in ("ai-usage-bar", "ai-usage-panel") and isinstance(content, dict):
+        if content.get("mod") == "ai-usage-monitor":
+            return True
+    children = node.get("children")
+    return isinstance(children, list) and any(map(owns, children))
+
+app_home = os.path.abspath(sys.argv[1])
+name = sys.argv[2]
+if os.path.islink(app_home) or "/" in name or name in ("", ".", ".."):
+    sys.exit(2)
+root_real = os.path.join(os.path.realpath(os.path.dirname(app_home)), os.path.basename(app_home))
+root_fd = os.open(root_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+parent = None
+try:
+    parent = os.open("layouts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+    fcntl.flock(parent, fcntl.LOCK_EX)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as f:
+        before = os.fstat(f.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            sys.exit(2)
+        data = f.read(1048577)
+        if len(data) > 1048576 or not owns(json.loads(data)):
+            sys.exit(2)
+        after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+            sys.exit(2)
+        os.unlink(name, dir_fd=parent)
+except (OSError, ValueError, TypeError):
+    sys.exit(2)
+finally:
+    if parent is not None:
+        os.close(parent)
+    os.close(root_fd)
+`, [appHomeDir, `${USAGE_LAYOUT}.json`], 5000);
+  if (result.code !== 0) throw new Error("Could not safely remove the AI Usage Monitor layout.");
 }

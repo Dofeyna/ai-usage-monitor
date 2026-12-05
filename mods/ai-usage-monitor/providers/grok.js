@@ -1,5 +1,29 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runCli } from "./runtime.js";
+import { helperExitError, parseJsonPayload, runCli } from "./runtime.js";
+
+const PROJECT_USAGE = `
+def project(d):
+    if d.get("status") not in (None, "ok"):
+        return {"status": "error"}
+    used = d.get("usedPercent")
+    if type(used) not in (float, int) or not 0 <= used <= 100:
+        return {"status": "error"}
+    payg = d.get("payAsYouGo")
+    return {
+        "usedPercent": used,
+        "resetsAt": d.get("resetsAt") if isinstance(d.get("resetsAt"), (str, int, float)) else None,
+        "plan": d.get("plan")[:48] if isinstance(d.get("plan"), str) else "Grok",
+        "period": "plan" if d.get("period") in (None, "plan") else "other",
+        "payAsYouGo": {"mode": "enabled" if isinstance(payg, dict) and payg.get("mode") == "enabled" else "disabled"},
+    }
+`;
+
+const PROJECT_IDENTITY = `
+def project(d):
+    user = d.get("userInfo")
+    return {"userInfo": {k: user[k][:128] for k in ("firstName", "lastName", "email")
+                         if isinstance(user.get(k), str)} if isinstance(user, dict) else None}
+`;
 
 function normalizeGrok(usagePayload, whoamiPayload, machine) {
   if (usagePayload?.status && usagePayload.status !== "ok") {
@@ -7,7 +31,8 @@ function normalizeGrok(usagePayload, whoamiPayload, machine) {
   }
 
   const now = Date.now();
-  const usedPct = Number(usagePayload?.usedPercent ?? 0);
+  const usedPct = usagePayload?.usedPercent;
+  if (!Number.isFinite(usedPct) || usedPct < 0 || usedPct > 100) throw new Error("Grok returned invalid usage");
   const remainingFraction = clampFraction(1 - usedPct / 100);
   const resetMs = parseResetTime(usagePayload?.resetsAt);
   const plan = usagePayload?.plan || "Grok";
@@ -80,18 +105,22 @@ export const grokProvider = {
     if (profile?.configDir && !env.HOME) env.HOME = profile.configDir;
 
     const [usageRes, whoamiRes] = await Promise.allSettled([
-      runCli(exec, machine, "grok", ["usage", "--json"], 25000, env),
+      runCli(exec, machine, "grok", ["usage", "--json"], 25000, env, PROJECT_USAGE),
       includeIdentity
-        ? runCli(exec, machine, "grok", ["whoami", "--format", "json"], 15000, env)
+        ? runCli(exec, machine, "grok", ["whoami", "--format", "json"], 15000, env, PROJECT_IDENTITY)
         : Promise.resolve(null),
     ]);
 
     if (usageRes.status === "rejected") {
-      throw new Error(`Failed to run grok: ${usageRes.reason?.message || usageRes.reason}`);
+      throw new Error("Could not start Grok usage helper");
     }
     if (usageRes.value.code !== 0) {
-      const msg = (usageRes.value.stderr || usageRes.value.stdout || "").trim();
-      throw new Error(msg || `grok usage exited with code ${usageRes.value.code}`);
+      if (usageRes.value.stderr?.trim() === "HTTP 429") {
+        const err = new Error("Grok returned HTTP 429");
+        err.rateLimited = true;
+        throw err;
+      }
+      throw helperExitError(usageRes.value, "Grok usage");
     }
 
     const usagePayload = parseJsonPayload(usageRes.value.stdout, "grok usage");

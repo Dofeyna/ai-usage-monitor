@@ -4,15 +4,34 @@ import { parseJsonPayload, runPython, helperExitError } from "./runtime.js";
 // Queries local LM Studio server (default http://127.0.0.1:1234/api/v0/models)
 // to report loaded local models, quantization, and context lengths.
 const LMSTUDIO_FETCH_SCRIPT = `
-import json, os, sys, urllib.request
+import json, os, sys, urllib.parse, urllib.request
 
 host = (os.environ.get("LMSTUDIO_HOST") or "http://127.0.0.1:1234").strip().rstrip("/")
-if not host.startswith("http://") and not host.startswith("https://"):
+if not host.lower().startswith(("http://", "https://")):
     host = "http://" + host
+
+try:
+    u = urllib.parse.urlsplit(host)
+    port = u.port
+except ValueError:
+    print(json.dumps({"ok": False, "error": "LM Studio host URL is not valid"}))
+    sys.exit(0)
+if (u.scheme not in ("http", "https") or not u.hostname or
+        u.path or u.query or u.fragment or any(c.isspace() for c in host) or chr(92) in host):
+    print(json.dumps({"ok": False, "error": "LM Studio host URL is not valid"}))
+    sys.exit(0)
+if u.username is not None or u.password is not None or "@" in (u.netloc or ""):
+    print(json.dumps({"ok": False, "error": "LM Studio host URL must not contain credentials"}))
+    sys.exit(0)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 def get_json(path):
     req = urllib.request.Request(f"{host}{path}", headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=2.5) as resp:
+    with opener.open(req, timeout=2.5) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 models = None
@@ -24,10 +43,29 @@ except Exception:
         res = get_json("/v1/models")
         models = res.get("data") if isinstance(res, dict) else []
     except Exception:
-        print(json.dumps({"ok": False, "error": "LM Studio server not found or not running on " + host}))
+        print(json.dumps({"ok": False, "error": "LM Studio server not found or not running"}))
         sys.exit(0)
 
-print(json.dumps({"ok": True, "host": host, "models": models or []}))
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+def _str(v, n=120):
+    return v[:n] if isinstance(v, str) else None
+
+projected = []
+for m in (models if isinstance(models, list) else [])[:64]:
+    if not isinstance(m, dict):
+        continue
+    row = {
+        "id": _str(m.get("id")),
+        "quantization": _str(m.get("quantization"), 32),
+        "loaded_context_length": _num(m.get("loaded_context_length")),
+    }
+    if "state" in m:
+        row["state"] = _str(m.get("state"), 32)
+    projected.append(row)
+
+print(json.dumps({"ok": True, "models": projected}))
 `;
 
 function normalizeLmStudio(payload, machine) {
@@ -106,7 +144,7 @@ export const lmstudioProvider = {
   launchCmd: ["lms", "status"],
   async fetch({ exec, machine, profile }) {
     const env = { ...(profile?.env || {}) };
-    if (profile?.configDir && !env.LMSTUDIO_HOST && /^https?:\/\//i.test(profile.configDir)) {
+    if (profile?.configDir && !env.LMSTUDIO_HOST) {
       env.LMSTUDIO_HOST = profile.configDir;
     }
 

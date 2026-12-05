@@ -10,10 +10,11 @@ import { spendKind, AGENT_SPEND_SCRIPT } from "./providers/agentSpend.js";
 import { LOCAL_TOKENS_SCRIPT, SCAN_PY } from "./providers/localTokens.js";
 import { LOCAL_LLM_SCRIPT } from "./providers/localLlmSavings.js";
 import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
-import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
-import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv, applyAccountsMutation, hasUrlUserinfo } from "./providers/accounts.js";
+import { autoMatchCloudBenchmark, summarizeLocalLlmSavings } from "./providers/localLlmSavings.js";
+import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, resolveProviderEntries, profileCredentialError, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv, applyAccountsMutation, hasUrlUserinfo, machineStorageKey } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, buildWeeklyWrapped, csvCell, makeNamer } from "./providers/exportReport.js";
 import { describeWebhookTarget } from "./providers/webhook.js";
+import { normalizeZai } from "./providers/zai.js";
 import { helperExitError, claudeErrorText } from "./providers/claude.js";
 import { runPython, runCli, CREDENTIAL_FILE_MAX_BYTES, SAFE_HTTP_PY } from "./providers/runtime.js";
 import { machineName, setKnownMachines, redactText, stripIdentity, stripHealthIdentity, accountIdentity } from "./format.js";
@@ -65,7 +66,7 @@ const SUITES = {
     const hostEnv = cleanProfileEnv({ OLLAMA_HOST: "http://user:pw@10.0.0.5:11434", LMSTUDIO_HOST: "http://10.0.0.6:1234" });
     assert(hasUrlUserinfo("http://u:p@h") && !hasUrlUserinfo("http://h:1") && !hostEnv.env.OLLAMA_HOST && hostEnv.env.LMSTUDIO_HOST && hostEnv.refused.includes("OLLAMA_HOST"), "host settings with a password are refused");
     const hostDir = parseAccountsConfig(JSON.stringify({ accounts: [{ provider: "ollama", configDir: "http://u:pw@box:11434" }] }))[0];
-    assert(hostDir.configDir === "http://box:11434", "a host URL profile folder drops user:password");
+    assert(hostDir.configDir === null && hostDir.invalidEndpoint, "a host URL profile folder drops user:password");
     setShowEmails(false);
     assert(redactText("ssh devbox.tail1.ts.net and printer.local in /root/x") === "ssh <host> and <host> in ~/x", "private host names and /root masked");
     assert(afterDelete.length === 1 && afterDelete[0].configDir === "/b" && afterDelete[0].note === "n2", "deleting one duplicate leaves the other and its fields");
@@ -100,11 +101,11 @@ const SUITES = {
     const ref = { OPENROUTER_API_KEY: { file: "~/work.key" } };
     runPython(rec, null, "print(1)", [], 1000, ref);
     const py = calls[0].args[2];
-    assert(calls[0].cmd === "python3" && /O_NOFOLLOW/.test(py) && /O_NONBLOCK/.test(py) && /S_ISREG/.test(py) && py.includes(`os.read(fd, ${CREDENTIAL_FILE_MAX_BYTES})`), "python ref: no symlinks, no FIFO blocking, regular files only, bounded read");
+    assert(calls[0].cmd === "python3" && /O_NOFOLLOW/.test(py) && /O_NONBLOCK/.test(py) && /S_ISREG/.test(py) && py.includes("fh.read(limit + 1)") && CREDENTIAL_FILE_MAX_BYTES === 65536, "python ref: no symlinks, no FIFO blocking, regular files only, bounded read");
     assert(calls[0].args.includes("@@ai-usage-ref:file:~/work.key") && !py.includes("work.key"), "python ref: target passed as an argument, not in the script");
     runCli(rec, null, "codex", ["--version"], 1000, ref);
-    const sh = calls[1].args[1];
-    assert(calls[1].cmd === "/bin/sh" && sh.includes('[ -f "$P" ] && [ ! -L "$P" ]') && sh.includes(`head -c ${CREDENTIAL_FILE_MAX_BYTES} --`) && !/cat -- "\$P"/.test(sh), "shell ref: regular non-symlink files only, bounded read");
+    assert(calls[1].cmd === "/bin/sh" && calls[1].args[1].includes('exec "$py" -I') &&
+      calls[1].args.some((arg) => arg.includes("os.O_NOFOLLOW") && arg.includes("fh.read(limit + 1)")), "CLI resolves references with the same descriptor-based helper");
     runPython(rec, "devbox", "print(1)", ["a"], 1000, null);
     assert(calls[2].cmd === "python3" && calls[2].args[0] === "-I" && calls[2].args[1] === "-c" && calls[2].args[3] === "a", "python without env runs the script directly (isolated)");
   },
@@ -114,10 +115,10 @@ const SUITES = {
     runPython(rec, null, "print(1)", []);
     runPython(rec, null, "print(1)", [], 1000, { OPENROUTER_API_KEY: { file: "~/k" } });
     assert(calls.every((c) => c.args[0] === "-I" && c.args[1] === "-c"), "audit2: every python helper runs isolated (-I)");
-    assert(/ord\(c\) < 32/.test(calls[1].args[2]), "audit2: python ref refuses control characters");
+    assert(calls[1].args[2].includes("unicodedata.category(c)"), "audit2: python ref refuses control characters");
     runCli(rec, null, "codex", [], 1000, { OPENROUTER_API_KEY: { file: "~/k" }, CLAUDE_CONFIG_DIR: "~/cfg" });
-    const sh = calls[2].args[1];
-    assert(sh.includes('\${V#"~/"}') && sh.includes('\${P#"~/"}') && !sh.includes("${V#~/}") && sh.includes("reject_ctrl"), "audit2: shell strips a quoted ~/ prefix and refuses control characters");
+    assert(calls[2].args.some((arg) => arg.includes("original_env = dict(os.environ)") &&
+      arg.includes('value.startswith("~/")')), "CLI expands tilde and resolves references against the original environment");
     assert(SAFE_HTTP_PY.includes("def safe_error") && !SAFE_HTTP_PY.includes("str(e)"), "audit2: credentialed helpers report fixed error text");
     assert(LOCAL_LLM_SCRIPT.includes('(m.group(1) + "000000")[:6]') && LOCAL_TOKENS_SCRIPT.includes('(m.group(1) + "000000")[:6]'), "audit2: timestamps normalised to 6 fractional digits for Python 3.9");
     assert(LOCAL_LLM_SCRIPT.includes("MODEL_ID_RE") && !LOCAL_LLM_SCRIPT.includes('[^"]{2,120}'), "audit2: LM Studio model names must look like model ids");
@@ -273,7 +274,7 @@ const SUITES = {
     // The Python itself is exercised outside Herdr; these guard the templates.
     const scripts = [LOCAL_TOKENS_SCRIPT, AGENT_SPEND_SCRIPT, LOCAL_LLM_SCRIPT];
     assert(scripts.every((s) => s.includes(SCAN_PY)), "every log reader includes the shared scan helpers");
-    assert(SCAN_PY.includes("followlinks=False") && SCAN_PY.includes("O_NOFOLLOW") && SCAN_PY.includes("S_ISREG"), "logs: regular files under the intended roots only");
+    assert(SCAN_PY.includes("_sos.path.realpath(root) != root") && SCAN_PY.includes("O_NOFOLLOW") && SCAN_PY.includes("S_ISREG"), "logs: regular files under the intended roots only");
     assert(scripts.every((s) => !/glob\.glob|json\.load\(open|int\([^)]*\bor 0\)/.test(s)), "logs: no unbounded glob, open or int() cast of a record field");
     assert(SCAN_PY.includes("MAX_LINE_BYTES") && SCAN_PY.includes("SCAN_SECONDS") && SCAN_PY.includes("_head_hash"), "logs: bounded work and rotation detection");
     assert(LOCAL_LLM_SCRIPT.includes(String.raw`r'"prompt_tokens"\s*:\s*(\d+)'`) && LOCAL_LLM_SCRIPT.includes(String.raw`\b(qwen|llama`), "logs: regex escapes survive the JS template");
@@ -324,7 +325,7 @@ SUITES.privacy = (assert) => {
   assert(formatAccountTag(acct) === "Max 5x", "emails hidden: tag is the plan only");
   assert(formatAccountSummary(acct) === "Max 5x", "emails hidden: summary is the plan only");
   assert(formatEntryTitle(entry, { account: acct }, false) === "Default", "emails hidden: title falls back to Default");
-  assert(formatEntryTitle({ ...entry, label: "Work" }, { account: acct }, false) === "Work", "profile label still shown");
+  assert(formatEntryTitle({ ...entry, isDefault: false, label: "Work" }, { account: acct }, false) === "Profile", "profile label hidden by default");
   setShowEmails(true);
   assert(formatAccountTag(acct) === "Max 5x · jane.doe", "emails on: tag shows the handle");
   assert(formatEntryTitle(entry, { account: acct }, false) === "jane.doe", "emails on: title shows the handle");
@@ -379,7 +380,8 @@ SUITES.credentials = (assert) => {
 
   const provider = { id: "openrouter", launchCmd: ["openrouter-cli"] };
   const argv = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: { file: "~/.openrouter/work_key" } } });
-  assert(argv && argv[2].includes("head -c 65536 -- \"$REAL_HOME/\"'.openrouter/work_key'") && argv[2].includes("[ ! -L \"$REAL_HOME/\"'.openrouter/work_key' ]") && !argv[2].includes("cat --") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
+  assert(argv?.[2].includes('exec "$py" -I') && argv.some((arg) => arg.includes("os.O_NOFOLLOW")) &&
+    argv.includes("@@ai-usage-ref:file:~/.openrouter/work_key"), "launch resolves references on the target machine");
   const argv2 = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: "sk-plain-secret" } });
   assert(!JSON.stringify(argv2).includes("sk-plain-secret"), "launch never exports a plain-text secret");
   const opc = cleanProfileEnv({ OPENCODE_API_KEY: { fromEnv: "OPC_WORK_KEY" }, OPENCODE_CONFIG_DIR: "~/.opencode-work" });
@@ -524,6 +526,201 @@ SUITES.switching = (assert) => {
   s = findSwitchSuggestion(reset, 0.2, { "local::copilot::default": "5000" });
   assert(s && s.low.provider.id === "copilot", "a dismissal lapses once that quota's reset changes");
   assert(switchAlternatives(items, items[0]).length === 2, "card switch still finds alternatives after dismissal");
+};
+
+SUITES.audit3 = (assert) => {
+  // Host URL userinfo hardening: leading whitespace, spaces in password, and scheme-less user@host.
+  for (const bad of [
+    " http://u:p@10.0.0.5:11434",
+    "\thttp://u:p@10.0.0.5:11434",
+    "http://u:my pw@10.0.0.5:11434",
+    "u:p@10.0.0.5:11434",
+  ]) {
+    const r = cleanProfileEnv({ OLLAMA_HOST: bad, LMSTUDIO_HOST: bad });
+    assert(!r.env && r.refused.includes("OLLAMA_HOST") && r.refused.includes("LMSTUDIO_HOST"), `audit3: refused host userinfo ${JSON.stringify(bad)}`);
+  }
+  const okPath = cleanProfileEnv({ CLAUDE_CONFIG_DIR: "~/alice@corp/.claude", OLLAMA_HOST: "10.0.0.5:11434" });
+  assert(okPath.env?.CLAUDE_CONFIG_DIR === "~/alice@corp/.claude" && okPath.env?.OLLAMA_HOST === "10.0.0.5:11434", "audit3: normal paths with @ and plain host:port allowed");
+  const stripped = parseAccountsConfig(JSON.stringify({ accounts: [{ provider: "ollama", configDir: "http://u:my pw@box:11434" }] }))[0];
+  assert(stripped.configDir === null && stripped.invalidEndpoint, "credential-bearing server profile is blocked");
+  for (const endpoint of ["https://box/path", "https://box?key=synthetic", "box:65536", "https://box/#fragment"]) {
+    const row = parseAccountsConfig(JSON.stringify([{ provider: "ollama", configDir: endpoint }]))[0];
+    assert(row.configDir === null && profileCredentialError(row), "only a local server origin is persisted");
+  }
+  const invalid = parseAccountsConfig(JSON.stringify([{ provider: "deepseek", env: { OPENROUTER_API_KEY: { fromEnv: "MOCK_KEY" } } }]))[0];
+  assert(!invalid.env && profileCredentialError(invalid) === "Credential reference unavailable: OPENROUTER_API_KEY",
+    "a foreign credential slot blocks the profile");
+  const savedInvalid = parseAccountsConfig(serializeAccountsConfig([invalid]))[0];
+  assert(profileCredentialError(savedInvalid), "an unrelated save does not unblock an invalid credential");
+
+  // Every HTTP provider helper projects its response before stdout and guards inputs.
+  const scripts = {};
+  for (const p of PROVIDERS) {
+    const rec = (cmd, args) => {
+      if (cmd === "python3") scripts[p.id] = args[args.indexOf("-c") + 1];
+      return new Promise(() => {});
+    };
+    p.fetch({ exec: rec, machine: null, profile: { id: "default" } });
+  }
+  for (const id of ["opencode", "deepseek", "kimi", "zai", "minimax", "vercel-gateway"]) {
+    assert(typeof scripts[id] === "string" && /def project/.test(scripts[id]), `audit3: ${id} projects upstream JSON before stdout`);
+  }
+  for (const id of ["ollama", "lmstudio"]) {
+    assert(typeof scripts[id] === "string" && scripts[id].includes("must not contain credentials"), `audit3: ${id} refuses credentials in host URL`);
+  }
+  assert(typeof scripts["openai-api"] === "string" && /except ValueError:\s*\n\s*budget = 0\.0/.test(scripts["openai-api"]), "audit3: openai-api guards non-numeric OPENAI_MONTHLY_BUDGET");
+  assert(SAFE_HTTP_PY.includes("def read_small_file") && SAFE_HTTP_PY.includes("S_ISREG"), "audit3: SAFE_HTTP_PY provides bounded regular-file key reads");
+  for (const id of ["openrouter", "deepseek", "kimi", "zai", "minimax", "vercel-gateway", "openai-api", "opencode"]) {
+    assert(scripts[id].includes("read_small_file(") && !scripts[id].includes('with open(p, "r"'), `audit3: ${id} uses bounded read_small_file for config-dir key files`);
+  }
+  assert(SCAN_PY.includes("while not scan_over():") && SCAN_PY.includes("if skipping or (len(line) == MAX_LINE_BYTES"), "audit3: SCAN_PY oversized-line drain respects scan_over()");
+};
+
+SUITES.repeatAudit = (assert) => {
+  const accounts = parseAccountsConfig(JSON.stringify([
+    { provider: "deepseek", id: "default", machine: "*" },
+    { provider: "deepseek", id: "default", env: { DEEPSEEK_API_KEY: { fromEnv: "LOCAL_FIXTURE" } } },
+    { provider: "deepseek", id: "custom", label: "Secret Label", machine: "fixture.internal" },
+  ]), { includeDisabled: true });
+  const [exact] = resolveProviderEntries("deepseek", [null], accounts);
+  assert(exact.env.DEEPSEEK_API_KEY.fromEnv === "LOCAL_FIXTURE", "exact profile takes precedence over earlier wildcard");
+  accounts[1].enabled = false;
+  assert(resolveProviderEntries("deepseek", [null], accounts).length === 0, "disabled exact default suppresses wildcard and ambient fallback");
+  const [defaultRemote, custom] = resolveProviderEntries("deepseek", ["fixture.internal"], accounts);
+  assert(defaultRemote.isDefault && custom.id === "custom" && !custom.key.includes("fixture") &&
+    !custom.key.endsWith("::custom"), "remote and profile cache identifiers are opaque");
+  const invalid = parseAccountsConfig(JSON.stringify([{ id: "default", provider: "deepseek", env: "fixture-invalid" }]))[0];
+  const persisted = parseAccountsConfig(serializeAccountsConfig([invalid]))[0];
+  assert(profileCredentialError(persisted) === "Profile environment is invalid.", "malformed environment remains blocked after a save");
+
+  const sensitive = "fixture-person@example.invalid";
+  const report = buildJsonReport({ liveItems: [{
+    provider: { id: "grok", name: "Grok" }, entry: { isDefault: true },
+    snap: { account: { plan: sensitive }, groups: [{ name: sensitive, buckets: [{ name: sensitive }] }] },
+  }], redact: true });
+  assert(!report.includes(sensitive) && report.includes("<email>"), "masked reports redact provider plan and quota labels");
+  const llm = summarizeLocalLlmSavings([{ models: [], partial: true, partialReasons: ["oversized JSON log"] }]);
+  assert(llm?.partial && llm.week.tokens === 0 && llm.partialReasons[0] === "oversized JSON log",
+    "partial local LLM scans remain visible when there are no valid models");
+};
+
+SUITES.audit4 = (assert) => {
+  // Timeout code 124 maps to a timeout message recognized by describeProviderError.
+  const tErr = helperExitError({ code: 124, stderr: "timed out" }, "Claude");
+  assert(/timed out/i.test(tErr.message) && describeProviderError(tErr.message) === "Provider did not respond in time.",
+    "audit4: helperExitError(124) surfaces timeout diagnostic");
+
+  // Case-insensitive machine redaction.
+  setShowEmails(false);
+  setKnownMachines(["DevBox"]);
+  assert(redactText("ssh devbox failed on DEVBOX") === "ssh Remote 1 failed on Remote 1",
+    "audit4: machine redaction is case-insensitive");
+
+  // Export redacts local Ollama/LM Studio model bucket names and tolerates null numeric fields.
+  const rep = JSON.parse(buildJsonReport({
+    liveItems: [{
+      provider: { id: "ollama", name: "Ollama" },
+      entry: { isDefault: true, machine: null },
+      snap: {
+        lowestRemaining: 0.8,
+        summary: "1 run",
+        groups: [{ name: "Local Ollama Models", buckets: [{ id: "loaded-0", name: "private-org/secret-model:7b", window: "4 GB", remainingFraction: 0.8 }] }],
+      },
+    }],
+    localLlmSavings: { baseline: "auto", today: {}, week: { tokens: 10 }, month: {}, models: [{ model: "m", runtime: "ollama", today: {}, week: {}, month: {} }] },
+    redact: true,
+  }));
+  assert(!JSON.stringify(rep).includes("secret-model") && rep.providers[0].buckets[0].name === "model-1",
+    "audit4: redacted JSON report anonymizes local server model names and tolerates missing numeric fields");
+
+  // Log parser hardening: scan_lines short-circuits on scan_over(), scan_incomplete separates eviction,
+  // localLlmSavings folds state.old on incomplete scans, and model paths are cleaned.
+  assert(SCAN_PY.includes("scan_incomplete = [False]") && SCAN_PY.includes("if scan_over():\n        if ent is not None"),
+    "audit4: SCAN_PY separates incomplete scans from skipped lines and short-circuits scan_lines on scan_over()");
+  assert(LOCAL_LLM_SCRIPT.includes("if scan_incomplete[0]:") && LOCAL_LLM_SCRIPT.includes("state.old.items()"),
+    "audit4: LOCAL_LLM_SCRIPT merges state.old entries on incomplete/paged scans");
+  assert(LOCAL_TOKENS_SCRIPT.includes("def clean_model_name(") && AGENT_SPEND_SCRIPT.includes("clean_model_name("),
+    "audit4: localTokens and agentSpend strip paths from model names");
+  assert(SAFE_HTTP_PY.includes("O_NOFOLLOW"), "audit4: read_small_file refuses final symlinks");
+
+  // Provider configDir isolation: ambient env keys skipped when *_CONFIG_DIR is set without explicit ref.
+  const isolatedProviders = [
+    ["opencode", "OPENCODE_CONFIG_DIR", "OPENCODE_API_KEY"],
+    ["cursor", "CURSOR_CONFIG_DIR", "CURSOR_ACCESS_TOKEN"],
+    ["copilot", "COPILOT_CONFIG_DIR", "GITHUB_TOKEN"],
+    ["deepseek", "DEEPSEEK_CONFIG_DIR", "DEEPSEEK_API_KEY"],
+    ["kimi", "KIMI_CONFIG_DIR", "KIMI_API_KEY"],
+    ["minimax", "MINIMAX_CONFIG_DIR", "MINIMAX_API_KEY"],
+    ["openai-api", "OPENAI_API_CONFIG_DIR", "OPENAI_ADMIN_KEY"],
+    ["openrouter", "OPENROUTER_CONFIG_DIR", "OPENROUTER_API_KEY"],
+    ["vercel-gateway", "VERCEL_GATEWAY_CONFIG_DIR", "AI_GATEWAY_API_KEY"],
+    ["zai", "ZAI_CONFIG_DIR", "ZAI_API_KEY"],
+  ];
+  for (const [id, dirKey, tokKey] of isolatedProviders) {
+    const p = PROVIDERS.find((x) => x.id === id);
+    let capturedDirOnly = null;
+    let capturedWithRef = null;
+    p.fetch({
+      exec: (cmd, args) => {
+        if (cmd === "python3") capturedDirOnly = args;
+        return new Promise(() => {});
+      },
+      machine: null,
+      profile: { id: "work", configDir: "~/.custom-dir" },
+    });
+    p.fetch({
+      exec: (cmd, args) => {
+        if (cmd === "python3") capturedWithRef = args;
+        return new Promise(() => {});
+      },
+      machine: null,
+      profile: { id: "work", configDir: "~/.custom-dir", env: { [tokKey]: { fromEnv: "WORK_KEY" } } },
+    });
+    const script = capturedDirOnly?.find((a) => typeof a === "string" && a.includes("ALLOWED_HOSTS")) || "";
+    assert(
+      script.includes("explicit_token") &&
+      capturedDirOnly?.[capturedDirOnly.length - 1] === "0" &&
+      capturedWithRef?.[capturedWithRef.length - 1] === "1",
+      `audit4: ${id} isolates ${dirKey} from ambient env vars unless explicit token ref is set`,
+    );
+    if (id === "opencode") {
+      assert(script.includes("if not custom_dir:\n    auth_candidates.append("),
+        "audit4: opencode does not read ~/.config/opencode/auth.json when OPENCODE_CONFIG_DIR is set");
+    }
+  }
+};
+
+SUITES.audit5 = (assert) => {
+  // M2: a Z.ai window without a usable counter is skipped, never read as 100%.
+  let threw = false;
+  try { normalizeZai({ limits: [{ type: "TOKENS_LIMIT" }] }, null); } catch { threw = true; }
+  assert(threw, "audit5: a Z.ai window with no counter is not reported as available");
+  const z = normalizeZai({ limits: [{ type: "TOKENS_LIMIT" }, { type: "TIME_LIMIT", percentage: 40 }] }, null);
+  assert(z.groups[0].buckets.length === 1 && Math.abs(z.lowestRemaining - 0.6) < 1e-9, "audit5: only windows with counters count");
+  const z2 = normalizeZai({ limits: [{ type: "TOKENS_LIMIT", usage: 100, currentValue: 25 }] }, null);
+  assert(Math.abs(z2.lowestRemaining - 0.75) < 1e-9, "audit5: used/limit counters give the remaining fraction");
+  threw = false;
+  try { normalizeZai({ limits: [{ type: "TOKENS_LIMIT", percentage: NaN, usage: 0, remaining: 5 }] }, null); } catch { threw = true; }
+  assert(threw, "audit5: NaN percentage and zero limit are rejected");
+
+  // L2: rerunning setup raises an undersized row that already holds the bar.
+  const findId = (n, id) => { if (!n || typeof n !== "object") return null; if (n.id === id) return n; for (const c of n.children || []) { const h = findId(c, id); if (h) return h; } return null; };
+  const small = JSON.stringify({ id: "root", type: "column", children: [
+    { id: "work-body", type: "row", children: [{ id: "sheet", type: "row", children: [{ id: "main", type: "block" }, { id: "ai-usage-panel", type: "block" }] }] },
+    { id: "status", type: "row", size: { px: 8 }, children: [{ id: "status-main", type: "block" }, { id: "ai-usage-bar", type: "block", size: { px: 328 } }] },
+  ] });
+  const fixed = L.planUsageLayout(small, null, "main");
+  assert(fixed.ok && fixed.changed && findId(JSON.parse(fixed.text), "status").size.px === 28, "audit5: an 8px bar row is raised to 28px on rerun");
+  assert(L.planUsageLayout(fixed.text, null, "main").changed === false, "audit5: the repair is idempotent");
+  const tall = small.replace('"px":8', '"px":40');
+  assert(L.planUsageLayout(tall, null, "main").changed === false, "audit5: a taller custom bar row is kept");
+
+  // M4: per-machine telemetry keys never hold the literal host.
+  const k = machineStorageKey("devbox.tail1.ts.net");
+  assert(machineStorageKey(null) === "local" && /^host-[0-9a-f]{16}$/.test(k) && !k.includes("devbox") && k === machineStorageKey("devbox.tail1.ts.net"),
+    "audit5: machine storage keys are opaque and stable");
+  setShowEmails(false);
+  assert(redactText("C:\\Users\\someone\\proj failed") === "~\\proj failed", "audit5: Windows home paths are masked");
 };
 
 export default class UnitTests extends View {

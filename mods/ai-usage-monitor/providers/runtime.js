@@ -1,9 +1,5 @@
-import { CHECK_CREDENTIAL_SH, cleanProfileEnv, envRef, ENV_REF_PREFIX } from "./accounts.js";
-
-// Shared local/remote command execution helpers for Herdr mods.
-
-/** Largest credential reference file that is read; the rest is ignored. */
-export const CREDENTIAL_FILE_MAX_BYTES = 65536;
+import { cleanProfileEnv, encodeProfileEnv, PROFILE_ENV_PY, PROFILE_EXEC_PY } from "./accounts.js";
+export { CREDENTIAL_FILE_MAX_BYTES } from "./accounts.js";
 
 /**
  * Runs python3, then /usr/bin/python3 when python3 can't be found: either the
@@ -31,8 +27,24 @@ async function execPython(exec, rawArgs, opts) {
  * never retried against a second origin.
  */
 export const SAFE_HTTP_PY = `
-import json as _json, os as _os, sys as _sys
+import json as _json, os as _os, stat as _stat, sys as _sys
 import urllib.error as _ue, urllib.parse as _up, urllib.request as _ur
+
+def read_small_file(path, limit=65536):
+    # Regular files only: never follows a final symlink, never blocks on a FIFO or device, and refuses huge files.
+    try:
+        fd = _os.open(path, _os.O_RDONLY | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not _stat.S_ISREG(_os.fstat(fd).st_mode):
+            return None
+        data = _os.read(fd, limit + 1)
+        return None if len(data) > limit else data.decode("utf-8", "ignore")
+    except OSError:
+        return None
+    finally:
+        _os.close(fd)
 
 class _NoRedirect(_ur.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -46,6 +58,17 @@ def safe_urlopen(req, timeout=12):
     if u.scheme != "https" or host not in ALLOWED_HOSTS or u.port not in (None, 443):
         raise ValueError("refused request to " + u.scheme + "://" + host + ": not an approved HTTPS endpoint")
     return _opener.open(req, timeout=timeout)
+
+def http_failure(name, error):
+    result = {"ok": False, "status": error.code, "error": safe_error(name, error)}
+    if error.code == 429:
+        import email.utils, time
+        try:
+            value = error.headers.get("Retry-After", "").strip()
+            result["retryAfterSec"] = int(value) if value.isascii() and value.isdigit() else max(0, email.utils.parsedate_to_datetime(value).timestamp() - time.time())
+        except (AttributeError, ValueError, TypeError, OverflowError):
+            pass
+    return result
 
 def safe_error(name, e):
     # Fixed text only: exception messages can quote request headers (a bad key
@@ -91,127 +114,80 @@ export function parseJsonPayload(stdout, label = "command") {
   }
 }
 
-function cleanEnvPairs(env) {
-  return Object.entries(cleanProfileEnv(env).env || {}).map(([key, value]) => {
-    const ref = envRef(value);
-    return [key, ref ? `${ENV_REF_PREFIX}${ref.kind}:${ref.target}` : value];
-  });
-}
-
-/**
- * Runs a CLI binary on the local or remote Herdr machine, with a login-shell
- * fallback checking ~/.local/bin and Homebrew paths when remote PATH is minimal.
- * Optional `env` applies per-profile environment variables safely (expanding
- * leading `~/` against the real `$HOME` before applying overrides).
- */
-export async function runCli(exec, machine, binary, args, timeout = 30000, env = null) {
-  const opts = { timeout };
-  if (machine) opts.on = machine;
-  const envPairs = cleanEnvPairs(env);
-
-  if (envPairs.length === 0) {
+/** Resolves the CLI in its login shell before applying profile overrides. */
+export async function runCli(exec, machine, binary, args, timeout = 30000, env = null, project = null) {
+  const opts = { timeout, ...(machine ? { on: machine } : {}) };
+  const encoded = encodeProfileEnv(cleanProfileEnv(env).env);
+  if (!encoded.length && !project) {
     try {
-      const direct = await exec(binary, args, opts);
-      if (direct.code === 0) return direct;
-      if (direct.code !== 127) return direct;
+      const result = await exec(binary, args, opts);
+      if (result.code !== 127) return result;
     } catch {
-      // Fall through to shell lookup below.
+      // Try the login shell's search path.
     }
   }
-
-  // Resolve binary BEFORE applying any HOME override so ~/.local/bin stays discoverable.
-  const shellCmd =
-    CHECK_CREDENTIAL_SH +
-    // reject_ctrl (from CHECK_CREDENTIAL_SH) refuses a secret with control characters.
-    `REAL_HOME="$HOME"; ` +
-    `BIN="$1"; shift; ` +
-    `RESOLVED=""; ` +
-    `if command -v "$BIN" >/dev/null 2>&1; then RESOLVED="$(command -v "$BIN")"; ` +
-    `elif [ -x "$REAL_HOME/.local/bin/$BIN" ]; then RESOLVED="$REAL_HOME/.local/bin/$BIN"; ` +
-    `elif [ -x "/opt/homebrew/bin/$BIN" ]; then RESOLVED="/opt/homebrew/bin/$BIN"; ` +
-    `elif [ -x "/usr/local/bin/$BIN" ]; then RESOLVED="/usr/local/bin/$BIN"; ` +
-    `else echo "$BIN: command not found" >&2; exit 127; fi; ` +
-    `ENV_COUNT="$1"; shift; ` +
-    `i=0; while [ "$i" -lt "$ENV_COUNT" ]; do ` +
-    `  K="$1"; V="$2"; shift 2; ` +
-    `  case "$V" in "~") V="$REAL_HOME" ;; "~/"*) V="$REAL_HOME/\${V#"~/"}" ;; ` +
-    // Only a regular file that is not a symlink is read, and at most 64 KiB of
-    // it: a FIFO or device fails the -f test instead of blocking the shell.
-    `    "${ENV_REF_PREFIX}file:"*) P="\${V#${ENV_REF_PREFIX}file:}"; case "$P" in "~/"*) P="$REAL_HOME/\${P#"~/"}" ;; esac; V=""; if [ -f "$P" ] && [ ! -L "$P" ]; then V="$(head -c ${CREDENTIAL_FILE_MAX_BYTES} -- "$P" 2>/dev/null)" || V=""; fi; require_credential "$K" "$V"; reject_ctrl "$K" "$V" ;; ` +
-    `    "${ENV_REF_PREFIX}fromEnv:"*) V="$(printenv -- "\${V#${ENV_REF_PREFIX}fromEnv:}" 2>/dev/null)" || V=""; require_credential "$K" "$V"; reject_ctrl "$K" "$V" ;; ` +
-    `    "${ENV_REF_PREFIX}keychain:"*) V="$(security find-generic-password -w -s "\${V#${ENV_REF_PREFIX}keychain:}" 2>/dev/null)" || V=""; require_credential "$K" "$V"; reject_ctrl "$K" "$V" ;; ` +
-    `  esac; ` +
-    `  export "$K=$V"; ` +
-    `  i=$((i + 1)); ` +
-    `done; ` +
-    `exec "$RESOLVED" "$@"`;
-
-  const envArgs = [];
-  for (const [k, v] of envPairs) {
-    envArgs.push(k, v);
-  }
-
-  return exec(
-    "/bin/sh",
-    ["-lc", shellCmd, "--", binary, String(envPairs.length), ...envArgs, ...args],
-    opts,
-  );
+  const shell = 'bin="$1"; shift; resolved=$(command -v "$bin") || ' +
+    'for dir in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin; do ' +
+    'if [ -x "$dir/$bin" ]; then resolved="$dir/$bin"; break; fi; done; ' +
+    'case "$resolved" in /*) ;; *) exit 127 ;; esac; ' +
+    'if [ "$1" = direct ]; then shift; shift; exec "$resolved" "$@"; fi; ' +
+    'count="$1"; script="$2"; shift 2; py=$(command -v python3) || py=/usr/bin/python3; ' +
+    'exec "$py" -I -c "$script" "$count" "$@" "$resolved"';
+  const count = encoded.length || project ? String(encoded.length / 2) : "direct";
+  const script = project ? PROFILE_ENV_PY + `
+import json, re
+argv = profile_args()
+binary = argv.pop()
+try:
+    result = subprocess.run([binary] + argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=${Math.max(1, (timeout - 1000) / 1000)})
+except (OSError, subprocess.TimeoutExpired):
+    sys.exit(1)
+if result.returncode:
+    if re.search(rb"\\b429\\b|too many requests", result.stderr + result.stdout, re.I):
+        print("HTTP 429", file=sys.stderr)
+    sys.exit(1)
+if len(result.stdout) > 8 * 1024 * 1024:
+    sys.exit(1)
+${project}
+try:
+    text = result.stdout.decode("utf-8").strip()
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    if isinstance(payload, dict):
+        status = payload.get("status")
+        reason = payload.get("error")
+        if status in (429, "429") or (isinstance(reason, str) and re.search(r"\\b429\\b|too many requests|rate.limit", reason, re.I)):
+            print("HTTP 429", file=sys.stderr)
+            sys.exit(1)
+    print(json.dumps(project(payload), allow_nan=False))
+except (ValueError, AttributeError, TypeError):
+    sys.exit(1)
+` : PROFILE_EXEC_PY;
+  return exec("/bin/sh", ["-lc", shell, "--", binary, count, script, ...encoded, ...args], opts);
 }
 
-/**
- * Runs an inline Python 3 script on the target machine, with optional per-profile env overrides.
- */
 export async function runPython(exec, machine, script, args = [], timeout = 25000, env = null) {
-  const opts = { timeout };
-  if (machine) opts.on = machine;
-  const envPairs = cleanEnvPairs(env);
+  const opts = { timeout, ...(machine ? { on: machine } : {}) };
+  const encoded = encodeProfileEnv(cleanProfileEnv(env).env);
+  if (!encoded.length) return execPython(exec, ["-c", script, ...args], opts);
+  const wrapper = PROFILE_ENV_PY + `
+sys.argv = profile_args()
+source = sys.argv[0]
+sys.argv[0] = "-c"
+exec(compile(source, "<provider>", "exec"), {"__name__": "__main__"})
+`;
+  return execPython(exec, ["-c", wrapper, String(encoded.length / 2), ...encoded, script, ...args], opts);
+}
 
-  if (envPairs.length === 0) return execPython(exec, ["-c", script, ...args], opts);
-
-  // Pass env overrides via positional args into a tiny Python bootstrap so no shell quoting is needed.
-  const wrapper =
-    `import os, sys\n` +
-    `real_home = os.path.expanduser("~")\n` +
-    `n = int(sys.argv[1])\n` +
-    `for i in range(n):\n` +
-    `    k = sys.argv[2 + 2 * i]\n` +
-    `    v = sys.argv[3 + 2 * i]\n` +
-    `    if v == "~": v = real_home\n` +
-    `    elif v.startswith("~/"): v = os.path.join(real_home, v[2:])\n` +
-    `    elif v.startswith("${ENV_REF_PREFIX}"):\n` +
-    `        kind, _, target = v[len("${ENV_REF_PREFIX}"):].partition(":")\n` +
-    `        try:\n` +
-    `            if kind == "file":\n` +
-    // O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps a FIFO from blocking the
-    // open, and only a regular file is read, up to a fixed size.
-    `                import stat\n` +
-    `                fd = os.open(os.path.expanduser(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))\n` +
-    `                try:\n` +
-    `                    if not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError("not a regular file")\n` +
-    `                    v = os.read(fd, ${CREDENTIAL_FILE_MAX_BYTES}).decode("utf-8").strip()\n` +
-    `                finally:\n` +
-    `                    os.close(fd)\n` +
-    `            elif kind == "fromEnv": v = os.environ.get(target, "")\n` +
-    `            elif kind == "keychain":\n` +
-    `                import subprocess\n` +
-    `                v = subprocess.run(["security", "find-generic-password", "-w", "-s", target], capture_output=True, text=True, timeout=10, check=True).stdout.strip()\n` +
-    `            else: v = ""\n` +
-    `        except Exception: v = ""\n` +
-    `        v = v.strip()\n` +
-    `        if not v or any(ord(c) < 32 or ord(c) == 127 for c in v):\n` +
-    `            print("Credential reference unavailable: " + k, file=sys.stderr)\n` +
-    `            sys.exit(78)\n` +
-    `    os.environ[k] = v\n` +
-    `sys.argv = [sys.argv[0]] + sys.argv[2 + 2 * n:]\n` +
-    `exec(compile(sys.argv.pop(1), "<provider>", "exec"), {"__name__": "__main__"})\n`;
-
-  const envArgs = [];
-  for (const [k, v] of envPairs) {
-    envArgs.push(k, v);
+export function providerPayloadError(payload, fallback) {
+  const error = new Error(payload.error || fallback);
+  if (payload.status === 429) {
+    error.rateLimited = true;
+    error.retryAfterSec = payload.retryAfterSec;
   }
-  const pyArgs = ["-c", wrapper, String(envPairs.length), ...envArgs, script, ...args];
-
-  return execPython(exec, pyArgs, opts);
+  return error;
 }
 
 /** A helper exit as fixed text: never its stderr or stdout. */
@@ -221,6 +197,7 @@ export function helperExitError(res, name) {
     .map((l) => l.trim())
     .find((l) => /^Credential reference unavailable: [A-Za-z_][A-Za-z0-9_]*$/.test(l));
   if (res?.code === 78 && line) return new Error(line);
+  if (res?.code === 124) return new Error(`${name} helper timed out`);
   if (res?.code === 127) return new Error(`${name} helper: python3 not found`);
   return new Error(`${name} helper exited with code ${res?.code}`);
 }

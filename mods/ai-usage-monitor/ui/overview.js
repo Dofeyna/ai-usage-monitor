@@ -2,7 +2,7 @@
 // local token/model/project ROI, monthly plan ROI meter, JSON/CSV export, and host health.
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { formatEntryTitle } from "../providers/accounts.js";
+import { formatEntryTitle, machineStorageKey } from "../providers/accounts.js";
 import {
   clampFraction,
   formatPercent,
@@ -18,6 +18,7 @@ import {
   healthColor,
   machineName,
   redactText,
+  identitiesShown,
 } from "../format.js";
 import {
   compactBucketLine,
@@ -326,7 +327,7 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
               .text_color(t.foreground)
               .font_medium()
               .truncate()
-              .child(`This repo (${activeRepoMatch.name}) today`),
+              .child(identitiesShown() ? `This repo (${activeRepoMatch.name}) today` : "This repo today"),
           )
           .child(
             div()
@@ -360,7 +361,7 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
                 .border_color(t.border)
                 .text_size(10)
                 .text_color(t.muted)
-                .child(`${m.model} $${m.costUsd.toFixed(2)}`),
+                .child(`${redactText(m.model)} $${m.costUsd.toFixed(2)}`),
             ),
           ),
       ),
@@ -385,7 +386,8 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
                 .border_color(t.border)
                 .text_size(10)
                 .text_color(t.muted)
-                .child(`${proj.name} $${proj.costUsd.toFixed(2)}`),
+                // Folder names are identifying: hidden identities show a numbered alias.
+                .child(`${identitiesShown() ? proj.name : `Project ${i + 1}`} $${proj.costUsd.toFixed(2)}`),
             ),
           ),
       ),
@@ -425,16 +427,21 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
       : "";
 
   const healthRows = machinesList
-    .map((m, i) => ({ id: m || "local", host: machineName(m), line: formatHealthLine(healthMap[m || "local"]) }))
+    .map((m, i) => ({ id: machineStorageKey(m), host: machineName(m), line: formatHealthLine(healthMap[machineStorageKey(m)]) }))
     .filter((x) => Boolean(x.line));
   const localTokens = view.aggregateLocalTokens(machinesList);
   const localLlmSavings = view.aggregateLocalLlmSavings(machinesList);
+  const partialReasons = [...new Set([...(localTokens?.partialReasons || []), ...(localLlmSavings?.partialReasons || [])])];
   const activeRepoName = view.activeSpaceProjectName();
   const activeRepoMatch =
     localTokens && activeRepoName ? localTokens.byProject?.[activeRepoName.toLowerCase()] || null : null;
+  const logsConsentCard = view.renderLocalLogsConsent(t);
 
   return v_flex()
     .gap(11)
+    .when(Boolean(localTokens?.partial || localLlmSavings?.partial), (el) =>
+      el.child(div().text_size(11).text_color(t.dim).child(partialReasons.length ? `Incomplete log totals (${partialReasons.join(", ")})` : "Log totals are incomplete.")),
+    )
     .when(prefs.alertIncidents && activeIncidents.length > 0, (el) =>
       el.child(renderIncidentAlertBanner(t, activeIncidents)),
     )
@@ -531,7 +538,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
                   `ov-switch-${entry.key}`,
                   switchTo.provider,
                   switchTo.entry,
-                  `Switch to ${switchTo.entry.label || switchTo.provider.shortName}`,
+                  `Switch to ${view.readPrefs().showEmails && switchTo.entry.label || switchTo.provider.shortName}`,
                 )
               : null;
             const incBadge = renderIncidentBadge(t, incidents[provider.id]);
@@ -638,7 +645,7 @@ export function renderOverviewView(view, t, machinesList, snapshots) {
           }),
         ),
     )
-    .when(Boolean(view.renderLocalLogsConsent(t)), (el) => el.child(view.renderLocalLogsConsent(t)))
+    .when(Boolean(logsConsentCard), (el) => el.child(logsConsentCard))
     .when(Boolean(localTokens && localTokens.week.tokens > 0), (el) =>
       el.child(renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs)),
     )

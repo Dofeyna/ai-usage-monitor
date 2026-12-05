@@ -4,12 +4,13 @@
 // from mods/ai-usage-monitor/ so quotas can be piped into Starship, tmux,
 // Waybar, SketchyBar, Raycast, or shell scripts with zero tokens burned.
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { PROVIDERS } from "../mods/ai-usage-monitor/providers/index.js";
-import { loadAccountsConfig, resolveProviderEntries, describeProviderError } from "../mods/ai-usage-monitor/providers/accounts.js";
+import { loadAccountsConfig, resolveProviderEntries, describeProviderError, privateSnapshot, profileCredentialError } from "../mods/ai-usage-monitor/providers/accounts.js";
 import { fetchLocalTokens } from "../mods/ai-usage-monitor/providers/localTokens.js";
 import { fetchProviderIncidents } from "../mods/ai-usage-monitor/providers/statusPage.js";
 import { buildWeeklyWrapped } from "../mods/ai-usage-monitor/providers/exportReport.js";
@@ -42,7 +43,7 @@ Exit status:
   0   at least one provider reported (failures are listed on stderr / in JSON "errors")
   1   every selected provider failed, or an unexpected error
   2   invalid arguments
-  78  ai-usage-accounts.json is unreadable or invalid, or a profile's credential reference is unavailable
+  78  accounts configuration is invalid or a profile credential reference is unavailable
 `);
 }
 
@@ -62,6 +63,7 @@ function splitIds(value) {
 function parseArgs(argv) {
   const opts = {
     mode: "table",
+    modeExplicit: false,
     providers: null,
     all: false,
     localTokens: false,
@@ -69,6 +71,13 @@ function parseArgs(argv) {
     showIdentities: false,
     configDir: path.join(os.homedir(), ".config", "herdr-app"),
     help: false,
+  };
+  const setMode = (next) => {
+    if (opts.modeExplicit && opts.mode !== next) {
+      throw new UsageError(`Cannot combine --${opts.mode} with --${next}`);
+    }
+    opts.mode = next;
+    opts.modeExplicit = true;
   };
   // An option's value is the next argument, unless that is missing or is
   // itself an option (so `--config-dir --json` is an error, not a folder).
@@ -80,10 +89,10 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") opts.help = true;
-    else if (a === "--json") opts.mode = "json";
-    else if (a === "--line") opts.mode = "line";
+    else if (a === "--json") setMode("json");
+    else if (a === "--line") setMode("line");
     else if (a === "--wrapped") {
-      opts.mode = "wrapped";
+      setMode("wrapped");
       opts.localTokens = true;
     } else if (a === "--all") opts.all = true;
     else if (a === "--local-tokens") opts.localTokens = true;
@@ -103,7 +112,8 @@ function parseArgs(argv) {
       throw new UsageError(`Unknown provider: ${unknown.join(", ")}. Known: ${[...known].join(", ")}`);
     }
   }
-  if (!opts.configDir.trim()) throw new UsageError("--config-dir needs a value");
+  opts.configDir = opts.configDir.trim();
+  if (!opts.configDir) throw new UsageError("--config-dir needs a value");
   // "--config-dir=~/x" reaches us unexpanded (the shell only expands a leading ~ word).
   if (opts.configDir === "~") opts.configDir = os.homedir();
   else if (opts.configDir.startsWith("~/")) opts.configDir = path.join(os.homedir(), opts.configDir.slice(2));
@@ -113,16 +123,22 @@ function parseArgs(argv) {
 /** Adapter matching Herdr's exec(cmd, args, opts) -> Promise<{ code, stdout, stderr }>. */
 function nodeExec(cmd, args = [], opts = {}) {
   const timeout = typeof opts.timeout === "number" ? opts.timeout : 25000;
+  const homeDir = os.homedir();
+  const cwd = opts.cwd || (existsSync(homeDir) ? homeDir : process.cwd());
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout, maxBuffer: 10 * 1024 * 1024, cwd: opts.cwd || os.homedir() }, (err, stdout, stderr) => {
+    execFile(cmd, args, { timeout, maxBuffer: 10 * 1024 * 1024, cwd }, (err, stdout, stderr) => {
       if (!err) {
         resolve({ code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
         return;
       }
       // Keep "not found" (127) and "timed out" (124) apart from a command
       // that ran and failed, like a shell does; runPython relies on 127.
-      if (err.code === "ENOENT") {
+      if (err.code === "ENOENT" || err.code === "EACCES") {
         resolve({ code: 127, stdout: String(stdout ?? ""), stderr: `${cmd}: command not found` });
+        return;
+      }
+      if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        resolve({ code: 1, stdout: String(stdout ?? ""), stderr: `${cmd}: output exceeded buffer limit` });
         return;
       }
       if (err.killed && err.signal) {
@@ -145,10 +161,11 @@ async function nodeReadTextFile(filePath) {
   }
 }
 
-const isCredentialError = (message) => /^Credential reference unavailable: /.test(message || "");
+const isConfigError = (message) => /^(Credential reference unavailable: |Profile environment is invalid\.|Local model server endpoint is invalid\.)/.test(message || "");
 
-function profileName(entry) {
-  return entry.isDefault ? "default" : entry.label || entry.id;
+function profileName(entry, showIdentities) {
+  const safeAlias = entry.alias ? entry.alias.toLowerCase().replace(/\s+/g, "-") : "profile";
+  return entry.isDefault ? "default" : showIdentities ? entry.label || entry.id : safeAlias;
 }
 
 async function main() {
@@ -157,7 +174,7 @@ async function main() {
     opts = parseArgs(process.argv.slice(2));
   } catch (err) {
     if (!(err instanceof UsageError)) throw err;
-    console.error(`${err.message}\nRun with --help for usage.`);
+    console.error(`${tty(err.message)}\nRun with --help for usage.`);
     return EXIT_USAGE;
   }
   if (opts.help) {
@@ -177,16 +194,22 @@ async function main() {
   const customPrices = Object.keys(cfg.customPrices || {}).length ? cfg.customPrices : null;
 
   if (opts.mode === "wrapped") {
-    const localTokens = await fetchLocalTokens({ exec: nodeExec, machine: null, prices: customPrices });
-    console.log(
-      buildWeeklyWrapped({
-        localTokens,
-        localLlmSavings: null,
-        monthlyBudgetUsd: 0,
-        now: Date.now(),
-        redact: !opts.showIdentities,
-      }),
-    );
+    let localTokens;
+    try {
+      localTokens = await fetchLocalTokens({ exec: nodeExec, machine: null, prices: customPrices });
+    } catch (err) {
+      process.exitCode = EXIT_FAILED;
+      console.error(tty(`Local tokens: ${describeProviderError(err?.message || String(err))}`));
+      return EXIT_FAILED;
+    }
+    const wrapped = buildWeeklyWrapped({
+      localTokens,
+      localLlmSavings: null,
+      monthlyBudgetUsd: 0,
+      now: Date.now(),
+      redact: !opts.showIdentities,
+    });
+    console.log(wrapped.split("\n").map(tty).join("\n"));
     return 0;
   }
 
@@ -197,20 +220,26 @@ async function main() {
   } else if (opts.all) {
     selectedProviders = PROVIDERS;
   } else {
-    const configuredIds = new Set((cfg.accounts || []).map((a) => a.provider));
+    const configuredIds = new Set(
+      (cfg.accounts || [])
+        .filter((a) => a.machine === null || a.machine === "*")
+        .map((a) => a.provider),
+    );
     selectedProviders = PROVIDERS.filter((p) => !p.optional || configuredIds.has(p.id));
   }
 
   const jobs = [];
   for (const provider of selectedProviders) {
-    const entries = resolveProviderEntries(provider.id, [null], cfg.accounts || []);
+    const entries = resolveProviderEntries(provider.id, [null], cfg.allAccounts || []);
     for (const entry of entries) {
       jobs.push(
         (async () => {
           try {
             // Fetchers read configDir, env (credential references, regions)
             // and labels from `profile`, exactly as the mod passes them.
-            const snap = await provider.fetch({
+            const configError = profileCredentialError(entry);
+            if (configError) throw new Error(configError);
+            let snap = await provider.fetch({
               exec: nodeExec,
               home: () => homeDir,
               readTextFile: nodeReadTextFile,
@@ -218,8 +247,8 @@ async function main() {
               profile: entry,
               includeIdentity: showIdentities,
             });
-            if (snap?.account && !showIdentities) {
-              snap.account = stripIdentity(snap.account);
+            if (snap && !showIdentities) {
+              snap = privateSnapshot({ ...snap, account: stripIdentity(snap.account) });
             }
             return { ok: true, provider, entry, snap };
           } catch (err) {
@@ -254,8 +283,10 @@ async function main() {
   const tokens = localTokensError ? null : localTokens;
 
   let status = 0;
-  if (failed.some((r) => isCredentialError(r.error))) status = EXIT_CONFIG;
-  else if (results.length > 0 && live.length === 0) status = EXIT_FAILED;
+  if (failed.some((r) => isConfigError(r.error))) status = EXIT_CONFIG;
+  else if (live.length === 0 || localTokensError) status = EXIT_FAILED;
+  // Set exitCode before writing stdout/stderr so an EPIPE preserves the exit status.
+  process.exitCode = status;
 
   if (opts.mode === "json") {
     const doc = {
@@ -264,9 +295,11 @@ async function main() {
         provider: provider.id,
         code: provider.code,
         name: provider.name,
-        profile: profileName(entry),
+        profile: profileName(entry, showIdentities),
         plan: snap.account?.plan || null,
-        ...(showIdentities && snap.account ? { account: { email: snap.account.email || null, name: snap.account.name || null } } : {}),
+        ...(showIdentities && snap.account
+          ? { account: { email: snap.account.email || null, name: snap.account.name || snap.account.label || null } }
+          : {}),
         summary: snap.summary,
         lowestRemainingPct: Math.round(clampFraction(snap.lowestRemaining) * 100),
         nextResetIso: snap.nextResetMs ? new Date(snap.nextResetMs).toISOString() : null,
@@ -281,12 +314,14 @@ async function main() {
         ),
       })),
       errors: [
-        ...failed.map(({ provider, entry, error }) => ({ provider: provider.id, profile: profileName(entry), error })),
+        ...failed.map(({ provider, entry, error }) => ({ provider: provider.id, profile: profileName(entry, showIdentities), error })),
         ...(localTokensError ? [{ provider: "local-tokens", profile: null, error: localTokensError }] : []),
       ],
       ...(tokens
         ? {
             localTokens: {
+              partial: tokens.partial,
+              partialReasons: tokens.partialReasons,
               today: tokens.today,
               week: tokens.week,
               month: tokens.month,
@@ -300,14 +335,14 @@ async function main() {
   }
 
   for (const { provider, entry, error } of failed) {
-    const prof = entry.isDefault ? "" : ` (${entry.label || entry.id})`;
+    const prof = entry.isDefault ? "" : ` (${profileName(entry, showIdentities)})`;
     console.error(tty(`${provider.shortName}${prof}: ${error}`));
   }
   if (localTokensError) console.error(tty(`Local tokens: ${localTokensError}`));
 
   if (opts.mode === "line") {
     const parts = live.map(({ provider, entry, snap }) => {
-      const label = entry.isDefault ? provider.code : `${provider.code}:${entry.label || entry.id}`;
+      const label = entry.isDefault ? provider.code : `${provider.code}:${profileName(entry, showIdentities)}`;
       const reset = snap.nextResetMs && snap.nextResetMs > now && clampFraction(snap.lowestRemaining) <= 0.2
         ? `(${formatDuration(snap.nextResetMs - now)})`
         : "";
@@ -324,10 +359,12 @@ async function main() {
     console.log("No active AI providers detected.");
   } else {
     for (const { provider, entry, snap } of live) {
-      const prof = entry.isDefault ? "" : ` (${entry.label || entry.id})`;
+      const prof = entry.isDefault ? "" : ` (${profileName(entry, showIdentities)})`;
       const reset = snap.nextResetMs && snap.nextResetMs > now ? `  resets in ${formatDuration(snap.nextResetMs - now)}` : "";
       const plan = snap.account?.plan ? `  [${snap.account.plan}]` : "";
-      const who = showIdentities && (snap.account?.email || snap.account?.name) ? `  ${snap.account.email || snap.account.name}` : "";
+      const who = showIdentities && (snap.account?.email || snap.account?.name || snap.account?.label)
+        ? `  ${snap.account.email || snap.account.name || snap.account.label}`
+        : "";
       console.log(tty(`${provider.shortName.padEnd(14)}${prof}  ${String(snap.summary).padStart(5)}${reset}${plan}${who}`));
     }
   }
@@ -340,18 +377,20 @@ async function main() {
   return status;
 }
 
-// Piped into `head` and the like: a closed stdout ends the run quietly.
-process.stdout.on("error", (err) => {
-  if (err?.code === "EPIPE") process.exit(process.exitCode ?? 0);
-  throw err;
-});
+// Piped into `head` and the like: a closed stdout/stderr ends the run quietly.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (err) => {
+    if (err?.code === "EPIPE") process.exit(process.exitCode ?? 0);
+    throw err;
+  });
+}
 
 main().then(
   (code) => {
     process.exitCode = code;
   },
   (err) => {
-    console.error(err?.message || String(err));
+    console.error(tty(err?.message || String(err)));
     process.exitCode = EXIT_FAILED;
   },
 );

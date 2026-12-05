@@ -20,17 +20,26 @@ export const PRICE_RETRY_MS = 3 * 3600 * 1000;
 const PRICE_LIST_SCRIPT = `${SAFE_HTTP_PY}
 ALLOWED_HOSTS = {"models.dev"}
 
-import gzip, json, sys, urllib.error, urllib.request
+import gzip, io, json, re, sys, urllib.error, urllib.request
 
+MAX_PRICE_BYTES = 40 * 1024 * 1024
 req_in = json.loads(sys.argv[1])
 headers = {"Accept": "application/json", "Accept-Encoding": "gzip", "User-Agent": "ai-usage-monitor"}
-if req_in.get("etag"):
-    headers["If-None-Match"] = req_in["etag"]
+etag_in = req_in.get("etag")
+if isinstance(etag_in, str):
+    etag_clean = re.sub(r"[\\x00-\\x1f\\x7f]+", "", etag_in).strip()[:256]
+    if etag_clean:
+        headers["If-None-Match"] = etag_clean
 try:
     with safe_urlopen(urllib.request.Request(req_in["url"], headers=headers), timeout=20) as resp:
-        body = resp.read(40 * 1024 * 1024)
+        body = resp.read(MAX_PRICE_BYTES + 1)
+        if len(body) > MAX_PRICE_BYTES:
+            raise SystemExit("price list response too large")
         if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
-            body = gzip.decompress(body)
+            with gzip.GzipFile(fileobj=io.BytesIO(body)) as gz:
+                body = gz.read(MAX_PRICE_BYTES + 1)
+            if len(body) > MAX_PRICE_BYTES:
+                raise SystemExit("price list decompressed payload too large")
         etag = resp.headers.get("ETag") or ""
 except urllib.error.HTTPError as e:
     if e.code == 304:
@@ -64,10 +73,13 @@ for prov in ("anthropic", "openai", "google"):
         if not base:
             continue
         row = base + [0, None]
-        for tier in cost.get("tiers") or []:
-            t = (tier or {}).get("tier") or {}
+        tiers = cost.get("tiers")
+        for tier in (tiers if isinstance(tiers, list) else []):
+            if not isinstance(tier, dict):
+                continue
+            t = tier.get("tier") if isinstance(tier.get("tier"), dict) else {}
             size, tr = t.get("size"), rates(tier)
-            if t.get("type") == "context" and isinstance(size, int) and size > 0 and tr:
+            if t.get("type") == "context" and isinstance(size, int) and not isinstance(size, bool) and size > 0 and tr:
                 row[4], row[5] = size, tr
                 break
         prices[str(mid).lower()] = row

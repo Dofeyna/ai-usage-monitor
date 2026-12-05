@@ -5,7 +5,7 @@ import { helperExitError } from "./runtime.js";
 // Queries Codex's official JSON-RPC app-server (`account/rateLimits/read`) over stdio
 // so Codex handles token refresh and backend auth itself without burning any tokens.
 const CODEX_FETCH_SCRIPT = `
-import base64, json, os, select, shutil, subprocess, sys, time
+import base64, json, os, select, shutil, stat, subprocess, sys, time
 
 def find_codex():
     found = shutil.which("codex")
@@ -24,11 +24,17 @@ def find_codex():
 include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
 
 def read_account_info():
-    codex_home = os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex")
+    codex_home = os.path.expanduser(os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"))
     auth_path = os.path.join(codex_home, "auth.json")
     try:
-        with open(auth_path, "r", encoding="utf-8") as f:
-            d = json.load(f)
+        fd = os.open(auth_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError()
+            raw = f.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ValueError()
+        d = json.loads(raw.decode("utf-8", "ignore"))
         idt = (d.get("tokens") or {}).get("id_token") or ""
         parts = idt.split(".")
         if len(parts) >= 2:
@@ -56,7 +62,7 @@ p = subprocess.Popen(
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     stderr=subprocess.DEVNULL,
-    text=True,
+    bufsize=0,
 )
 
 result = None
@@ -67,26 +73,35 @@ try:
         {"jsonrpc": "2.0", "method": "initialized", "params": {}},
         {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
     ]
-    for r in reqs:
-        p.stdin.write(json.dumps(r) + "\\n")
-    p.stdin.flush()
+    try:
+        for r in reqs:
+            p.stdin.write((json.dumps(r) + "\\n").encode("utf-8"))
+        p.stdin.flush()
+    except OSError:
+        error = "Codex app-server closed unexpectedly"
 
-    deadline = time.time() + 18.0
-    while time.time() < deadline:
-        ready, _, _ = select.select([p.stdout], [], [], 0.25)
-        if not ready:
-            if p.poll() is not None:
+    deadline = time.monotonic() + 18.0
+    pending = bytearray()
+    while time.monotonic() < deadline:
+        newline = pending.find(b"\\n")
+        if newline < 0:
+            ready, _, _ = select.select([p.stdout], [], [], min(0.25, max(0, deadline - time.monotonic())))
+            if not ready:
+                continue
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            pending.extend(chunk)
+            if len(pending) > 1024 * 1024:
                 break
             continue
-        line = p.stdout.readline()
-        if not line:
-            break
-        line = line.strip()
-        if not line:
-            continue
+        line = bytes(pending[:newline])
+        del pending[:newline + 1]
         try:
             msg = json.loads(line)
-        except Exception:
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(msg, dict):
             continue
         if msg.get("id") == 2:
             if "result" in msg:
@@ -108,6 +123,7 @@ finally:
     except Exception:
         try:
             p.kill()
+            p.wait(timeout=1)
         except Exception:
             pass
 

@@ -1,6 +1,7 @@
+import { cleanProfileEnv } from "./accounts.js";
 import { clampFraction, formatPercent } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
-import { helperExitError } from "./runtime.js";
+import { helperExitError, providerPayloadError } from "./runtime.js";
 
 // Queries OpenRouter's read-only /api/v1/credits and /api/v1/auth/key endpoints.
 // Discovers OPENROUTER_API_KEY from env or ~/.openrouter/api_key (or profile configDir).
@@ -10,20 +11,17 @@ ALLOWED_HOSTS = {"openrouter.ai"}
 import json, os, sys, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
-cfg_dir = os.environ.get("OPENROUTER_CONFIG_DIR") or os.path.join(home, ".openrouter")
+custom_cfg_dir = (os.environ.get("OPENROUTER_CONFIG_DIR") or "").strip()
+cfg_dir = os.path.expanduser(custom_cfg_dir) if custom_cfg_dir else os.path.join(home, ".openrouter")
+explicit_token = len(sys.argv) > 2 and sys.argv[2] == "1"
 
-api_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
-if not api_key:
+api_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip() if (explicit_token or not custom_cfg_dir) else ""
+if not api_key and not explicit_token:
     for fname in ("api_key", "key", "token"):
-        p = os.path.join(cfg_dir, fname)
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                v = f.read().strip()
-                if v:
-                    api_key = v
-                    break
-        except Exception:
-            pass
+        v = (read_small_file(os.path.join(cfg_dir, fname)) or "").strip()
+        if v:
+            api_key = v
+            break
 
 if not api_key:
     print(json.dumps({"ok": False, "error": "OPENROUTER_API_KEY not found (set env or ~/.openrouter/api_key)."}))
@@ -56,11 +54,17 @@ err = None
 try:
     credits_data = get_json("https://openrouter.ai/api/v1/credits").get("data")
 except Exception as e:
+    if isinstance(e, urllib.error.HTTPError) and e.code == 429:
+        print(json.dumps(http_failure("OpenRouter API", e)))
+        sys.exit(0)
     err = describe(e)
 
 try:
     key_data = get_json("https://openrouter.ai/api/v1/auth/key").get("data")
 except Exception as e:
+    if isinstance(e, urllib.error.HTTPError) and e.code == 429:
+        print(json.dumps(http_failure("OpenRouter API", e)))
+        sys.exit(0)
     if not credits_data:
         err = describe(e)
 
@@ -200,11 +204,13 @@ export const openrouterProvider = {
       env.OPENROUTER_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, OPENROUTER_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
+    const cleanedEnv = cleanProfileEnv(env, { provider: "openrouter" }).env || {};
+    const explicitToken = Object.hasOwn(cleanedEnv, "OPENROUTER_API_KEY");
+    const res = await runPython(exec, machine, OPENROUTER_FETCH_SCRIPT, [includeIdentity ? "1" : "0", explicitToken ? "1" : "0"], 20000, env);
     if (res.code !== 0) throw helperExitError(res, "OpenRouter");
     const payload = parseJsonPayload(res.stdout, "openrouter credits");
     if (!payload.ok) {
-      throw new Error(payload.error || "OpenRouter API key not found");
+      throw providerPayloadError(payload, "OpenRouter API key not found");
     }
     const snap = normalizeOpenRouter(payload, machine);
     snap.profileId = profile?.id || "default";

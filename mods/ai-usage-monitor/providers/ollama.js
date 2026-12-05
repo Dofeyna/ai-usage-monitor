@@ -4,15 +4,34 @@ import { parseJsonPayload, runPython, helperExitError } from "./runtime.js";
 // Queries local Ollama daemon (/api/ps and /api/tags) on the target machine
 // to report loaded local models, VRAM footprint, and remaining memory headroom.
 const OLLAMA_FETCH_SCRIPT = `
-import json, os, subprocess, sys, urllib.request
+import json, os, subprocess, sys, urllib.parse, urllib.request
 
 host = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
-if not host.startswith("http://") and not host.startswith("https://"):
+if not host.lower().startswith(("http://", "https://")):
     host = "http://" + host
+
+try:
+    u = urllib.parse.urlsplit(host)
+    port = u.port
+except ValueError:
+    print(json.dumps({"ok": False, "error": "Ollama host URL is not valid"}))
+    sys.exit(0)
+if (u.scheme not in ("http", "https") or not u.hostname or
+        u.path or u.query or u.fragment or any(c.isspace() for c in host) or chr(92) in host):
+    print(json.dumps({"ok": False, "error": "Ollama host URL is not valid"}))
+    sys.exit(0)
+if u.username is not None or u.password is not None or "@" in (u.netloc or ""):
+    print(json.dumps({"ok": False, "error": "Ollama host URL must not contain credentials"}))
+    sys.exit(0)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 def get_json(path):
     req = urllib.request.Request(f"{host}{path}", headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=2.5) as resp:
+    with opener.open(req, timeout=2.5) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 def total_mem_bytes():
@@ -30,7 +49,7 @@ def total_mem_bytes():
 try:
     ps = get_json("/api/ps")
 except Exception:
-    print(json.dumps({"ok": False, "error": "Ollama server not found or not running on " + host}))
+    print(json.dumps({"ok": False, "error": "Ollama server not found or not running"}))
     sys.exit(0)
 
 tags = None
@@ -39,11 +58,23 @@ try:
 except Exception:
     tags = {"models": []}
 
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+def _str(v, n=120):
+    return v[:n] if isinstance(v, str) else None
+
+running = [
+    {"name": _str(m.get("name")), "model": _str(m.get("model")), "size": _num(m.get("size")), "size_vram": _num(m.get("size_vram"))}
+    for m in (ps.get("models") if isinstance(ps, dict) and isinstance(ps.get("models"), list) else [])[:32]
+    if isinstance(m, dict)
+]
+installed = len(tags.get("models") or []) if isinstance(tags, dict) and isinstance(tags.get("models"), list) else 0
+
 print(json.dumps({
     "ok": True,
-    "host": host,
-    "running": ps.get("models") or [],
-    "installedCount": len(tags.get("models") or []),
+    "running": running,
+    "installedCount": installed,
     "totalMemBytes": total_mem_bytes(),
 }))
 `;
@@ -152,7 +183,7 @@ export const ollamaProvider = {
   launchCmd: ["ollama", "list"],
   async fetch({ exec, machine, profile }) {
     const env = { ...(profile?.env || {}) };
-    if (profile?.configDir && !env.OLLAMA_HOST && /^https?:\/\//i.test(profile.configDir)) {
+    if (profile?.configDir && !env.OLLAMA_HOST) {
       env.OLLAMA_HOST = profile.configDir;
     }
 

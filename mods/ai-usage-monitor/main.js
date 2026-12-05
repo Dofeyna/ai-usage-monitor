@@ -33,7 +33,7 @@ import {
 } from "herdr";
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
-import { fetchLocalTokens } from "./providers/localTokens.js";
+import { clearLogProgress, fetchLocalTokens } from "./providers/localTokens.js";
 import {
   LOCAL_BASELINE_OPTIONS,
   fetchLocalLlmUsage,
@@ -59,7 +59,10 @@ import {
   saveAccountsConfig,
   resolveProviderEntries,
   buildLaunchArgv,
+  profileCredentialError,
+  privateSnapshot,
   describeProviderError,
+  machineStorageKey,
 } from "./providers/accounts.js";
 import {
   clampFraction,
@@ -87,12 +90,12 @@ import {
   stripIdentity,
   stripHealthIdentity,
 } from "./format.js";
-import * as fs from "fs/promises";
 import {
   USAGE_LAYOUT,
   PANEL_BLOCK_ID,
   PREV_LAYOUT_STORAGE_KEY,
   layoutHasAnchors,
+  removeUsageLayout,
   usageBlocksIn,
   usageLayoutPath,
   writeUsageLayout,
@@ -127,12 +130,23 @@ const SHARED_HEALTH_KEY = "ai-usage-monitor.health.v1";
 const SHARED_TOKENS_KEY = "ai-usage-monitor.tokens.v1";
 const SHARED_LOCAL_LLM_KEY = "ai-usage-monitor.local-llm.v1";
 const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
-const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
+const LEGACY_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
+const ACCOUNTS_SAVE_KEY = "ai-usage-monitor.accounts-save.v1";
+
+/** Opaque, content-derived revision for an accounts file edited outside the app. */
+function externalAccountsRevision(config) {
+  const text = JSON.stringify([config?.allAccounts || [], config?.customPrices || {}, config?.webhook || null]);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `ext:${text.length.toString(36)}:${h.toString(36)}`;
+}
 const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
 // One in-flight request per provider/profile key across every copy (bar, panel, window):
 // { [key]: { owner, gen, untilMs } }; and the generation of the newest committed result.
-const SHARED_INFLIGHT_KEY = "ai-usage-monitor.inflight.v1";
-const SHARED_COMMIT_GEN_KEY = "ai-usage-monitor.commit-gen.v1";
+const SHARED_INFLIGHT_PREFIX = "ai-usage-monitor.inflight.v2:";
 const INFLIGHT_LEASE_MS = 120000;
 // The one copy that watches this computer's agent log folders: { owner, untilMs }.
 const SHARED_LOG_WATCH_KEY = "ai-usage-monitor.log-watch.v1";
@@ -146,7 +160,6 @@ const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
 // models.dev list prices: { fetchedAt, checkedAt, etag, count, prices, error }
 const SHARED_PRICES_KEY = "ai-usage-monitor.prices.v1";
 // What a stored reading keeps of its account while identities are hidden (see stripIdentity).
-const STORED_ACCOUNT_FIELDS = new Set(["label", "plan", "email"]);
 
 const CLOCK_TICK_MS = 60 * 1000;
 const REFRESH_INTERVALS_MIN = [1, 5, 15, 0];
@@ -610,11 +623,16 @@ export default class AIUsageMonitor extends View {
     this.lastLocalLlmPollAt = {};
     this.lastIncidentsPollAt = 0;
     this.copiedUntil = 0;
-    this.lastScopeKey = this.scopeKey();
     this.lastBarHidden = null;
     this.lastBarWidth = null;
     this.now = Date.now();
     this.checkFixtures = null;
+    this.accountsState = {};
+    this.heldLeases = new Map();
+    this.leaseSequence = 0;
+    this.accountsRead = 0;
+    this.accountsSaveSeen = undefined;
+    this.lastScopeKey = this.scopeKey();
 
     if (checking()) {
       this.checkFixtures = buildCheckFixtures(this.now);
@@ -623,9 +641,19 @@ export default class AIUsageMonitor extends View {
 
     // Hydrate shared history from persisted 24h localStorage on first startup,
     // dropping anything past the rolling window from both.
-    const persisted = pruneHistoryMap(readLocalHistory());
+    // Delete legacy rows whose keys contained literal profile and machine identifiers.
+    const opaqueKey = /^(?:local|host-[a-f0-9]{16})::[^:]+::(?:default|profile-[a-f0-9]{16})$/;
+    const keepOpaqueEntries = (data) => Object.fromEntries(
+      Object.entries(data).filter(([key]) => opaqueKey.test(key)),
+    );
+    const persisted = pruneHistoryMap(keepOpaqueEntries(readLocalHistory()));
+    for (const key of [SHARED_SNAPSHOTS_KEY, SHARED_ERRORS_KEY, SHARED_BACKOFF_KEY, SHARED_SWITCH_DISMISS_KEY]) {
+      const existing = readSharedObject(key, {});
+      const kept = keepOpaqueEntries(existing);
+      if (Object.keys(kept).length !== Object.keys(existing).length) setShared(key, kept);
+    }
     writeLocalHistory(persisted);
-    const existingSharedHist = pruneHistoryMap(readSharedObject(SHARED_HISTORY_KEY, {}));
+    const existingSharedHist = pruneHistoryMap(keepOpaqueEntries(readSharedObject(SHARED_HISTORY_KEY, {})));
     setShared(SHARED_HISTORY_KEY, Object.keys(existingSharedHist).length ? existingSharedHist : persisted);
     if (Object.keys(readSharedObject("ai-usage-monitor.agent-limits.v1", {})).length) {
       setShared("ai-usage-monitor.agent-limits.v1", {});
@@ -639,6 +667,9 @@ export default class AIUsageMonitor extends View {
     }
     const detection = readSharedObject("ai-usage-monitor.detect.v2", {});
     if (Object.keys(detection).length) setShared("ai-usage-monitor.detect.v2", {});
+    for (const key of [LEGACY_ACCOUNTS_KEY, "ai-usage-monitor.inflight.v1", "ai-usage-monitor.commit-gen.v1"]) {
+      if (shared(key)) setShared(key, null);
+    }
     this.purgeDisallowedLogStats();
     if (!this.readPrefs().showEmails) this.scrubStoredIdentities();
 
@@ -677,6 +708,8 @@ export default class AIUsageMonitor extends View {
 
     cx.timer.every(1000, (cx) => {
       if (window()?.visible === false) return;
+      const save = shared(ACCOUNTS_SAVE_KEY);
+      if (save !== this.accountsSaveSeen && !this.accountsReadPending) this.refreshAccountsConfig(cx, true);
       const currentKey = this.scopeKey();
       if (currentKey !== this.lastScopeKey) {
         this.lastScopeKey = currentKey;
@@ -698,7 +731,6 @@ export default class AIUsageMonitor extends View {
     });
 
     this.refreshAccountsConfig(cx, true);
-    this.refreshAll(cx, false);
     this.syncBarLayout();
     this.syncBadge();
     if (!this.detectHandled() && !this.detectState()) {
@@ -773,6 +805,10 @@ export default class AIUsageMonitor extends View {
       while (!w.stopped) {
         await cx.sleep(1000);
         if (w.stopped) break;
+        if (!this.logsAllowed(null) || readSharedObject(SHARED_LOG_WATCH_KEY, {}).owner !== COPY_ID) {
+          this.stopLogWatch();
+          break;
+        }
         if (this.logWatchDirty && Date.now() >= this.logWatchSettleAt) {
           this.logWatchDirty = false;
           await this.rescanLocalTokens(cx);
@@ -826,7 +862,7 @@ export default class AIUsageMonitor extends View {
     try {
       const revision = shared(SHARED_LOG_REVISION);
       const data = await fetchLocalTokens({ exec, machine: null, prices: this.livePrices() });
-      if (revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(null)) return;
+      if (!this.ownsInflight("tokens::local", lease) || revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(null)) return;
       this.writeTokens(null, data);
       await this.refreshAgentSpend(cx);
     } catch {
@@ -1180,10 +1216,16 @@ export default class AIUsageMonitor extends View {
   }
 
   purgeDisallowedLogStats() {
+    const prefs = this.readPrefs();
+    const known = [null, ...this.availableMachines(), ...(prefs.remoteLogMachines || [])];
+    const byKey = new Map(known.map((m) => [machineStorageKey(m), m]));
     for (const key of [SHARED_TOKENS_KEY, SHARED_LOCAL_LLM_KEY, SHARED_AGENT_SPEND_KEY]) {
       const entries = Object.entries(readSharedObject(key, {}));
-      const kept = entries.filter(([id, stats]) =>
-        this.logsAllowed(key === SHARED_AGENT_SPEND_KEY ? stats.machine ?? null : id === "local" ? null : id));
+      const kept = entries.filter(([id, stats]) => {
+        if (key === SHARED_AGENT_SPEND_KEY) return this.logsAllowed(stats.machine ?? null);
+        // Keys are opaque (machineStorageKey): map them back through the known machines.
+        return byKey.has(id) && this.logsAllowed(byKey.get(id));
+      });
       if (kept.length !== entries.length) setShared(key, Object.fromEntries(kept));
     }
   }
@@ -1222,7 +1264,15 @@ export default class AIUsageMonitor extends View {
     this.lastTokensPollAt = {};
     this.lastLocalLlmPollAt = {};
     this.lastIncidentsPollAt = 0;
-    this.privacyMsg = "Cached data cleared. Monitoring will continue on the next refresh.";
+    this.privacyMsg = "Clearing cached log progress…";
+    cx.spawn(async (cx) => {
+      const machines = [null, ...this.readPrefs().remoteLogMachines];
+      const results = await Promise.allSettled(machines.map((machine) => clearLogProgress({ exec, machine })));
+      this.privacyMsg = results.some((result) => result.status === "rejected")
+        ? "Usage data cleared. Some log progress files could not be removed."
+        : "Cached data cleared. Monitoring will continue on the next refresh.";
+      cx.notify();
+    });
     this.syncBadge();
     cx.notify();
   }
@@ -1376,10 +1426,10 @@ export default class AIUsageMonitor extends View {
     let changed = false;
     const next = {};
     for (const [k, v] of Object.entries(snaps)) {
-      if (v?.account && Object.keys(v.account).some((f) => !STORED_ACCOUNT_FIELDS.has(f) || (f === "email" && v.account.email))) {
-        next[k] = { ...v, account: stripIdentity(v.account) };
-        changed = true;
-      } else next[k] = v;
+      if (!v) continue;
+      const { profileId, profileLabel, ...usage } = v;
+      next[k] = privateSnapshot({ ...usage, account: stripIdentity(v.account) });
+      changed ||= JSON.stringify(next[k]) !== JSON.stringify(v);
     }
     if (changed) setShared(SHARED_SNAPSHOTS_KEY, next);
 
@@ -1410,7 +1460,7 @@ export default class AIUsageMonitor extends View {
         error: null,
       };
     }
-    const raw = readSharedObject(SHARED_ACCOUNTS_KEY, {});
+    const raw = this.accountsState;
     const accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
     const allAccounts = Array.isArray(raw.allAccounts) ? raw.allAccounts : accounts;
     const customPrices = raw.customPrices && typeof raw.customPrices === "object" ? raw.customPrices : {};
@@ -1441,6 +1491,9 @@ export default class AIUsageMonitor extends View {
   }
 
   refreshAccountsConfig(cx, triggerSync = false) {
+    const request = ++this.accountsRead;
+    const saveBefore = shared(ACCOUNTS_SAVE_KEY);
+    this.accountsReadPending = request;
     cx.spawn(async (cx) => {
       let dir = null;
       try {
@@ -1448,15 +1501,18 @@ export default class AIUsageMonitor extends View {
       } catch {
         dir = null;
       }
-      // A save by another copy while this read is in flight is newer: don't overwrite it.
-      const loadedBefore = readSharedObject(SHARED_ACCOUNTS_KEY, {}).loadedAt || 0;
       const next = await loadAccountsConfig(readTextFile, dir);
-      if ((readSharedObject(SHARED_ACCOUNTS_KEY, {}).loadedAt || 0) !== loadedBefore) return;
+      if (this.accountsReadPending === request) this.accountsReadPending = null;
+      if (request !== this.accountsRead || shared(ACCOUNTS_SAVE_KEY) !== saveBefore) return;
       const prev = this.readCustomAccountsState();
       // An empty file is usually an editor mid-save, not "every profile was
       // removed": keep the profiles and their cached data until the file has
       // stayed empty for a while (then it was emptied on purpose).
-      if (next.empty && prev.allAccounts.length > 0) {
+      const hasPriorConfig =
+        prev.allAccounts.length > 0 ||
+        Object.keys(prev.customPrices || {}).length > 0 ||
+        Boolean(prev.webhook);
+      if (next.empty && hasPriorConfig) {
         const now = Date.now();
         if (!this.accountsEmptySince) this.accountsEmptySince = now;
         if (now - this.accountsEmptySince < ACCOUNTS_EMPTY_GRACE_MS) return;
@@ -1464,12 +1520,16 @@ export default class AIUsageMonitor extends View {
         this.accountsEmptySince = 0;
       }
       if (next.error) {
+        this.accountsReady = false;
+        this.accountsSaveSeen = saveBefore;
         if (prev.error !== next.error) {
-          setShared(SHARED_ACCOUNTS_KEY, { ...readSharedObject(SHARED_ACCOUNTS_KEY, {}), error: next.error, loadedAt: Date.now() });
+          this.accountsState = { ...this.accountsState, error: next.error };
           cx.notify();
         }
         return;
       }
+      this.accountsReady = true;
+      this.accountsSaveSeen = saveBefore;
       const pricesChanged = JSON.stringify(prev.customPrices) !== JSON.stringify(next.customPrices);
       const changed =
         JSON.stringify(prev.allAccounts) !== JSON.stringify(next.allAccounts) ||
@@ -1477,26 +1537,35 @@ export default class AIUsageMonitor extends View {
         JSON.stringify(prev.webhook) !== JSON.stringify(next.webhook) ||
         prev.error !== next.error;
       if (changed) {
-        this.purgeRemovedProfiles(prev.allAccounts, next.allAccounts);
-        setShared(SHARED_ACCOUNTS_KEY, {
+        // An edit made outside the app gets a shared revision too, published in
+        // the same step as the cache invalidation: a copy still holding the old
+        // settings can then neither start a fetch (currentAccountEntry) nor
+        // commit one (refreshEntry) until it has reloaded the file. The marker
+        // is derived from the content, so copies that load the same file agree.
+        if (this.invalidateChangedProfiles(prev.allAccounts, next.allAccounts)) {
+          this.accountsSaveSeen = externalAccountsRevision(next);
+          setShared(ACCOUNTS_SAVE_KEY, this.accountsSaveSeen);
+        }
+        this.accountsState = {
           accounts: next.accounts,
           allAccounts: next.allAccounts,
           customPrices: next.customPrices || {},
           webhook: next.webhook || null,
           error: next.error,
-          loadedAt: Date.now(),
-        });
+        };
         if (pricesChanged) this.repriceLocalStats(cx);
         if (triggerSync || next.accounts.length > 0) {
           this.refreshAll(cx, false);
         }
         this.syncBarLayout();
         cx.notify();
+      } else if (triggerSync) {
+        this.refreshAll(cx, false);
       }
     });
   }
 
-  persistAccountsMutation(cx, mutator, successMessage) {
+  persistAccountsMutation(cx, mutator, successMessage, onSuccess = null) {
     if (this.savingProfile) return;
     this.savingProfile = true;
     this.profileErrorMsg = null;
@@ -1507,15 +1576,20 @@ export default class AIUsageMonitor extends View {
       try {
         const dir = appHome();
         const saved = await saveAccountsConfig(readTextFile, writeTextFile, dir, mutator);
-        this.purgeRemovedProfiles(saved.previousAccounts, saved.allAccounts);
-        setShared(SHARED_ACCOUNTS_KEY, {
+        this.invalidateChangedProfiles(saved.previousAccounts, saved.allAccounts);
+        ++this.accountsRead;
+        this.accountsReadPending = null;
+        this.accountsReady = true;
+        this.accountsState = {
           accounts: saved.accounts,
           allAccounts: saved.allAccounts,
           customPrices: saved.customPrices || {},
           webhook: saved.webhook || null,
           error: null,
-          loadedAt: Date.now(),
-        });
+        };
+        this.accountsSaveSeen = `${COPY_ID}:${this.accountsRead}`;
+        setShared(ACCOUNTS_SAVE_KEY, this.accountsSaveSeen);
+        if (typeof onSuccess === "function") onSuccess();
         this.profileStatusMsg = successMessage;
         this.refreshAll(cx, false);
         this.syncBarLayout();
@@ -1538,41 +1612,46 @@ export default class AIUsageMonitor extends View {
     }
     const provider = this.draftProvider;
     const machine = this.draftMachine === "local" ? null : this.draftMachine;
-    const slug = (label || configDir.split("/").pop() || "profile")
+    const dirBase = configDir.replace(/\/+$/, "").split("/").pop() || "";
+    const slug = (label || dirBase || "profile")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "");
-    const id = slug || `profile-${Date.now().toString(36).slice(-4)}`;
-
-    this.profileLabelInput.set_value("");
-    this.profileDirInput.set_value("");
-
-    const enabled = new Set(this.readPrefs().enabledProviders);
-    if (!enabled.has(provider)) {
-      enabled.add(provider);
-      this.updatePrefs({
-        enabledProviders: PROVIDERS.map((p) => p.id).filter((pid) => enabled.has(pid)),
-      });
-    }
+    const baseId = slug || `profile-${Date.now().toString(36).slice(-4)}`;
 
     this.persistAccountsMutation(
       cx,
       (list) => {
-        const filtered = list.filter(
-          (a) => !(a.provider === provider && a.machine === machine && a.id === id),
+        const taken = new Set(
+          list.filter((a) => a.provider === provider && a.machine === machine).map((a) => a.id),
         );
-        filtered.push({
-          id,
-          provider,
-          machine,
-          label: label || id,
-          configDir: configDir || null,
-          env: null,
-          enabled: true,
-        });
-        return filtered;
+        let id = baseId;
+        for (let n = 2; taken.has(id); n++) id = `${baseId}-${n}`;
+        return [
+          ...list,
+          {
+            id,
+            provider,
+            machine,
+            label: label || id,
+            configDir: configDir || null,
+            env: null,
+            enabled: true,
+          },
+        ];
       },
-      `Saved ${provider} profile "${label || id}"`,
+      "Saved profile",
+      () => {
+        this.profileLabelInput.set_value("");
+        this.profileDirInput.set_value("");
+        const enabled = new Set(this.readPrefs().enabledProviders);
+        if (!enabled.has(provider)) {
+          enabled.add(provider);
+          this.updatePrefs({
+            enabledProviders: PROVIDERS.map((p) => p.id).filter((pid) => enabled.has(pid)),
+          });
+        }
+      },
     );
   }
 
@@ -1614,21 +1693,33 @@ export default class AIUsageMonitor extends View {
     );
   }
 
-  purgeRemovedProfiles(previous, remaining) {
-    const removed = previous.filter((profile) => !remaining.some((next) =>
-      next.id === profile.id && next.provider === profile.provider && next.machine === profile.machine &&
-      !(profile.enabled && !next.enabled)));
-    if (!removed.length) return;
+  invalidateChangedProfiles(previous, remaining) {
+    const profiles = [...previous, ...remaining];
+    const machinesList = [...new Set([null, ...this.availableMachines(),
+      ...profiles.map((profile) => profile.machine).filter((machine) => machine && machine !== "*")])];
+    const providers = new Set(profiles.map((p) => p.provider));
+    const signature = (entry) => JSON.stringify([
+      entry.configDir, entry.env, entry.credentialError, entry.invalidEndpoint || false, entry.invalidEnv || false,
+    ]);
+    const invalidated = new Set();
+    for (const provider of providers) {
+      const before = resolveProviderEntries(provider, machinesList, previous);
+      const after = new Map(resolveProviderEntries(provider, machinesList, remaining).map((entry) => [entry.key, entry]));
+      for (const entry of before) {
+        const next = after.get(entry.key);
+        if (!next || signature(entry) !== signature(next)) invalidated.add(entry.key);
+      }
+    }
+    if (!invalidated.size) return false;
     setShared(SHARED_CACHE_REVISION, (shared(SHARED_CACHE_REVISION) || 0) + 1);
+    for (const id of invalidated) delete this.lastPollAt[id];
     for (const key of [SHARED_SNAPSHOTS_KEY, SHARED_HISTORY_KEY, SHARED_ERRORS_KEY, SHARED_BACKOFF_KEY]) {
       const existing = readSharedObject(key, {});
-      const kept = Object.fromEntries(Object.entries(existing).filter(([id]) =>
-        !removed.some((profile) => profile.machine === "*"
-          ? id.endsWith(`::${profile.provider}::${profile.id}`)
-          : id === accountCacheKey(profile.machine, profile.provider, profile.id))));
+      const kept = Object.fromEntries(Object.entries(existing).filter(([id]) => !invalidated.has(id)));
       setShared(key, kept);
       if (key === SHARED_HISTORY_KEY) writeLocalHistory(kept);
     }
+    return true;
   }
 
   deleteProfileAt(cx, profile) {
@@ -1646,8 +1737,9 @@ export default class AIUsageMonitor extends View {
 
   writeSnapshot(key, snapshot) {
     // While identities are hidden, emails and account names are never stored.
-    if (snapshot?.account && !this.readPrefs().showEmails) {
-      snapshot = { ...snapshot, account: stripIdentity(snapshot.account) };
+    if (!this.readPrefs().showEmails) {
+      const { profileId, profileLabel, ...usage } = snapshot;
+      snapshot = privateSnapshot({ ...usage, account: stripIdentity(snapshot.account) });
     }
     const prev = readSharedObject(SHARED_SNAPSHOTS_KEY, {});
     setShared(SHARED_SNAPSHOTS_KEY, { ...prev, [key]: snapshot });
@@ -1690,7 +1782,7 @@ export default class AIUsageMonitor extends View {
     if (health && !this.readPrefs().showEmails) {
       health = stripHealthIdentity(health);
     }
-    const mKey = machine || "local";
+    const mKey = machineStorageKey(machine);
     const prev = readSharedObject(SHARED_HEALTH_KEY, {});
     setShared(SHARED_HEALTH_KEY, { ...prev, [mKey]: health });
   }
@@ -1701,7 +1793,7 @@ export default class AIUsageMonitor extends View {
   }
 
   writeTokens(machine, data) {
-    const mKey = machine || "local";
+    const mKey = machineStorageKey(machine);
     const prev = readSharedObject(SHARED_TOKENS_KEY, {});
     setShared(SHARED_TOKENS_KEY, { ...prev, [mKey]: data });
     this.maybeAlertSpend();
@@ -1713,7 +1805,7 @@ export default class AIUsageMonitor extends View {
   }
 
   writeLocalLlm(machine, data) {
-    const mKey = machine || "local";
+    const mKey = machineStorageKey(machine);
     const prev = readSharedObject(SHARED_LOCAL_LLM_KEY, {});
     setShared(SHARED_LOCAL_LLM_KEY, { ...prev, [mKey]: data });
   }
@@ -1728,40 +1820,28 @@ export default class AIUsageMonitor extends View {
     return readSharedObject(SHARED_BACKOFF_KEY, {});
   }
 
-  /**
-   * Claims the one in-flight request for `key` across all copies. Returns a
-   * generation number (newer than any earlier claim) or 0 when another copy
-   * holds a live lease.
-   */
+  /** Claims one operation without modifying the leases of unrelated operations. */
   claimInflight(key) {
+    if (this.closed) return null;
     const now = Date.now();
-    const map = readSharedObject(SHARED_INFLIGHT_KEY, {});
-    const cur = map[key];
-    if (cur && cur.owner !== COPY_ID && cur.untilMs > now) return 0;
-    const commits = readSharedObject(SHARED_COMMIT_GEN_KEY, {});
-    const gen = Math.max(now, (cur?.gen || 0) + 1, (commits[key] || 0) + 1);
-    const next = {};
-    for (const [k, v] of Object.entries(map)) if (v && v.untilMs > now) next[k] = v;
-    next[key] = { owner: COPY_ID, gen, untilMs: now + INFLIGHT_LEASE_MS };
-    setShared(SHARED_INFLIGHT_KEY, next);
-    // Another copy may have written in between: only the lease that stuck wins.
-    return readSharedObject(SHARED_INFLIGHT_KEY, {})[key]?.gen === gen ? gen : 0;
+    const storageKey = SHARED_INFLIGHT_PREFIX + key;
+    if ((shared(storageKey)?.untilMs || 0) > now) return null;
+    const token = `${COPY_ID}:${++this.leaseSequence}`;
+    setShared(storageKey, { token, untilMs: now + INFLIGHT_LEASE_MS });
+    if (!this.ownsInflight(key, token)) return null;
+    this.heldLeases.set(key, token);
+    return token;
   }
 
-  releaseInflight(key, gen) {
-    const map = readSharedObject(SHARED_INFLIGHT_KEY, {});
-    if (map[key]?.gen !== gen) return;
-    const next = { ...map };
-    delete next[key];
-    setShared(SHARED_INFLIGHT_KEY, next);
+  ownsInflight(key, token) {
+    const lease = shared(SHARED_INFLIGHT_PREFIX + key);
+    return !this.closed && lease?.token === token && lease.untilMs > Date.now();
   }
 
-  /** True (and recorded) when no result newer than `gen` was committed for `key`. */
-  commitGeneration(key, gen) {
-    const commits = readSharedObject(SHARED_COMMIT_GEN_KEY, {});
-    if ((commits[key] || 0) > gen) return false;
-    setShared(SHARED_COMMIT_GEN_KEY, { ...commits, [key]: gen });
-    return true;
+  releaseInflight(key, token) {
+    if (this.heldLeases.get(key) === token) this.heldLeases.delete(key);
+    const storageKey = SHARED_INFLIGHT_PREFIX + key;
+    if (shared(storageKey)?.token === token) setShared(storageKey, null);
   }
 
   writeBackoff(key, entry) {
@@ -1808,7 +1888,7 @@ export default class AIUsageMonitor extends View {
   }
 
   entryDisplayName(provider, entry) {
-    return entry?.label ? `${provider.shortName} (${entry.label})` : provider.shortName;
+    return this.readPrefs().showEmails && entry?.label ? `${provider.shortName} (${entry.label})` : provider.shortName;
   }
 
   /** Name for alerts that leave this computer (webhooks): no profile label while identities are hidden. */
@@ -1850,9 +1930,9 @@ export default class AIUsageMonitor extends View {
         const altPct = Math.round(clampFraction(alt.snap.lowestRemaining) * 100);
         this.deliverAlert("low", {
           title: `${name} is at ${pct}%`,
-          body: `${resetIn} Click to start ${altName} (${altPct}% left) in a new tab.`.trim(),
+          body: `${resetIn} Open AI Usage to review ${altName} (${altPct}% left).`.trim(),
           level: "warning",
-          action: { name: "tab.new", args: altArgs },
+          action: this.openPanelAction(),
           sound: "blocked",
           external: {
             title: `${extName} is at ${pct}%`,
@@ -1870,12 +1950,11 @@ export default class AIUsageMonitor extends View {
         });
       }
     } else {
-      const args = this.launchArgs(provider, entry);
       this.deliverAlert("reset", {
         title: `${name} has reset: ${pct}% available`,
-        body: args ? "Click to start it in a new tab." : "Quota is back.",
+        body: "Quota is back.",
         level: "success",
-        action: args ? { name: "tab.new", args } : this.openPanelAction(),
+        action: this.openPanelAction(),
         sound: "done",
         external: { title: `${this.externalEntryName(provider, entry)} has reset: ${pct}% available`, body: "Quota is back." },
       });
@@ -1968,7 +2047,11 @@ export default class AIUsageMonitor extends View {
     if (prefs.alertSystem) this.systemNotify(title, body);
     if (prefs.alertWebhook && this.readWebhookConfig()) {
       // Webhooks leave this computer: send the identity-free wording when there is one.
-      const out = external || { title, body };
+      const out = prefs.showEmails ? external || { title, body } : external || {
+        title: "AI Usage Monitor",
+        body: { incident: "A provider reported a service incident.", limit: "An agent reached its usage limit.",
+          resumed: "An agent resumed.", spend: "A usage budget threshold was reached." }[event] || "Usage status changed.",
+      };
       const configPath = this.accountsFilePath();
       if (configPath) {
         sendWebhookAlert({ exec, configPath, event, title: out.title, body: out.body || "", level }).catch(() => {});
@@ -2133,7 +2216,7 @@ export default class AIUsageMonitor extends View {
             // The terminal went away, or hc can't describe it: skip it.
           }
         }
-        if (revision !== shared(SHARED_LOG_REVISION)) return;
+        if (!this.ownsInflight("agent-spend", spendLease) || revision !== shared(SHARED_LOG_REVISION)) return;
         if (!req.length || !this.logsAllowed(machine)) continue;
         const dirsFor = (pid) =>
           accounts
@@ -2157,7 +2240,7 @@ export default class AIUsageMonitor extends View {
           // Optional: keep the last readings for this machine.
         }
       }
-      if (revision === shared(SHARED_LOG_REVISION)) {
+      if (this.ownsInflight("agent-spend", spendLease) && revision === shared(SHARED_LOG_REVISION)) {
         // Apply only what this run changed, on top of the current map, so
         // entries another copy wrote meanwhile aren't lost.
         const merged = { ...readSharedObject(SHARED_AGENT_SPEND_KEY, {}) };
@@ -2207,6 +2290,7 @@ export default class AIUsageMonitor extends View {
     const revision = shared(SHARED_CACHE_REVISION);
     const screenRevision = shared(SHARED_SCREEN_REVISION);
     const stillAllowed = () => this.readPrefs().inspectAgentScreens &&
+      this.ownsInflight("agent-scan", scanLease) &&
       revision === shared(SHARED_CACHE_REVISION) && screenRevision === shared(SHARED_SCREEN_REVISION);
     this.scanningAgents = true;
     try {
@@ -2236,17 +2320,18 @@ export default class AIUsageMonitor extends View {
           continue;
         }
         if (checked[a.address] === a.seq) continue;
-        checked[a.address] = a.seq;
-        changed = true;
         let screen = "";
         if (!stillAllowed()) return;
         try {
           const res = await hc(["read", a.address]);
-          screen = res.code === 0 ? res.stdout : "";
+          if (res.code !== 0) continue;
+          screen = res.stdout;
         } catch {
           continue;
         }
         if (!stillAllowed()) return;
+        checked[a.address] = a.seq;
+        changed = true;
         const notice = parseLimitNotice(screen, now);
         const prev = limited[a.address];
         if (!notice) {
@@ -2534,7 +2619,7 @@ export default class AIUsageMonitor extends View {
   }
 
   entriesForProvider(providerId, machinesList = this.targetMachines()) {
-    return resolveProviderEntries(providerId, machinesList, this.readCustomAccounts());
+    return resolveProviderEntries(providerId, machinesList, this.readCustomAccountsState().allAccounts);
   }
 
   allLiveItems(machinesList, snapshots) {
@@ -2605,11 +2690,20 @@ export default class AIUsageMonitor extends View {
 
   launchAccount(provider, entry, preferredSpaceId = null) {
     const args = this.launchArgs(provider, entry, preferredSpaceId);
-    if (args) run("tab.new", args);
+    if (!args) return;
+    try {
+      run("tab.new", args);
+    } catch {
+      // Layout unavailable or space closed.
+    }
   }
 
   /** tab.new arguments that start this account's CLI with its profile env, or null. */
   launchArgs(provider, entry, preferredSpaceId = null) {
+    if (!this.checkFixtures) {
+      entry = this.currentAccountEntry(entry);
+      if (!entry) return null;
+    }
     const argv = buildLaunchArgv(provider, entry);
     if (!argv) return null;
     const allSpaces = spaces() || [];
@@ -2816,13 +2910,20 @@ export default class AIUsageMonitor extends View {
     }
   }
 
+  currentAccountEntry(entry) {
+    if (!this.accountsReady || shared(ACCOUNTS_SAVE_KEY) !== this.accountsSaveSeen) return null;
+    return this.entriesForProvider(entry.providerId, [entry.machine]).find((candidate) => candidate.key === entry.key) || null;
+  }
+
   refreshEntry(entry, cx, force = false) {
+    entry = this.currentAccountEntry(entry);
+    if (!entry) return;
     const provider = getProvider(entry.providerId);
     if (!provider || !provider.implemented || this.loading[entry.key]) return;
     const bo = this.readBackoffs()[entry.key];
     if (bo && bo.untilMs > Date.now()) return;
-    const gen = this.claimInflight(entry.key);
-    if (!gen) return; // Another copy is already fetching this profile.
+    const lease = this.claimInflight(entry.key);
+    if (!lease) return; // Another copy is already fetching this profile.
 
     this.loading[entry.key] = true;
     this.lastPollAt[entry.key] = Date.now();
@@ -2830,8 +2931,11 @@ export default class AIUsageMonitor extends View {
     cx.notify();
 
     const revision = shared(SHARED_CACHE_REVISION);
+    const saved = this.accountsSaveSeen;
     cx.spawn(async (cx) => {
       try {
+        const configError = profileCredentialError(entry);
+        if (configError) throw new Error(configError);
         const prevSnap = this.readSnapshots()[entry.key] || null;
         const snapshot = await provider.fetch({
           exec,
@@ -2841,8 +2945,8 @@ export default class AIUsageMonitor extends View {
           profile: entry,
           includeIdentity: this.readPrefs().showEmails,
         });
-        if (revision !== shared(SHARED_CACHE_REVISION)) return;
-        if (!this.commitGeneration(entry.key, gen)) return; // A newer result already landed.
+        if (saved !== shared(ACCOUNTS_SAVE_KEY) || revision !== shared(SHARED_CACHE_REVISION)) return;
+        if (!this.ownsInflight(entry.key, lease)) return;
         this.now = Date.now();
         this.writeSnapshot(entry.key, snapshot);
         this.recordHistory(entry.key, snapshot);
@@ -2850,8 +2954,8 @@ export default class AIUsageMonitor extends View {
         this.writeBackoff(entry.key, null);
         this.writeError(entry.key, null);
       } catch (err) {
-        if (revision !== shared(SHARED_CACHE_REVISION)) return;
-        if (!this.commitGeneration(entry.key, gen)) return;
+        if (saved !== shared(ACCOUNTS_SAVE_KEY) || revision !== shared(SHARED_CACHE_REVISION)) return;
+        if (!this.ownsInflight(entry.key, lease)) return;
         const msg = err?.message || String(err);
         const isRateLimited =
           Boolean(err?.rateLimited) ||
@@ -2862,8 +2966,8 @@ export default class AIUsageMonitor extends View {
           const attempts = (prevBo?.attempts || 0) + 1;
           const stepMin = BACKOFF_STEPS_MIN[Math.min(attempts - 1, BACKOFF_STEPS_MIN.length - 1)];
           const waitSec =
-            typeof err?.retryAfterSec === "number" && err.retryAfterSec > 0
-              ? Math.min(3600, Math.max(60, Math.ceil(err.retryAfterSec)))
+            Number.isFinite(err?.retryAfterSec) && err.retryAfterSec > 0
+              ? Math.max(60, Math.ceil(err.retryAfterSec))
               : stepMin * 60;
           this.writeBackoff(entry.key, {
             untilMs: Date.now() + waitSec * 1000,
@@ -2888,17 +2992,19 @@ export default class AIUsageMonitor extends View {
           this.writeError(entry.key, msg);
         }
       } finally {
-        this.releaseInflight(entry.key, gen);
+        this.releaseInflight(entry.key, lease);
         this.loading[entry.key] = false;
-        this.syncBarLayout();
-        this.syncBadge();
-        cx.notify();
+        if (!this.closed) {
+          this.syncBarLayout();
+          this.syncBadge();
+          cx.notify();
+        }
       }
     });
   }
 
   refreshHealth(cx, force = false, machine = this.activeSpaceMachine()) {
-    const mKey = machine || "local";
+    const mKey = machineStorageKey(machine);
     if (this.loadingHealth[mKey]) return;
     const cached = this.readHealthMap()[mKey];
     const now = Date.now();
@@ -2917,7 +3023,7 @@ export default class AIUsageMonitor extends View {
           machine,
           includeIp: this.readPrefs().showEmails,
         });
-        if (revision === shared(SHARED_CACHE_REVISION)) this.writeHealth(machine, health);
+        if (this.ownsInflight(`health::${mKey}`, lease) && revision === shared(SHARED_CACHE_REVISION)) this.writeHealth(machine, health);
       } catch {
         // Optional info; stay quiet on failure.
       } finally {
@@ -2930,7 +3036,7 @@ export default class AIUsageMonitor extends View {
 
   refreshLocalTokens(cx, force = false, machine = this.activeSpaceMachine()) {
     if (!this.logsAllowed(machine)) return;
-    const mKey = machine || "local";
+    const mKey = machineStorageKey(machine);
     if (this.loadingTokens[mKey]) return;
     const cached = this.readTokensMap()[mKey];
     const now = Date.now();
@@ -2945,7 +3051,7 @@ export default class AIUsageMonitor extends View {
       try {
         const revision = shared(SHARED_LOG_REVISION);
         const data = await fetchLocalTokens({ exec, machine, prices: this.livePrices() });
-        if (revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(machine)) return;
+        if (!this.ownsInflight(`tokens::${mKey}`, lease) || revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(machine)) return;
         this.writeTokens(machine, data);
       } catch {
         // Optional local stats; stay quiet on failure.
@@ -2959,7 +3065,7 @@ export default class AIUsageMonitor extends View {
 
   refreshLocalLlm(cx, force = false, machine = this.activeSpaceMachine()) {
     if (!this.logsAllowed(machine)) return;
-    const mKey = machine || "local";
+    const mKey = machineStorageKey(machine);
     if (this.loadingLocalLlm[mKey]) return;
     const cached = this.readLocalLlmMap()[mKey];
     const now = Date.now();
@@ -2974,7 +3080,7 @@ export default class AIUsageMonitor extends View {
       try {
         const revision = shared(SHARED_LOG_REVISION);
         const data = await fetchLocalLlmUsage({ exec, machine });
-        if (revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(machine)) return;
+        if (!this.ownsInflight(`llm::${mKey}`, lease) || revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(machine)) return;
         this.writeLocalLlm(machine, data);
       } catch {
         // Optional local LLM stats; stay quiet on failure.
@@ -3055,18 +3161,23 @@ export default class AIUsageMonitor extends View {
     if (this.loadingIncidents) return;
     const now = Date.now();
     const minGap = Math.max(this.pollIntervalMs(), 5 * 60 * 1000);
-    if (!force && this.lastIncidentsPollAt > 0 && now - this.lastIncidentsPollAt < minGap) return;
+    const sharedLast = shared("ai-usage-monitor.incidents-at.v1") || 0;
+    const last = Math.max(this.lastIncidentsPollAt, sharedLast);
+    if (!force && last > 0 && now - last < minGap) return;
 
     const providerIds = this.visibleProviders().map((p) => p.id);
     if (providerIds.length === 0) return;
 
+    const lease = this.claimInflight("incidents");
+    if (!lease) return; // Another copy is already polling status pages.
     this.loadingIncidents = true;
     this.lastIncidentsPollAt = now;
+    setShared("ai-usage-monitor.incidents-at.v1", now);
     const revision = shared(SHARED_CACHE_REVISION);
     cx.spawn(async (cx) => {
       try {
         const next = await fetchProviderIncidents({ exec, providerIds });
-        if (revision === shared(SHARED_CACHE_REVISION) && next && Object.keys(next).length > 0) {
+        if (this.ownsInflight("incidents", lease) && revision === shared(SHARED_CACHE_REVISION) && next && Object.keys(next).length > 0) {
           const prev = readSharedObject(SHARED_INCIDENTS_KEY, {});
           setShared(SHARED_INCIDENTS_KEY, { ...prev, ...next });
           this.maybeAlertIncidents(prev, next);
@@ -3075,6 +3186,7 @@ export default class AIUsageMonitor extends View {
       } catch {
         // Public status feeds are best-effort.
       } finally {
+        this.releaseInflight("incidents", lease);
         this.loadingIncidents = false;
         cx.notify();
       }
@@ -3095,9 +3207,13 @@ export default class AIUsageMonitor extends View {
     const modelMap = new Map();
     const dailyMap = new Map();
     let count = 0;
+    let partial = false;
+    const partialReasons = new Set();
 
     for (const m of machinesList) {
-      const d = map[m || "local"];
+      const d = map[machineStorageKey(m)];
+      partial ||= d?.partial === true;
+      for (const reason of d?.partialReasons || []) partialReasons.add(reason);
       if (!d || (!d.today?.tokens && !d.week?.tokens && !d.month?.tokens)) continue;
       count++;
       for (const [src, dst] of [
@@ -3154,7 +3270,7 @@ export default class AIUsageMonitor extends View {
         modelMap.set(key, prev);
       }
     }
-    if (count === 0) return null;
+    if (count === 0 && !partial) return null;
 
     const byProject = {};
     for (const [k, v] of projMap.entries()) byProject[k] = v;
@@ -3172,6 +3288,8 @@ export default class AIUsageMonitor extends View {
         ...month,
         cacheHitPct: month.tokens > 0 ? Math.round(month.cacheWeighted / month.tokens) : 0,
       },
+      partial,
+      partialReasons: [...partialReasons],
       byProject,
       topProjects: [...projMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 4),
       topModels: [...modelMap.values()].sort((a, b) => b.costUsd - a.costUsd).slice(0, 4),
@@ -3185,7 +3303,7 @@ export default class AIUsageMonitor extends View {
   aggregateLocalLlmSavings(machinesList, runtimeFilter = null) {
     machinesList = machinesList.filter((m) => this.logsAllowed(m));
     const map = this.readLocalLlmMap();
-    const rawList = machinesList.map((m) => map[m || "local"]).filter(Boolean);
+    const rawList = machinesList.map((m) => map[machineStorageKey(m)]).filter(Boolean);
     return summarizeLocalLlmSavings(rawList, {
       baseline: this.readPrefs().localLlmBaseline || "auto",
       runtimeFilter,
@@ -3197,9 +3315,10 @@ export default class AIUsageMonitor extends View {
     const snapshots = this.readSnapshots();
     const liveItems = this.allLiveItems(machinesList, snapshots);
     const lines = ["AI Usage Monitor"];
-    const redact = !this.readPrefs().exportDetails;
+    const redact = !this.readPrefs().showEmails || !this.readPrefs().exportDetails;
     const name = makeNamer(redact);
-    for (const { provider, entry, snap } of liveItems) {
+    for (const { provider, entry, snap: raw } of liveItems) {
+      const snap = redact ? privateSnapshot(raw) : raw;
       const profile = entry.label && !(redact && entry.isDefault) ? name("profile", entry.label) : "";
       const label = profile ? ` (${profile})` : "";
       const reset =
@@ -3246,7 +3365,7 @@ export default class AIUsageMonitor extends View {
       localLlmSavings,
       monthlyBudgetUsd: prefs.monthlyBudgetUsd,
       now: this.now,
-      redact: !prefs.exportDetails,
+      redact: !prefs.showEmails || !prefs.exportDetails,
     });
     cx.spawn(async (cx) => {
       try {
@@ -3272,8 +3391,8 @@ export default class AIUsageMonitor extends View {
     const incidents = this.readIncidentsMap();
     const content =
       format === "csv"
-        ? buildCsvReport({ liveItems, localTokens, localLlmSavings, now: this.now, redact: !this.readPrefs().exportDetails })
-        : buildJsonReport({ liveItems, localTokens, localLlmSavings, incidents, now: this.now, redact: !this.readPrefs().exportDetails });
+        ? buildCsvReport({ liveItems, localTokens, localLlmSavings, now: this.now, redact: !this.readPrefs().showEmails || !this.readPrefs().exportDetails })
+        : buildJsonReport({ liveItems, localTokens, localLlmSavings, incidents, now: this.now, redact: !this.readPrefs().showEmails || !this.readPrefs().exportDetails });
 
     cx.spawn(async (cx) => {
       try {
@@ -3327,8 +3446,7 @@ export default class AIUsageMonitor extends View {
         const sourceName =
           status.current !== USAGE_LAYOUT && layoutHasAnchors(layout()) ? status.current : "main";
         const result = await writeUsageLayout({
-          readTextFile,
-          writeTextFile,
+          exec,
           appHomeDir: appHome(),
           sourceName,
         });
@@ -3377,7 +3495,11 @@ export default class AIUsageMonitor extends View {
     if (current !== USAGE_LAYOUT && name === USAGE_LAYOUT) {
       localStorage.setItem(PREV_LAYOUT_STORAGE_KEY, current);
     }
-    run("layout.switch", { name });
+    try {
+      run("layout.switch", { name });
+    } catch {
+      // Layout unavailable.
+    }
   }
 
   /** Deletes main-usage.json. Only offered while another layout is shown. */
@@ -3389,7 +3511,7 @@ export default class AIUsageMonitor extends View {
     this.layoutSetupError = null;
     cx.spawn(async (cx) => {
       try {
-        await fs.unlink(usageLayoutPath(appHome()));
+        await removeUsageLayout(exec, appHome());
         localStorage.removeItem(PREV_LAYOUT_STORAGE_KEY);
         this.layoutSetupMsg = `Removed the ${USAGE_LAYOUT} layout`;
       } catch (err) {
@@ -3410,7 +3532,13 @@ export default class AIUsageMonitor extends View {
   }
 
   onKeyDown(e, cx) {
-    if (e.key === "u" && e.modifiers?.shift && (e.modifiers?.cmd || e.modifiers?.ctrl)) {
+    const hasCmdOrCtrl = Boolean(e.modifiers?.platform || e.modifiers?.control);
+    const hasAlt = Boolean(e.modifiers?.alt);
+    if (
+      e.keystroke === "cmd-shift-u" ||
+      e.keystroke === "ctrl-shift-u" ||
+      (e.key === "u" && e.modifiers?.shift && hasCmdOrCtrl && !hasAlt)
+    ) {
       if (props()?.overlay) {
         cx.stop_propagation();
         closeOverlay(props().overlay);
@@ -3442,14 +3570,14 @@ export default class AIUsageMonitor extends View {
         return;
       }
     }
-    if (this.showSettings) return;
+    if (this.showSettings || hasCmdOrCtrl || hasAlt) return;
 
-    if (e.key === "r" && e.modifiers?.shift && !e.modifiers?.cmd && !e.modifiers?.ctrl) {
+    if (e.key === "r" && e.modifiers?.shift) {
       this.refreshAccountsConfig(cx, true);
       this.refreshAll(cx, true);
       return;
     }
-    if (e.key === "r" && !e.modifiers?.cmd && !e.modifiers?.ctrl) {
+    if (e.key === "r") {
       if (this.selectedId === "all") this.refreshAll(cx, true);
       else this.refreshProvider(this.selectedId, cx, true);
       return;
@@ -3985,15 +4113,11 @@ export default class AIUsageMonitor extends View {
 
   /** Bounded cleanup when this copy closes: hand back every lease it holds right away. */
   async close(cx) {
+    this.closed = true;
+    ++this.accountsRead;
     try {
       this.stopLogWatch();
-      const map = readSharedObject(SHARED_INFLIGHT_KEY, {});
-      const mine = Object.keys(map).filter((k) => map[k]?.owner === COPY_ID);
-      if (mine.length) {
-        const next = { ...map };
-        for (const k of mine) delete next[k];
-        setShared(SHARED_INFLIGHT_KEY, next);
-      }
+      for (const [key, token] of this.heldLeases) this.releaseInflight(key, token);
     } catch {
       // Best effort: leases also expire on their own.
     }

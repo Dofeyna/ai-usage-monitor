@@ -1,7 +1,7 @@
 // Quiet bottom status bar + read-only HoverCard renderer.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, HoverCard } from "gpui-base";
-import { formatEntryTitle } from "../providers/accounts.js";
+import { formatEntryTitle, machineStorageKey } from "../providers/accounts.js";
 import {
   clampFraction,
   formatDuration,
@@ -124,7 +124,7 @@ function renderHoverAccountRow(
 
 function renderHoverCardContent(view, t, machine, groups, activeAgentId) {
   const historyMap = view.readHistory();
-  const health = view.readHealthMap()[machine || "local"] || null;
+  const health = view.readHealthMap()[machineStorageKey(machine)] || null;
   const incidents = view.readIncidentsMap();
   const backoffs = view.readBackoffs();
   const runningCounts = view.runningAgentsByProvider();

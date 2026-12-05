@@ -1,16 +1,17 @@
+import { cleanProfileEnv } from "./accounts.js";
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
-import { helperExitError } from "./runtime.js";
+import { helperExitError, providerPayloadError } from "./runtime.js";
 
 // Reads Cursor's local access token (read-only from state.vscdb) and queries
 // Cursor's /api/usage endpoint for monthly fast/premium request quotas.
 const CURSOR_FETCH_SCRIPT = `${SAFE_HTTP_PY}
 ALLOWED_HOSTS = {"www.cursor.com"}
 
-import base64, json, os, sqlite3, stat, sys, urllib.parse, urllib.request, urllib.error
+import base64, contextlib, json, os, sqlite3, stat, sys, urllib.parse, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
-custom_dir = os.environ.get("CURSOR_CONFIG_DIR") or ""
+custom_dir = (os.environ.get("CURSOR_CONFIG_DIR") or "").strip()
 
 db_candidates = []
 if custom_dir:
@@ -27,12 +28,13 @@ else:
         db_candidates.append(os.path.join(home, ".config", "Cursor", "User", "globalStorage", "state.vscdb"))
 
 include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
-token = (os.environ.get("CURSOR_ACCESS_TOKEN") or "").strip()
+explicit_token = len(sys.argv) > 2 and sys.argv[2] == "1"
+token = (os.environ.get("CURSOR_ACCESS_TOKEN") or "").strip() if (explicit_token or not custom_dir) else ""
 email = None
 
 def is_regular(path):
     try:
-        return stat.S_ISREG(os.stat(path).st_mode)
+        return stat.S_ISREG(os.lstat(path).st_mode)
     except OSError:
         return False
 
@@ -48,16 +50,15 @@ if not token:
         if not is_regular(db_path):
             continue
         try:
-            conn = sqlite3.connect(ro_uri(db_path), uri=True, timeout=3)
-            cur = conn.cursor()
-            row = cur.execute(ITEM_SQL, ("cursorAuth/accessToken",)).fetchone()
-            if row and row[0]:
-                token = str(row[0]).strip()
-            if include_identity:
-                erow = cur.execute(ITEM_SQL, ("cursorAuth/cachedEmail",)).fetchone()
-                if erow and erow[0]:
-                    email = str(erow[0]).strip()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(ro_uri(db_path), uri=True, timeout=3)) as conn:
+                cur = conn.cursor()
+                row = cur.execute(ITEM_SQL, ("cursorAuth/accessToken",)).fetchone()
+                if row and row[0]:
+                    token = str(row[0]).strip()
+                if include_identity:
+                    erow = cur.execute(ITEM_SQL, ("cursorAuth/cachedEmail",)).fetchone()
+                    if erow and erow[0]:
+                        email = str(erow[0]).strip()
             if token:
                 break
         except Exception:
@@ -119,7 +120,7 @@ try:
         data = project(json.loads(resp.read().decode("utf-8")))
         print(json.dumps({"ok": True, "email": email if include_identity else None, "data": data}))
 except urllib.error.HTTPError as e:
-    print(json.dumps({"ok": False, "error": f"Cursor usage API returned HTTP {e.code}"}))
+    print(json.dumps(http_failure("Cursor usage API", e)))
 except ValueError:
     print(json.dumps({"ok": False, "error": "Cursor usage request refused or returned invalid JSON"}))
 except Exception:
@@ -133,7 +134,12 @@ function normalizeCursor(payload, machine) {
   let resetMs = null;
   if (startMs) {
     const d = new Date(startMs);
-    d.setMonth(d.getMonth() + 1);
+    const targetMonth = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    d.setUTCDate(1);
+    d.setUTCMonth(targetMonth);
+    const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+    d.setUTCDate(Math.min(day, lastDay));
     resetMs = d.getTime();
   }
 
@@ -210,11 +216,13 @@ export const cursorProvider = {
       env.CURSOR_CONFIG_DIR = profile.configDir;
     }
 
-    const res = await runPython(exec, machine, CURSOR_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
+    const cleanedEnv = cleanProfileEnv(env, { provider: "cursor" }).env || {};
+    const explicitToken = Object.hasOwn(cleanedEnv, "CURSOR_ACCESS_TOKEN");
+    const res = await runPython(exec, machine, CURSOR_FETCH_SCRIPT, [includeIdentity ? "1" : "0", explicitToken ? "1" : "0"], 15000, env);
     if (res.code !== 0) throw helperExitError(res, "Cursor");
     const payload = parseJsonPayload(res.stdout, "cursor usage");
     if (!payload.ok) {
-      throw new Error(payload.error || "Cursor not configured");
+      throw providerPayloadError(payload, "Cursor not configured");
     }
     const snap = normalizeCursor(payload, machine);
     snap.profileId = profile?.id || "default";
