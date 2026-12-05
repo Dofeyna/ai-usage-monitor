@@ -155,7 +155,7 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 ```
 
 - `machine`: `"local"` (or omit), a remote Herdr machine name, or `"*"` for every machine.
-- `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST` / `LMSTUDIO_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok).
+- `configDir` maps automatically to `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `OPENCODE_CONFIG_DIR`, `OPENROUTER_CONFIG_DIR`, `DEEPSEEK_CONFIG_DIR`, `MOONSHOT_CONFIG_DIR`, `OPENAI_CONFIG_DIR`, `OLLAMA_HOST` / `LMSTUDIO_HOST` (for `http://...` URLs), or isolated `HOME` (Antigravity / Grok).
 - `env` sets extra variables for that profile. Supported provider settings (such as `CLAUDE_CONFIG_DIR` and `MOONSHOT_REGION`) can be plain text. Supported credential variables require a reference and a profile for one machine. The value is resolved on that machine:
 
 ```json

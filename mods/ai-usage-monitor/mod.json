@@ -17,7 +17,7 @@
         "id": "ai-usage-panel"
       },
       "group": "Usage",
-      "words": "antigravity quota tokens credits claude grok codex subscription panel drawer"
+      "words": "antigravity quota tokens credits claude grok codex opencode subscription panel drawer heatmap"
     },
     {
       "title": "AI Usage: Toggle Floating Window",
@@ -26,7 +26,7 @@
         "name": "ai-usage-monitor"
       },
       "group": "Usage",
-      "words": "antigravity quota tokens credits claude grok codex subscription overlay"
+      "words": "antigravity quota tokens credits claude grok codex opencode subscription overlay heatmap"
     },
     {
       "title": "AI Usage: Open Split Pane (Right)",
@@ -68,7 +68,7 @@
       "title": "AI Usage: Copy Summary",
       "command": "ai-usage-monitor.copy",
       "group": "Usage",
-      "words": "clipboard quota usage status text"
+      "words": "clipboard quota usage status text wrapped"
     },
     {
       "title": "AI Usage: Settings & Profiles",
@@ -81,7 +81,7 @@
         }
       },
       "group": "Usage",
-      "words": "preferences alerts badge notifications profiles accounts bar panel setup"
+      "words": "preferences alerts badge notifications profiles accounts bar panel setup webhook prices budget"
     }
   ]
 }
