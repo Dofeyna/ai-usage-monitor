@@ -1,0 +1,8 @@
+{
+  "name": "ai-usage-monitor",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ai-usage": "./bin/ai-usage.mjs"
+  }
+}

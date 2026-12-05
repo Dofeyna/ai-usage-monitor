@@ -107,7 +107,11 @@ function renderLocalTokensCard(view, t, localTokens, activeRepoMatch, prefs) {
               div()
                 .text_size(10)
                 .text_color(t.done)
-                .child(`${localTokens.week.cacheHitPct}% cache`),
+                .child(
+                  localTokens.week.cacheSavedUsd >= 0.5
+                    ? `${localTokens.week.cacheHitPct}% cache · saved $${localTokens.week.cacheSavedUsd.toFixed(0)}`
+                    : `${localTokens.week.cacheHitPct}% cache`,
+                ),
             )
             .child(
               div()

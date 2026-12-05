@@ -151,7 +151,7 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
       "7d_api_equiv_usd",
       localTokens.week?.costUsd?.toFixed(2) || "0.00",
       "",
-      `${localTokens.week?.tokens || 0} tokens (${localTokens.week?.cacheHitPct || 0}% cache)`,
+      `${localTokens.week?.tokens || 0} tokens (${localTokens.week?.cacheHitPct || 0}% cache${localTokens.week?.cacheSavedUsd >= 0.01 ? `, $${localTokens.week.cacheSavedUsd.toFixed(2)} cache saved` : ""})`,
     ]);
     rows.push([
       "roi",
@@ -228,8 +228,9 @@ export function buildWeeklyWrapped({
 
   if (localTokens && localTokens.week?.tokens > 0) {
     const w = localTokens.week;
+    const cacheSavedPart = w.cacheSavedUsd >= 0.5 ? `, saved ~$${Number(w.cacheSavedUsd).toFixed(2)} via cache` : "";
     lines.push(
-      `Cloud agents (7d): ${formatTokensCompact(w.tokens)} tokens across ${w.turns} turns (${w.cacheHitPct}% cache hit)`,
+      `Cloud agents (7d): ${formatTokensCompact(w.tokens)} tokens across ${w.turns} turns (${w.cacheHitPct}% cache hit${cacheSavedPart})`,
     );
     lines.push(`API-equivalent value: $${Number(w.costUsd || 0).toFixed(2)} (MTD $${Number(localTokens.month?.costUsd || 0).toFixed(2)})`);
     if (monthlyBudgetUsd > 0 && localTokens.month?.costUsd > 0) {

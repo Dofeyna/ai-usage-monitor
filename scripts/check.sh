@@ -22,7 +22,9 @@ MODES=(
   'bar|{"mode":"bar"}'
   'sidebar|{"mode":"sidebar"}'
   'panel|{"mode":"panel"}'
-  'settings|{"settings":true}'
+  'settings|{"settings":true,"settingsTab":"general"}'
+  'settings-alerts|{"settings":true,"settingsTab":"alerts"}'
+  'settings-profiles|{"settings":true,"settingsTab":"profiles"}'
   'provider|{"provider":"claude"}'
 )
 for spec in "${MODES[@]}"; do

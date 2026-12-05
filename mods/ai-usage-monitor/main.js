@@ -482,9 +482,9 @@ function buildCheckFixtures(now) {
       local: {
         machine: null,
         fetchedAt: now,
-        today: { tokens: 12400000, cacheHitPct: 96, costUsd: 18.4, turns: 142 },
-        week: { tokens: 48200000, cacheHitPct: 95, costUsd: 74.2, turns: 510 },
-        month: { tokens: 126500000, cacheHitPct: 95, costUsd: 162.8, turns: 1380 },
+        today: { tokens: 12400000, cacheHitPct: 96, costUsd: 18.4, cacheSavedUsd: 26.8, turns: 142 },
+        week: { tokens: 48200000, cacheHitPct: 95, costUsd: 74.2, cacheSavedUsd: 118.4, turns: 510 },
+        month: { tokens: 126500000, cacheHitPct: 95, costUsd: 162.8, cacheSavedUsd: 294.6, turns: 1380 },
         byProvider: {
           claude: {
             today: { tokens: 9800000, cacheHitPct: 97, costUsd: 16.5, turns: 102 },
@@ -565,6 +565,7 @@ export default class AIUsageMonitor extends View {
     this.localMachineOverride = p?.machine ?? null;
     this.showInfo = false;
     this.showSettings = Boolean(p?.settings);
+    this.settingsTab = p?.settingsTab || "general";
     this.showProviderPicker = false;
     this.lastBadge = undefined;
     this.lastWindowTitle = undefined;
@@ -2904,9 +2905,9 @@ export default class AIUsageMonitor extends View {
   aggregateLocalTokens(machinesList) {
     machinesList = machinesList.filter((m) => this.logsAllowed(m));
     const map = this.readTokensMap();
-    const today = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
-    const week = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
-    const month = { tokens: 0, costUsd: 0, cacheWeighted: 0, turns: 0 };
+    const today = { tokens: 0, costUsd: 0, cacheSavedUsd: 0, cacheWeighted: 0, turns: 0 };
+    const week = { tokens: 0, costUsd: 0, cacheSavedUsd: 0, cacheWeighted: 0, turns: 0 };
+    const month = { tokens: 0, costUsd: 0, cacheSavedUsd: 0, cacheWeighted: 0, turns: 0 };
     const projMap = new Map();
     const modelMap = new Map();
     const dailyMap = new Map();
@@ -2924,6 +2925,7 @@ export default class AIUsageMonitor extends View {
         if (!src) continue;
         dst.tokens += src.tokens || 0;
         dst.costUsd += src.costUsd || 0;
+        dst.cacheSavedUsd += src.cacheSavedUsd || 0;
         dst.cacheWeighted += (src.tokens || 0) * (src.cacheHitPct || 0);
         dst.turns += src.turns || 0;
       }
@@ -3026,8 +3028,9 @@ export default class AIUsageMonitor extends View {
     }
     const tokSummary = this.aggregateLocalTokens(machinesList);
     if (tokSummary && tokSummary.week.tokens > 0) {
+      const cacheSavedNote = tokSummary.week.cacheSavedUsd >= 0.5 ? ` · cache saved $${tokSummary.week.cacheSavedUsd.toFixed(2)}` : "";
       lines.push(
-        `Local ROI: $${tokSummary.today.costUsd.toFixed(2)} today (${formatTokensCompact(tokSummary.today.tokens)} tok, ${tokSummary.today.cacheHitPct}% cache) · $${tokSummary.week.costUsd.toFixed(2)} / 7d · MTD $${tokSummary.month.costUsd.toFixed(2)}`,
+        `Local ROI: $${tokSummary.today.costUsd.toFixed(2)} today (${formatTokensCompact(tokSummary.today.tokens)} tok, ${tokSummary.today.cacheHitPct}% cache) · $${tokSummary.week.costUsd.toFixed(2)} / 7d${cacheSavedNote} · MTD $${tokSummary.month.costUsd.toFixed(2)}`,
       );
     }
     const llmSavings = this.aggregateLocalLlmSavings(machinesList);

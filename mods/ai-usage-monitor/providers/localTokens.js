@@ -154,6 +154,12 @@ def calc_cost(model, inp, cache_read, cache_write, out, ts=0.0):
     r_in, r_cr, r_cw, r_out = model_rates(model, inp + cache_read + cache_write, ts)
     return (inp * r_in + cache_read * r_cr + cache_write * r_cw + out * r_out) / 1_000_000.0
 
+def calc_cache_saved(model, inp, cache_read, cache_write, ts=0.0):
+    if cache_read <= 0:
+        return 0.0
+    r_in, r_cr, _r_cw, _r_out = model_rates(model, inp + cache_read + cache_write, ts)
+    return (cache_read * max(0.0, r_in - r_cr)) / 1_000_000.0
+
 def parse_ts(val):
     if not val:
         return 0.0
@@ -185,14 +191,15 @@ day30_start = (today_dt - datetime.timedelta(days=29)).timestamp()
 earliest_cutoff = min(week_start, month_start, day30_start)
 
 def new_bucket():
-    return {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "costUsd": 0.0, "turns": 0}
+    return {"input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "costUsd": 0.0, "cacheSavedUsd": 0.0, "turns": 0}
 
-def add_to(b, inp, cr, cw, out, cost):
+def add_to(b, inp, cr, cw, out, cost, cache_saved=0.0):
     b["input"] += inp
     b["cacheRead"] += cr
     b["cacheWrite"] += cw
     b["output"] += out
     b["costUsd"] += cost
+    b["cacheSavedUsd"] += cache_saved
     b["turns"] += 1
 
 providers_out = {
@@ -206,6 +213,11 @@ providers_out = {
     "hermes": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
     "aider": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
     "kiro": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "cline": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "amp": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "droid": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "goose": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
+    "qwen": {"today": new_bucket(), "week": new_bucket(), "month": new_bucket()},
 }
 daily_keys = [(today_dt - datetime.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(29, -1, -1)]
 daily_map = {k: {"date": k, "costUsd": 0.0, "tokens": 0, "turns": 0} for k in daily_keys}
@@ -237,6 +249,7 @@ def record_turn(prov_id, ts, model, inp, cr, cw, out, proj):
     if str(model or "").startswith("<"):
         return
     cost = calc_cost(model, inp, cr, cw, out, ts)
+    cache_saved = calc_cache_saved(model, inp, cr, cw, ts)
     if ts >= day30_start:
         dkey = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
         drec = daily_map.get(dkey)
@@ -245,9 +258,9 @@ def record_turn(prov_id, ts, model, inp, cr, cw, out, proj):
             drec["tokens"] += tok
             drec["turns"] += 1
     if ts >= month_start:
-        add_to(providers_out[prov_id]["month"], inp, cr, cw, out, cost)
+        add_to(providers_out[prov_id]["month"], inp, cr, cw, out, cost, cache_saved)
     if ts >= week_start:
-        add_to(providers_out[prov_id]["week"], inp, cr, cw, out, cost)
+        add_to(providers_out[prov_id]["week"], inp, cr, cw, out, cost, cache_saved)
         mlabel = short_model(model)
         mrec = models_week.setdefault(mlabel, {"model": mlabel, "provider": prov_id, "costUsd": 0.0, "tokens": 0})
         mrec["costUsd"] += cost
@@ -260,7 +273,7 @@ def record_turn(prov_id, ts, model, inp, cr, cw, out, proj):
         prec["weekUsd"] += cost
         prec["weekTokens"] += tok
     if ts >= today_start:
-        add_to(providers_out[prov_id]["today"], inp, cr, cw, out, cost)
+        add_to(providers_out[prov_id]["today"], inp, cr, cw, out, cost, cache_saved)
         prec = projects.setdefault(proj, {
             "name": proj,
             "todayUsd": 0.0, "todayTokens": 0, "todayIn": 0, "todayCr": 0,
@@ -657,6 +670,212 @@ if os.path.isdir(kiro_sessions):
             except Exception:
                 continue
 
+# 11. Cline & Roo Code local task usage logs (VS Code / Cursor globalStorage)
+cline_bases = [
+    os.path.join(home, "Library", "Application Support", "Code", "User", "globalStorage"),
+    os.path.join(home, "Library", "Application Support", "Cursor", "User", "globalStorage"),
+    os.path.join(home, ".config", "Code", "User", "globalStorage"),
+    os.path.join(home, ".config", "Cursor", "User", "globalStorage"),
+]
+for base in cline_bases:
+    if not os.path.isdir(base):
+        continue
+    for ext_id in ("saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline"):
+        tasks_dir = os.path.join(base, ext_id, "tasks")
+        if not os.path.isdir(tasks_dir):
+            continue
+        for path in glob.glob(os.path.join(tasks_dir, "*", "ui_messages.json")):
+            try:
+                mtime = os.path.getmtime(path)
+                if mtime < earliest_cutoff - 3600:
+                    continue
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    items = json.load(f)
+            except Exception:
+                continue
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict) or item.get("say") != "api_req_started":
+                    continue
+                ts = parse_ts(item.get("ts")) or mtime
+                if ts < earliest_cutoff:
+                    continue
+                txt = item.get("text")
+                if not isinstance(txt, str) or '"tokensIn"' not in txt:
+                    continue
+                try:
+                    meta = json.loads(txt)
+                except Exception:
+                    continue
+                if not isinstance(meta, dict):
+                    continue
+                inp = int(meta.get("tokensIn") or 0)
+                out = int(meta.get("tokensOut") or 0)
+                cr = int(meta.get("cacheReads") or 0)
+                cw = int(meta.get("cacheWrites") or 0)
+                model = str(meta.get("model") or meta.get("apiModelId") or "cline")
+                if inp + cr + cw + out > 0:
+                    record_turn("cline", ts, model, inp, cr, cw, out, "cline")
+
+# 12. Amp local thread/session logs (~/.local/share/amp/threads/*.json, ~/.amp/sessions/**/*.jsonl)
+for amp_dir, pattern in (
+    (os.path.join(home, ".local", "share", "amp", "threads"), "*.json"),
+    (os.path.join(home, ".amp", "sessions"), "*.jsonl"),
+):
+    if not os.path.isdir(amp_dir):
+        continue
+    for path in glob.glob(os.path.join(amp_dir, "**", pattern), recursive=True):
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime < earliest_cutoff - 3600:
+                continue
+            if pattern == "*.json":
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    data = json.load(f)
+                items = data.get("messages") or [] if isinstance(data, dict) else []
+                proj = clean_project((data.get("cwd") if isinstance(data, dict) else None), "amp")
+            else:
+                items = []
+                proj = "amp"
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if '"usage"' not in line and "tokens" not in line:
+                            continue
+                        try:
+                            items.append(json.loads(line))
+                        except Exception:
+                            continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                u = item.get("usage")
+                if not isinstance(u, dict) and isinstance(item.get("message"), dict):
+                    u = item["message"].get("usage")
+                if not isinstance(u, dict):
+                    continue
+                ts = parse_ts(item.get("timestamp") or item.get("createdAt")) or mtime
+                if ts < earliest_cutoff:
+                    continue
+                model = str(item.get("model") or (item.get("message") or {}).get("model") or "amp")
+                inp = int(u.get("input_tokens") or u.get("inputTokens") or u.get("input") or 0)
+                cr = int(u.get("cache_read_input_tokens") or u.get("cacheReadInputTokens") or u.get("cacheRead") or 0)
+                cw = int(u.get("cache_creation_input_tokens") or u.get("cacheCreationInputTokens") or u.get("cacheWrite") or 0)
+                out = int(u.get("output_tokens") or u.get("outputTokens") or u.get("output") or 0)
+                if inp + cr + cw + out > 0:
+                    record_turn("amp", ts, model, inp, cr, cw, out, proj)
+        except Exception:
+            continue
+
+# 13. Factory Droid local JSONL sessions (~/.factory/sessions/**/*.jsonl)
+droid_dir = os.path.join(home, ".factory", "sessions")
+if os.path.isdir(droid_dir):
+    for path in glob.glob(os.path.join(droid_dir, "**", "*.jsonl"), recursive=True):
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime < earliest_cutoff - 3600:
+                continue
+            proj = "droid"
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if '"usage"' not in line and "tokens" not in line and '"cwd"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(d, dict):
+                        continue
+                    if d.get("cwd"):
+                        proj = clean_project(str(d["cwd"]), "droid")
+                    u = d.get("usage") or (d.get("message") or {}).get("usage") if isinstance(d.get("message"), dict) else d.get("usage")
+                    if not isinstance(u, dict):
+                        continue
+                    ts = parse_ts(d.get("timestamp") or d.get("created_at")) or mtime
+                    if ts < earliest_cutoff:
+                        continue
+                    model = str(d.get("model") or (d.get("message") or {}).get("model") or "droid")
+                    inp = int(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input") or 0)
+                    cr = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cacheRead") or 0)
+                    cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
+                    out = int(u.get("output_tokens") or u.get("completion_tokens") or u.get("output") or 0)
+                    if inp + cr + cw + out > 0:
+                        record_turn("droid", ts, model, inp, cr, cw, out, proj)
+        except OSError:
+            continue
+
+# 14. Goose local JSONL sessions (~/.local/share/goose/sessions, ~/.config/goose/sessions)
+for goose_dir in (
+    os.path.join(home, ".local", "share", "goose", "sessions"),
+    os.path.join(home, ".config", "goose", "sessions"),
+):
+    if not os.path.isdir(goose_dir):
+        continue
+    for path in glob.glob(os.path.join(goose_dir, "**", "*.jsonl"), recursive=True):
+        try:
+            mtime = os.path.getmtime(path)
+            if mtime < earliest_cutoff - 3600:
+                continue
+            proj = "goose"
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if "token" not in line and '"usage"' not in line and '"working_dir"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(d, dict):
+                        continue
+                    if d.get("working_dir"):
+                        proj = clean_project(str(d["working_dir"]), "goose")
+                    u = d.get("usage") or (d.get("metadata") or {}).get("usage") if isinstance(d.get("metadata"), dict) else d.get("usage")
+                    if not isinstance(u, dict):
+                        continue
+                    ts = parse_ts(d.get("created") or d.get("timestamp")) or mtime
+                    if ts < earliest_cutoff:
+                        continue
+                    model = str(d.get("model") or "goose")
+                    inp = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
+                    cr = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or 0)
+                    cw = int(u.get("cache_creation_input_tokens") or 0)
+                    out = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
+                    if inp + cr + cw + out > 0:
+                        record_turn("goose", ts, model, inp, cr, cw, out, proj)
+        except OSError:
+            continue
+
+# 15. Qwen Code local session JSON logs (~/.qwen/tmp/*/chats/session-*.json)
+qwen_tmp = os.path.join(home, ".qwen", "tmp")
+if os.path.isdir(qwen_tmp):
+    for path in glob.glob(os.path.join(qwen_tmp, "*", "chats", "session-*.json")):
+        try:
+            if os.path.getmtime(path) < earliest_cutoff - 3600:
+                continue
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        proj = clean_project(data.get("cwd") or data.get("projectRoot"), "qwen")
+        for msg in data.get("messages") or []:
+            if not isinstance(msg, dict):
+                continue
+            tok = msg.get("tokens")
+            if not isinstance(tok, dict):
+                continue
+            ts = parse_ts(msg.get("timestamp") or data.get("lastUpdated") or data.get("startTime"))
+            if ts < earliest_cutoff:
+                continue
+            model = msg.get("model") or data.get("model") or "qwen"
+            cr = int(tok.get("cached") or 0)
+            raw_in = int(tok.get("input") or 0)
+            inp = max(0, raw_in - cr)
+            out = int(tok.get("output") or 0) + int(tok.get("thoughts") or 0)
+            if inp + cr + out > 0:
+                record_turn("qwen", ts, model, inp, cr, 0, out, proj)
+
 def finalize_bucket(b):
     total_tok = b["input"] + b["cacheRead"] + b["cacheWrite"] + b["output"]
     in_total = b["input"] + b["cacheRead"] + b["cacheWrite"]
@@ -669,6 +888,7 @@ def finalize_bucket(b):
         "output": b["output"],
         "cacheHitPct": cache_pct,
         "costUsd": round(b["costUsd"], 2),
+        "cacheSavedUsd": round(b["cacheSavedUsd"], 2),
         "turns": b["turns"],
     }
 
@@ -677,7 +897,7 @@ total_week = new_bucket()
 total_month = new_bucket()
 out_prov = {}
 for k, v in providers_out.items():
-    for field in ("input", "cacheRead", "cacheWrite", "output", "costUsd", "turns"):
+    for field in ("input", "cacheRead", "cacheWrite", "output", "costUsd", "cacheSavedUsd", "turns"):
         total_today[field] += v["today"][field]
         total_week[field] += v["week"][field]
         total_month[field] += v["month"][field]

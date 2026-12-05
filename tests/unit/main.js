@@ -340,7 +340,7 @@ SUITES.analyticsAndAlerts = (assert) => {
 
   const wrappedRedacted = buildWeeklyWrapped({
     localTokens: {
-      week: { tokens: 12000000, turns: 120, cacheHitPct: 94, costUsd: 42.5 },
+      week: { tokens: 12000000, turns: 120, cacheHitPct: 94, costUsd: 42.5, cacheSavedUsd: 88.2 },
       month: { costUsd: 160.0 },
       topModels: [{ model: "claude-sonnet-4-6", costUsd: 35.0 }],
       topProjects: [{ name: "secret-repo", costUsd: 30.0 }],
@@ -351,7 +351,7 @@ SUITES.analyticsAndAlerts = (assert) => {
     now: Date.UTC(2026, 11, 2, 12, 0, 0),
     redact: true,
   });
-  assert(wrappedRedacted.includes("1.6x value") && wrappedRedacted.includes("$6.40 saved") && !wrappedRedacted.includes("secret-repo"), "Weekly Wrapped includes ROI and local savings while hiding repos when redacted");
+  assert(wrappedRedacted.includes("1.6x value") && wrappedRedacted.includes("$6.40 saved") && wrappedRedacted.includes("$88.20 via cache") && !wrappedRedacted.includes("secret-repo"), "Weekly Wrapped includes ROI, cache savings, and local savings while hiding repos when redacted");
 };
 
 SUITES.switching = (assert) => {

@@ -533,81 +533,118 @@ export function renderLayoutSetupCard(view, t) {
     );
 }
 
+const SETTINGS_TABS = [
+  { id: "general", label: "General" },
+  { id: "alerts", label: "Alerts & Privacy" },
+  { id: "profiles", label: "Profiles" },
+];
+
 export function renderSettingsView(view, t) {
   const stop = (_e, cx) => cx.stop_propagation();
   const prefs = view.readPrefs();
   const visibleIds = new Set(view.visibleProviders().map((p) => p.id));
   const { allAccounts, error: configError } = view.readCustomAccountsState();
   const machineOptions = ["local", ...view.availableMachines(), "*"];
+  const activeTab = SETTINGS_TABS.some((x) => x.id === view.settingsTab) ? view.settingsTab : "general";
 
-  return v_flex()
-    .gap(12)
-    .child(renderLayoutSetupCard(view, t))
-    .child(renderAlertsCard(view, t))
-    .child(renderPrivacyCard(view, t))
+  const tabBar = h_flex()
+    .id("settings-tab-bar")
+    .p(3)
+    .gap(4)
+    .rounded(9)
+    .bg(t.surface)
+    .border(1)
+    .border_color(t.border)
+    .children(
+      SETTINGS_TABS.map((tab) => {
+        const active = activeTab === tab.id;
+        const countSuffix = tab.id === "profiles" && allAccounts.length > 0 ? ` (${allAccounts.length})` : "";
+        return div()
+          .id(`settings-tab-${tab.id}`)
+          .flex_1()
+          .h(26)
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded(6)
+          .bg(active ? t.selected : t.surface)
+          .border(1)
+          .border_color(active ? t.accent : t.surface)
+          .text_size(11.5)
+          .font_medium()
+          .text_color(active ? t.foreground : t.muted)
+          .cursor_pointer()
+          .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => {
+            view.settingsTab = tab.id;
+            cx.notify();
+          })
+          .child(`${tab.label}${countSuffix}`);
+      }),
+    );
+
+  const visibleProvidersCard = v_flex()
+    .p(12)
+    .gap(8)
+    .rounded(10)
+    .bg(t.surface)
+    .border(1)
+    .border_color(t.border)
     .child(
-      v_flex()
-        .p(12)
-        .gap(8)
-        .rounded(10)
-        .bg(t.surface)
-        .border(1)
-        .border_color(t.border)
+      h_flex()
+        .items_center()
+        .justify_between()
         .child(
-          h_flex()
-            .items_center()
-            .justify_between()
-            .child(
-              div()
-                .text_size(12.5)
-                .font_semibold()
-                .text_color(t.foreground)
-                .child("Visible Providers"),
-            )
-            .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(div().text_size(10).text_color(t.dim).child("Also via + in tab bar · drag tabs to reorder"))
-                .child(
-                  settingsButton("settings-reset-order", "Reset order", t, {
-                    disabled: view.readPrefs().providerOrder.length === 0,
-                    onClick: (cx) => view.resetProviderOrder(cx),
-                  }),
-                ),
-            ),
+          div()
+            .text_size(12.5)
+            .font_semibold()
+            .text_color(t.foreground)
+            .child("Visible Providers"),
         )
         .child(
           h_flex()
-            .gap(5)
-            .flex_wrap()
-            .children(
-              providersByName().map((p) => {
-                const on = visibleIds.has(p.id);
-                return h_flex()
-                  .id(`settings-prov-${p.id}`)
-                  .h(24)
-                  .px(8)
-                  .gap(4)
-                  .items_center()
-                  .rounded(6)
-                  .border(1)
-                  .border_color(on ? t.accent : t.border)
-                  .bg(on ? t.selected : t.background)
-                  .text_size(11)
-                  .text_color(on ? t.foreground : t.dim)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
-                  .on_mouse_down("left", stop)
-                  .on_click((_e, cx) => view.toggleProviderVisibility(p.id, cx))
-                  .child(on ? "✓" : "+")
-                  .child(p.shortName);
+            .gap(8)
+            .items_center()
+            .child(div().text_size(10).text_color(t.dim).child("Also via + in tab bar · drag tabs to reorder"))
+            .child(
+              settingsButton("settings-reset-order", "Reset order", t, {
+                disabled: view.readPrefs().providerOrder.length === 0,
+                onClick: (cx) => view.resetProviderOrder(cx),
               }),
             ),
         ),
     )
     .child(
-      v_flex()
+      h_flex()
+        .gap(5)
+        .flex_wrap()
+        .children(
+          providersByName().map((p) => {
+            const on = visibleIds.has(p.id);
+            return h_flex()
+              .id(`settings-prov-${p.id}`)
+              .h(24)
+              .px(8)
+              .gap(4)
+              .items_center()
+              .rounded(6)
+              .border(1)
+              .border_color(on ? t.accent : t.border)
+              .bg(on ? t.selected : t.background)
+              .text_size(11)
+              .text_color(on ? t.foreground : t.dim)
+              .cursor_pointer()
+              .hover((s) => s.bg(on ? t.selected : t.hover).text_color(t.foreground))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => view.toggleProviderVisibility(p.id, cx))
+              .child(on ? "✓" : "+")
+              .child(p.shortName);
+          }),
+        ),
+    );
+
+  const barAndRoiCard = v_flex()
         .p(12)
         .gap(10)
         .rounded(10)
@@ -802,10 +839,9 @@ export function renderSettingsView(view, t) {
                 : `${base} Custom overrides can be added under "prices" in ${ACCOUNTS_FILENAME}.`;
             })(),
           ),
-        )
-    )
-    .child(
-      v_flex()
+        );
+
+  const addProfileCard = v_flex()
         .p(12)
         .gap(10)
         .rounded(10)
@@ -970,10 +1006,9 @@ export function renderSettingsView(view, t) {
                 .on_click((_e, cx) => view.addDraftProfile(cx))
                 .child(view.savingProfile ? "Saving…" : "Save Profile"),
             ),
-        ),
-    )
-    .child(
-      v_flex()
+        );
+
+  const configuredProfilesCard = v_flex()
         .p(12)
         .gap(8)
         .rounded(10)
@@ -1106,6 +1141,17 @@ export function renderSettingsView(view, t) {
                   ),
               );
           }),
-        ),
-    );
+        );
+
+  const root = v_flex().gap(12).child(tabBar);
+  if (activeTab === "alerts") {
+    return root.child(renderAlertsCard(view, t)).child(renderPrivacyCard(view, t));
+  }
+  if (activeTab === "profiles") {
+    return root.child(addProfileCard).child(configuredProfilesCard);
+  }
+  return root
+    .child(renderLayoutSetupCard(view, t))
+    .child(visibleProvidersCard)
+    .child(barAndRoiCard);
 }
