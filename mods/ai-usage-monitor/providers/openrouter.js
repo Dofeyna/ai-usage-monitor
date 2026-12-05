@@ -1,6 +1,6 @@
 import { clampFraction, formatPercent } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
-import { helperExitError } from "./claude.js";
+import { helperExitError } from "./runtime.js";
 
 // Queries OpenRouter's read-only /api/v1/credits and /api/v1/auth/key endpoints.
 // Discovers OPENROUTER_API_KEY from env or ~/.openrouter/api_key (or profile configDir).

@@ -7,7 +7,7 @@
 // session's sub-agent logs. Codex: the rollout whose session_meta has the
 // process's folder and starts when the process started (or the id passed to
 // `codex resume`).
-import { helperExitError } from "./claude.js";
+import { helperExitError } from "./runtime.js";
 import { parseJsonPayload, runPython } from "./runtime.js";
 import { PRICING_PY, SCAN_PY } from "./localTokens.js";
 

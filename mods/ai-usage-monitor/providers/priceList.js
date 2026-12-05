@@ -1,4 +1,4 @@
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Current API list prices from models.dev (an open, community-maintained model
 // catalogue: https://github.com/sst/models.dev). Fetched on this computer at most
@@ -85,7 +85,7 @@ export async function fetchPriceList({ exec, etag = "" }) {
   // A public catalogue: always fetched locally, never on a remote machine.
   const res = await runPython(exec, null, PRICE_LIST_SCRIPT, [JSON.stringify({ url: PRICE_LIST_URL, etag })], 30000);
   if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || "").trim().split("\n").pop() || `price list helper exited ${res.code}`);
+    throw helperExitError(res, "Price list");
   }
   const payload = parseJsonPayload(res.stdout, "price list");
   if (payload.notModified) return { notModified: true };

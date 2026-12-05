@@ -276,10 +276,9 @@ async function withPrivateTextFile(exec, writeTextFile, directory, content, useF
   const staging = `${tempDir}/content`;
   let failed = false;
   try {
-    // Create the staging file 0600 before Herdr's writer fills it, then make
-    // sure it is still a private regular file (whatever mode the writer uses).
-    const made = await exec("/bin/sh", ["-c", 'umask 077 && : > "$1"', "--", staging], { timeout: 5000 });
-    if (made.code !== 0) throw new Error("Could not create a private output file");
+    // The folder is 0700 (mktemp -d under umask 077), so nobody else can open
+    // the file while it exists; Herdr's writer creates it (null = new file),
+    // then it must be a regular file and is made 0600 before use.
     await writeTextFile(staging, content, null);
     const priv = await exec("/bin/sh", [
       "-c", '[ -f "$1" ] && [ ! -L "$1" ] && chmod 600 "$1"', "--", staging,

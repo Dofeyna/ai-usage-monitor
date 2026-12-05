@@ -1,6 +1,6 @@
 import { clampFraction, formatPercent, parseResetTime, windowKeyFromMinutes } from "../format.js";
 import { parseJsonPayload, runPython } from "./runtime.js";
-import { helperExitError } from "./claude.js";
+import { helperExitError } from "./runtime.js";
 
 // Queries Codex's official JSON-RPC app-server (`account/rateLimits/read`) over stdio
 // so Codex handles token refresh and backend auth itself without burning any tokens.

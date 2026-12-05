@@ -1,5 +1,5 @@
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Queries DeepSeek's official read-only /user/balance endpoint using DEEPSEEK_API_KEY
 // or ~/.deepseek/api_key (zero tokens consumed).
@@ -130,8 +130,7 @@ export const deepseekProvider = {
 
     const res = await runPython(exec, machine, DEEPSEEK_FETCH_SCRIPT, [], 15000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `DeepSeek helper exited with code ${res.code}`);
+      throw helperExitError(res, "DeepSeek");
     }
     const payload = parseJsonPayload(res.stdout, "deepseek balance");
     if (!payload.ok) {

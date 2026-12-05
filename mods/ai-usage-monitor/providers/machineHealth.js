@@ -1,5 +1,5 @@
 import { parseJsonPayload, runPython } from "./runtime.js";
-import { helperExitError } from "./claude.js";
+import { helperExitError } from "./runtime.js";
 
 const HEALTH_SCRIPT = `
 import json, os, re, shutil, subprocess, sys

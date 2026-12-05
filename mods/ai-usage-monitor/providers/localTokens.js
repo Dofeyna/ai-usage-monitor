@@ -1,4 +1,4 @@
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, helperExitError } from "./runtime.js";
 
 // Parses local Claude Code, Codex, and Antigravity numeric token usage logs on-device
 // (never reads prompt text — only numeric token counters, model names, timestamps, and
@@ -1091,7 +1091,7 @@ print(json.dumps({
 export async function fetchLocalTokens({ exec, machine, prices = null }) {
   const res = await runPython(exec, machine, LOCAL_TOKENS_SCRIPT, [JSON.stringify({ prices: prices || {} })], 20000);
   if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || "").trim() || `local tokens helper exited ${res.code}`);
+    throw helperExitError(res, "Local tokens");
   }
   const payload = parseJsonPayload(res.stdout, "local tokens");
   return {

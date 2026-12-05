@@ -1,5 +1,5 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Queries OpenCode Go rolling/weekly/monthly quotas and/or OpenCode Zen credit
 // balance using existing local OpenCode credentials (opencode.db, auth.json, or
@@ -306,8 +306,7 @@ export const opencodeProvider = {
     }
     const res = await runPython(exec, machine, OPENCODE_FETCH_SCRIPT, [], 15000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `OpenCode helper exited with code ${res.code}`);
+      throw helperExitError(res, "OpenCode");
     }
     const payload = parseJsonPayload(res.stdout, "opencode usage");
     if (!payload.ok) {
