@@ -34,10 +34,29 @@ Options:
   --all                  Probe all 16 providers (default: core 4 + configured profiles)
   --local-tokens         Opt-in: parse local CLI logs for today/7d/MTD spend & cache savings
   --incidents            Also query public provider status pages
-  --show-identities      Include account emails/names (off by default)
+  --show-identities      Include account emails/names in table and JSON output (off by default)
   --config-dir <dir>     Herdr config dir (default: ~/.config/herdr-app)
   -h, --help             Show this help
+
+Exit status:
+  0   at least one provider reported (failures are listed on stderr / in JSON "errors")
+  1   every selected provider failed, or an unexpected error
+  2   invalid arguments
+  78  ai-usage-accounts.json is unreadable or invalid, or a profile's credential reference is unavailable
 `);
+}
+
+/** Provider text (plans, summaries, errors) printed without control characters or escape sequences. */
+const tty = (s) => String(s ?? "").replace(/[\u0000-\u001f\u007f\u0080-\u009f]+/g, " ");
+
+const EXIT_FAILED = 1;
+const EXIT_USAGE = 2;
+const EXIT_CONFIG = 78;
+
+class UsageError extends Error {}
+
+function splitIds(value) {
+  return value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
 }
 
 function parseArgs(argv) {
@@ -51,6 +70,13 @@ function parseArgs(argv) {
     configDir: path.join(os.homedir(), ".config", "herdr-app"),
     help: false,
   };
+  // An option's value is the next argument, unless that is missing or is
+  // itself an option (so `--config-dir --json` is an error, not a folder).
+  const valueOf = (name, i) => {
+    const v = argv[i + 1];
+    if (v === undefined || v === "" || v.startsWith("-")) throw new UsageError(`${name} needs a value`);
+    return v;
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") opts.help = true;
@@ -63,19 +89,21 @@ function parseArgs(argv) {
     else if (a === "--local-tokens") opts.localTokens = true;
     else if (a === "--incidents") opts.incidents = true;
     else if (a === "--show-identities") opts.showIdentities = true;
-    else if (a === "--providers" && argv[i + 1]) {
-      opts.providers = argv[++i].split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-    } else if (a.startsWith("--providers=")) {
-      opts.providers = a.slice("--providers=".length).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
-    } else if (a === "--config-dir" && argv[i + 1]) {
-      opts.configDir = argv[++i];
-    } else if (a.startsWith("--config-dir=")) {
-      opts.configDir = a.slice("--config-dir=".length);
-    } else {
-      console.error(`Unknown option: ${a}`);
-      process.exit(2);
+    else if (a === "--providers") opts.providers = splitIds(valueOf(a, i++));
+    else if (a.startsWith("--providers=")) opts.providers = splitIds(a.slice("--providers=".length));
+    else if (a === "--config-dir") opts.configDir = valueOf(a, i++);
+    else if (a.startsWith("--config-dir=")) opts.configDir = a.slice("--config-dir=".length);
+    else throw new UsageError(`Unknown option: ${a}`);
+  }
+  if (opts.providers) {
+    if (!opts.providers.length) throw new UsageError("--providers needs at least one provider ID");
+    const known = new Set(PROVIDERS.map((p) => p.id));
+    const unknown = opts.providers.filter((id) => !known.has(id));
+    if (unknown.length) {
+      throw new UsageError(`Unknown provider: ${unknown.join(", ")}. Known: ${[...known].join(", ")}`);
     }
   }
+  if (!opts.configDir.trim()) throw new UsageError("--config-dir needs a value");
   return opts;
 }
 
@@ -83,13 +111,19 @@ function parseArgs(argv) {
 function nodeExec(cmd, args = [], opts = {}) {
   const timeout = typeof opts.timeout === "number" ? opts.timeout : 25000;
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout, maxBuffer: 10 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(cmd, args, { timeout, maxBuffer: 10 * 1024 * 1024, cwd: opts.cwd || os.homedir() }, (err, stdout, stderr) => {
       if (!err) {
         resolve({ code: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
         return;
       }
+      // Keep "not found" (127) and "timed out" (124) apart from a command
+      // that ran and failed, like a shell does; runPython relies on 127.
       if (err.code === "ENOENT") {
         resolve({ code: 127, stdout: String(stdout ?? ""), stderr: `${cmd}: command not found` });
+        return;
+      }
+      if (err.killed && err.signal) {
+        resolve({ code: 124, stdout: String(stdout ?? ""), stderr: `${cmd}: timed out after ${timeout} ms` });
         return;
       }
       const code = typeof err.code === "number" ? err.code : 1;
@@ -98,24 +132,45 @@ function nodeExec(cmd, args = [], opts = {}) {
   });
 }
 
+/** A missing file reads as null; any other failure (permissions, a folder) throws. */
 async function nodeReadTextFile(filePath) {
   try {
     return await readFile(filePath, "utf8");
-  } catch {
-    return null;
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
   }
 }
 
+const isCredentialError = (message) => /^Credential reference unavailable: /.test(message || "");
+
+function profileName(entry) {
+  return entry.isDefault ? "default" : entry.label || entry.id;
+}
+
 async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+  let opts;
+  try {
+    opts = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    if (!(err instanceof UsageError)) throw err;
+    console.error(`${err.message}\nRun with --help for usage.`);
+    return EXIT_USAGE;
+  }
   if (opts.help) {
     usage();
-    return;
+    return 0;
   }
 
-  setShowEmails(opts.showIdentities);
+  // Identities are only asked of providers when the output can show them.
+  const showIdentities = opts.showIdentities && (opts.mode === "table" || opts.mode === "json");
+  setShowEmails(showIdentities);
   const homeDir = os.homedir();
   const cfg = await loadAccountsConfig(nodeReadTextFile, opts.configDir);
+  if (cfg.error) {
+    console.error(cfg.error);
+    return EXIT_CONFIG;
+  }
   const customPrices = Object.keys(cfg.customPrices || {}).length ? cfg.customPrices : null;
 
   if (opts.mode === "wrapped") {
@@ -129,7 +184,7 @@ async function main() {
         redact: !opts.showIdentities,
       }),
     );
-    return;
+    return 0;
   }
 
   let selectedProviders;
@@ -150,16 +205,17 @@ async function main() {
       jobs.push(
         (async () => {
           try {
+            // Fetchers read configDir, env (credential references, regions)
+            // and labels from `profile`, exactly as the mod passes them.
             const snap = await provider.fetch({
               exec: nodeExec,
               home: () => homeDir,
               readTextFile: nodeReadTextFile,
               machine: null,
-              configDir: entry.configDir,
-              env: entry.env,
-              includeIdentity: opts.showIdentities,
+              profile: entry,
+              includeIdentity: showIdentities,
             });
-            if (snap?.account && !opts.showIdentities) {
+            if (snap?.account && !showIdentities) {
               snap.account = stripIdentity(snap.account);
             }
             return { ok: true, provider, entry, snap };
@@ -179,7 +235,9 @@ async function main() {
   const [results, localTokens, incidents] = await Promise.all([
     Promise.all(jobs),
     opts.localTokens
-      ? fetchLocalTokens({ exec: nodeExec, machine: null, prices: customPrices }).catch(() => null)
+      ? fetchLocalTokens({ exec: nodeExec, machine: null, prices: customPrices }).catch((err) => ({
+          error: describeProviderError(err?.message || String(err)),
+        }))
       : Promise.resolve(null),
     opts.incidents
       ? fetchProviderIncidents({ exec: nodeExec, providerIds: selectedProviders.map((p) => p.id) }).catch(() => ({}))
@@ -188,6 +246,13 @@ async function main() {
 
   const now = Date.now();
   const live = results.filter((r) => r.ok && r.snap);
+  const failed = results.filter((r) => !r.ok);
+  const localTokensError = localTokens?.error || null;
+  const tokens = localTokensError ? null : localTokens;
+
+  let status = 0;
+  if (failed.some((r) => isCredentialError(r.error))) status = EXIT_CONFIG;
+  else if (results.length > 0 && live.length === 0) status = EXIT_FAILED;
 
   if (opts.mode === "json") {
     const doc = {
@@ -196,8 +261,9 @@ async function main() {
         provider: provider.id,
         code: provider.code,
         name: provider.name,
-        profile: entry.isDefault ? "default" : entry.label || entry.id,
+        profile: profileName(entry),
         plan: snap.account?.plan || null,
+        ...(showIdentities && snap.account ? { account: { email: snap.account.email || null, name: snap.account.name || null } } : {}),
         summary: snap.summary,
         lowestRemainingPct: Math.round(clampFraction(snap.lowestRemaining) * 100),
         nextResetIso: snap.nextResetMs ? new Date(snap.nextResetMs).toISOString() : null,
@@ -211,20 +277,30 @@ async function main() {
           })),
         ),
       })),
-      ...(localTokens
+      errors: [
+        ...failed.map(({ provider, entry, error }) => ({ provider: provider.id, profile: profileName(entry), error })),
+        ...(localTokensError ? [{ provider: "local-tokens", profile: null, error: localTokensError }] : []),
+      ],
+      ...(tokens
         ? {
             localTokens: {
-              today: localTokens.today,
-              week: localTokens.week,
-              month: localTokens.month,
-              topModels: localTokens.topModels,
+              today: tokens.today,
+              week: tokens.week,
+              month: tokens.month,
+              topModels: tokens.topModels,
             },
           }
         : {}),
     };
     console.log(JSON.stringify(doc, null, 2));
-    return;
+    return status;
   }
+
+  for (const { provider, entry, error } of failed) {
+    const prof = entry.isDefault ? "" : ` (${entry.label || entry.id})`;
+    console.error(tty(`${provider.shortName}${prof}: ${error}`));
+  }
+  if (localTokensError) console.error(tty(`Local tokens: ${localTokensError}`));
 
   if (opts.mode === "line") {
     const parts = live.map(({ provider, entry, snap }) => {
@@ -234,11 +310,11 @@ async function main() {
         : "";
       return `${label} ${snap.summary}${reset}`;
     });
-    if (localTokens && localTokens.today?.costUsd > 0) {
-      parts.push(`$${localTokens.today.costUsd.toFixed(2)}/d`);
+    if (tokens && tokens.today?.costUsd > 0) {
+      parts.push(`$${tokens.today.costUsd.toFixed(2)}/d`);
     }
-    console.log(parts.join(" · ") || "AI Usage: none");
-    return;
+    console.log(tty(parts.join(" · ")) || "AI Usage: none");
+    return status;
   }
 
   if (!live.length) {
@@ -248,18 +324,25 @@ async function main() {
       const prof = entry.isDefault ? "" : ` (${entry.label || entry.id})`;
       const reset = snap.nextResetMs && snap.nextResetMs > now ? `  resets in ${formatDuration(snap.nextResetMs - now)}` : "";
       const plan = snap.account?.plan ? `  [${snap.account.plan}]` : "";
-      console.log(`${provider.shortName.padEnd(14)}${prof}  ${String(snap.summary).padStart(5)}${reset}${plan}`);
+      const who = showIdentities && (snap.account?.email || snap.account?.name) ? `  ${snap.account.email || snap.account.name}` : "";
+      console.log(tty(`${provider.shortName.padEnd(14)}${prof}  ${String(snap.summary).padStart(5)}${reset}${plan}${who}`));
     }
   }
-  if (localTokens && localTokens.week?.tokens > 0) {
-    const saved = localTokens.week.cacheSavedUsd >= 0.5 ? ` · cache saved $${localTokens.week.cacheSavedUsd.toFixed(2)}` : "";
+  if (tokens && tokens.week?.tokens > 0) {
+    const saved = tokens.week.cacheSavedUsd >= 0.5 ? ` · cache saved $${tokens.week.cacheSavedUsd.toFixed(2)}` : "";
     console.log(
-      `\nLocal tokens: $${localTokens.today.costUsd.toFixed(2)} today (${formatTokensCompact(localTokens.today.tokens)} tok) · $${localTokens.week.costUsd.toFixed(2)} / 7d (${localTokens.week.cacheHitPct}% cache${saved}) · MTD $${localTokens.month.costUsd.toFixed(2)}`,
+      `\nLocal tokens: $${tokens.today.costUsd.toFixed(2)} today (${formatTokensCompact(tokens.today.tokens)} tok) · $${tokens.week.costUsd.toFixed(2)} / 7d (${tokens.week.cacheHitPct}% cache${saved}) · MTD $${tokens.month.costUsd.toFixed(2)}`,
     );
   }
+  return status;
 }
 
-main().catch((err) => {
-  console.error(err?.message || String(err));
-  process.exit(1);
-});
+main().then(
+  (code) => {
+    process.exitCode = code;
+  },
+  (err) => {
+    console.error(err?.message || String(err));
+    process.exitCode = EXIT_FAILED;
+  },
+);

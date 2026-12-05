@@ -1,4 +1,5 @@
 import { parseJsonPayload, runPython } from "./runtime.js";
+import { helperExitError } from "./claude.js";
 
 const HEALTH_SCRIPT = `
 import json, os, re, shutil, subprocess, sys
@@ -105,7 +106,7 @@ def get_disk():
     except Exception:
         return None
 
-def get_tailscale(include_ip):
+def tailscale_bins():
     bins = []
     found = shutil.which("tailscale")
     if found:
@@ -114,13 +115,28 @@ def get_tailscale(include_ip):
         app_bin = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
         if os.path.isfile(app_bin):
             bins.append(app_bin)
+    return bins
+
+def get_tailscale(include_ip):
+    bins = tailscale_bins()
+    if not include_ip:
+        # Identities hidden: probe connectivity only. 'tailscale status' exits 0
+        # when the node is up; its output (peers, addresses) is discarded unread,
+        # and no interface address is looked up.
+        for b in bins:
+            try:
+                r = subprocess.run([b, "status"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+                return {"connected": True, "ip": None} if r.returncode == 0 else None
+            except Exception:
+                pass
+        return None
     for b in bins:
         try:
             r = subprocess.run([b, "ip", "-4"], capture_output=True, text=True, timeout=2)
             if r.returncode == 0:
                 ip = (r.stdout.strip().splitlines() or [""])[0].strip()
                 if re.fullmatch(r"\\d+\\.\\d+\\.\\d+\\.\\d+", ip):
-                    return {"connected": True, "ip": ip if include_ip else None}
+                    return {"connected": True, "ip": ip}
         except Exception:
             pass
     # Fallback: detect utun Tailscale CGNAT address (100.64.0.0/10) via ifconfig
@@ -128,7 +144,7 @@ def get_tailscale(include_ip):
         r = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=2)
         if r.returncode == 0:
             for m in re.finditer(r"inet\\s+(100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.\\d+\\.\\d+)", r.stdout):
-                return {"connected": True, "ip": m.group(1) if include_ip else None}
+                return {"connected": True, "ip": m.group(1)}
     except Exception:
         pass
     return None
@@ -147,9 +163,7 @@ print(json.dumps({
 
 export async function fetchMachineHealth({ exec, machine, includeIp = false }) {
   const res = await runPython(exec, machine, HEALTH_SCRIPT, [includeIp ? "1" : "0"], 10000);
-  if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || "").trim() || `health check exited ${res.code}`);
-  }
+  if (res.code !== 0) throw helperExitError(res, "Machine health");
   const payload = parseJsonPayload(res.stdout, "machine health");
   return {
     machine: machine || null,
@@ -158,6 +172,8 @@ export async function fetchMachineHealth({ exec, machine, includeIp = false }) {
     mem: payload.mem || null,
     swap: payload.swap || null,
     disk: payload.disk || null,
-    tailscale: payload.tailscale || null,
+    tailscale: payload.tailscale
+      ? { connected: payload.tailscale.connected === true, ip: includeIp && typeof payload.tailscale.ip === "string" ? payload.tailscale.ip : null }
+      : null,
   };
 }

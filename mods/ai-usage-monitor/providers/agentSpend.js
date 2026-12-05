@@ -7,20 +7,23 @@
 // session's sub-agent logs. Codex: the rollout whose session_meta has the
 // process's folder and starts when the process started (or the id passed to
 // `codex resume`).
+import { helperExitError } from "./claude.js";
 import { parseJsonPayload, runPython } from "./runtime.js";
-import { PRICING_PY } from "./localTokens.js";
+import { PRICING_PY, SCAN_PY } from "./localTokens.js";
 
-const AGENT_SPEND_SCRIPT = `
-import datetime, glob, json, os, re, subprocess, sys, time
+export const AGENT_SPEND_SCRIPT = `
+import datetime, json, os, re, subprocess, sys, time
 ${PRICING_PY}
+${SCAN_PY}
+SCAN_SECONDS = 6.0  # well under the 18 s helper timeout
 
 req = json.loads(sys.argv[1])
-LIVE_PRICES.update(req.get("prices") or {})
+LIVE_PRICES.update(obj(req.get("prices")))
 home = os.path.expanduser("~")
 
 def expand(dirs, default):
     out = []
-    for d in (dirs or []) + [default]:
+    for d in [x for x in (dirs if isinstance(dirs, list) else []) if isinstance(x, str)] + [default]:
         p = os.path.expanduser(d)
         if p not in out and os.path.isdir(p):
             out.append(p)
@@ -31,7 +34,7 @@ codex_dirs = expand(req.get("codexDirs"), os.environ.get("CODEX_HOME") or "~/.co
 
 def proc_start(pid):
     try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5).stdout.strip()
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5, env=dict(os.environ, LC_ALL="C", LANG="C")).stdout.strip()
         return time.mktime(time.strptime(" ".join(out.split()), "%a %b %d %H:%M:%S %Y")) if out else 0.0
     except Exception:
         return 0.0
@@ -105,51 +108,43 @@ def add(b, model, inp, cr, cw, out, ts):
 
 def claude_files(pid):
     for d in claude_dirs:
-        try:
-            sid = json.load(open(os.path.join(d, "sessions", "%d.json" % int(pid)))).get("sessionId")
-        except Exception:
+        sid = text(obj(read_json_file(os.path.join(d, "sessions", "%d.json" % int(pid)), 1024 * 1024)).get("sessionId"))
+        if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", sid):
             continue
-        if not sid or not re.match(r"^[0-9a-fA-F-]{8,}$", str(sid)):
-            continue
-        main_files = glob.glob(os.path.join(d, "projects", "*", sid + ".jsonl"))
-        sub_files = glob.glob(os.path.join(d, "projects", "*", sid, "subagents", "*.jsonl"))
+        main_files = find_files(d, "projects/*/" + sid + ".jsonl")
+        sub_files = find_files(d, "projects/*/" + sid + "/subagents/*.jsonl")
         if main_files or sub_files:
             return main_files, sub_files
     return [], []
+
+# Records: [dedupe key, ts, model, input, cache_read, cache_write, output, cache ttl ms]
+def h_claude_spend(d, path):
+    msg = obj(d.get("message"))
+    u = msg.get("usage")
+    if not isinstance(u, dict):
+        return []
+    model = text(msg.get("model")) or "claude"
+    if model.startswith("<"):
+        return []
+    ts = parse_ts(d.get("timestamp"))
+    mid = text(msg.get("id")) or text(d.get("uuid")) or "%s:%s" % (path, ts)
+    inp = num(u.get("input_tokens"))
+    cr = num(u.get("cache_read_input_tokens"))
+    cw = num(u.get("cache_creation_input_tokens"))
+    out = num(u.get("output_tokens"))
+    cc = u.get("cache_creation")
+    ttl = 3600000 if isinstance(cc, dict) and num(cc.get("ephemeral_1h_input_tokens")) > 0 else (300000 if (cr > 0 or cw > 0) else 0)
+    return [[mid, ts, model, inp, cr, cw, out, ttl]]
 
 def claude_usage(main_files, sub_files):
     b = bucket()
     seen = {}
     for is_main, files in ((True, main_files), (False, sub_files)):
-        for path in files:
-            try:
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        if '"usage"' not in line:
-                            continue
-                        try:
-                            d = json.loads(line)
-                        except Exception:
-                            continue
-                        msg = d.get("message")
-                        u = msg.get("usage") if isinstance(msg, dict) else None
-                        if not isinstance(u, dict):
-                            continue
-                        model = msg.get("model") or "claude"
-                        if str(model).startswith("<"):
-                            continue
-                        mid = msg.get("id") or d.get("uuid") or "%s:%s" % (path, d.get("timestamp"))
-                        inp = int(u.get("input_tokens") or 0)
-                        cr = int(u.get("cache_read_input_tokens") or 0)
-                        cw = int(u.get("cache_creation_input_tokens") or 0)
-                        out = int(u.get("output_tokens") or 0)
-                        ts = parse_ts(d.get("timestamp"))
-                        cc = u.get("cache_creation")
-                        ttl = 3600000 if isinstance(cc, dict) and int(cc.get("ephemeral_1h_input_tokens") or 0) > 0 else (300000 if (cr > 0 or cw > 0) else 0)
-                        seen[mid] = (is_main, model, inp, cr, cw, out, ts, ttl)
-            except OSError:
-                continue
-    for is_main, model, inp, cr, cw, out, ts, ttl in seen.values():
+        for path, st in files:
+            for r in scan_lines(state, "claude|" + path, path, st, lambda d, ctx, p=path: h_claude_spend(d, p), {}, [b'"usage"']):
+                seen[r[0]] = (is_main, r)
+    for is_main, r in seen.values():
+        _k, ts, model, inp, cr, cw, out, ttl = r
         if inp + cr + cw + out > 0:
             add(b, model, inp, cr, cw, out, ts)
             if is_main:
@@ -164,11 +159,14 @@ def claude_usage(main_files, sub_files):
     return b
 
 def codex_meta(path):
+    f = open_regular(path)
+    if f is None:
+        return 0.0, ""
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            d = json.loads(f.readline())
-        p = d.get("payload") or {}
-        return parse_ts(p.get("timestamp") or d.get("timestamp")), str(p.get("cwd") or "")
+        with f:
+            d = json.loads(f.readline(MAX_LINE_BYTES).decode("utf-8", "ignore"))
+        p = obj(d.get("payload"))
+        return parse_ts(p.get("timestamp") or d.get("timestamp")), text(p.get("cwd"), 4096)
     except Exception:
         return 0.0, ""
 
@@ -177,107 +175,107 @@ def codex_candidates(since):
     day = datetime.date.fromtimestamp(max(since, 0) - 86400) if since else datetime.date.today()
     while day <= datetime.date.today() + datetime.timedelta(days=1):
         for d in codex_dirs:
-            out += glob.glob(os.path.join(d, "sessions", "%04d" % day.year, "%02d" % day.month, "%02d" % day.day, "*.jsonl"))
+            out += find_files(d, "sessions/%04d/%02d/%02d/*.jsonl" % (day.year, day.month, day.day))
         day += datetime.timedelta(days=1)
     return out
 
-def codex_usage(path):
+# Records: [None, ts, model, input, cache_read, cache_write, output, raw input, context window]
+def h_codex_spend(d, ctx):
+    p = d.get("payload")
+    if not isinstance(p, dict):
+        return []
+    if d.get("type") == "turn_context" and p.get("model"):
+        ctx["model"] = text(p.get("model")) or ctx["model"]
+    elif p.get("type") == "token_count" and isinstance(p.get("info"), dict):
+        info = p["info"]
+        tot = num(obj(info.get("total_token_usage")).get("total_tokens"))
+        if tot <= 0 or tot == ctx["last"]:
+            return []
+        ctx["last"] = tot
+        u = obj(info.get("last_token_usage"))
+        raw_in = num(u.get("input_tokens"))
+        cr = num(u.get("cached_input_tokens"))
+        return [[None, parse_ts(d.get("timestamp")), ctx["model"], max(0, raw_in - cr), cr,
+                 num(u.get("cache_write_input_tokens")), num(u.get("output_tokens")), raw_in,
+                 num(info.get("model_context_window"))]]
+    return []
+
+def codex_usage(path, st):
     b = bucket()
-    model = "codex"
-    last_tot = -1
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if "token_count" not in line and "turn_context" not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                p = d.get("payload")
-                if not isinstance(p, dict):
-                    continue
-                if d.get("type") == "turn_context" and p.get("model"):
-                    model = str(p["model"])
-                elif p.get("type") == "token_count" and isinstance(p.get("info"), dict):
-                    tot = int((p["info"].get("total_token_usage") or {}).get("total_tokens") or 0)
-                    if tot <= 0 or tot == last_tot:
-                        continue
-                    last_tot = tot
-                    u = p["info"].get("last_token_usage") or {}
-                    raw_in = int(u.get("input_tokens") or 0)
-                    cr = int(u.get("cached_input_tokens") or 0)
-                    inp = max(0, raw_in - cr)
-                    ts = parse_ts(d.get("timestamp"))
-                    add(b, model, inp, cr, int(u.get("cache_write_input_tokens") or 0), int(u.get("output_tokens") or 0), ts)
-                    if raw_in > 0 and ts >= b["contextAt"]:
-                        b["contextAt"] = ts
-                        b["contextTokens"] = raw_in
-                        win = int(p["info"].get("model_context_window") or 0)
-                        b["contextWindow"] = win if win > 0 else context_window_for_model(model, raw_in)
-    except OSError:
-        pass
+    recs = scan_lines(state, "codex|" + path, path, st, h_codex_spend, {"model": "codex", "last": -1},
+                      [b"token_count", b"turn_context"])
+    for _k, ts, model, inp, cr, cw, out, raw_in, win in recs:
+        add(b, model, inp, cr, cw, out, ts)
+        if raw_in > 0 and ts >= b["contextAt"]:
+            b["contextAt"] = ts
+            b["contextTokens"] = raw_in
+            b["contextWindow"] = win if win > 0 else context_window_for_model(model, raw_in)
     return b
 
 agy_brain = os.path.join(home, ".gemini", "antigravity-cli", "brain")
 
 def agy_meta(path):
+    f = open_regular(path)
+    if f is None:
+        return 0.0
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if '"created_at"' in line:
-                    d = json.loads(line)
-                    ts = parse_ts(d.get("created_at"))
+        with f:
+            for _ in range(2000):
+                line = f.readline(MAX_LINE_BYTES)
+                if not line:
+                    break
+                if b'"created_at"' in line:
+                    d = json.loads(line.decode("utf-8", "ignore"))
+                    ts = parse_ts(obj(d).get("created_at"))
                     if ts > 0:
                         return ts
     except Exception:
         pass
     return 0.0
 
-def agy_usage(path):
+# Records: [None, ts, model, input, cache_read, output]
+def h_agy_spend(d, ctx):
+    if d.get("type") != "PLANNER_RESPONSE":
+        return []
+    inp = num(d.get("input_tokens"))
+    cr = num(d.get("cache_read_tokens"))
+    out = num(d.get("output_tokens"))
+    if inp + cr + out <= 0:
+        return []
+    return [[None, parse_ts(d.get("created_at")), text(d.get("model")) or "gemini", inp, cr, out]]
+
+def agy_usage(path, st):
     b = bucket()
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if '"input_tokens"' not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                if d.get("type") != "PLANNER_RESPONSE":
-                    continue
-                ts = parse_ts(d.get("created_at"))
-                model = d.get("model") or "gemini"
-                inp = int(d.get("input_tokens") or 0)
-                cr = int(d.get("cache_read_tokens") or 0)
-                out = int(d.get("output_tokens") or 0)
-                if inp + cr + out <= 0:
-                    continue
-                add(b, model, inp, cr, 0, out, ts)
-                ctx = inp + cr
-                if ctx > 0 and ts >= b["contextAt"]:
-                    b["contextAt"] = ts
-                    b["contextTokens"] = ctx
-                    b["contextWindow"] = context_window_for_model(model, ctx)
-    except OSError:
-        pass
+    for _k, ts, model, inp, cr, out in scan_lines(state, "agy|" + path, path, st, h_agy_spend, {}, [b'"input_tokens"']):
+        add(b, model, inp, cr, 0, out, ts)
+        ctx = inp + cr
+        if ctx > 0 and ts >= b["contextAt"]:
+            b["contextAt"] = ts
+            b["contextTokens"] = ctx
+            b["contextWindow"] = context_window_for_model(model, ctx)
     return b
 
-agents = req.get("agents") or []
+# Session logs read before stay cached for 6 hours, so each tab's log is read
+# only from where the last poll stopped.
+state = ScanState("agent-spend-v1.json", keep_secs=6 * 3600)
+
+agents = [a for a in (req.get("agents") if isinstance(req.get("agents"), list) else []) if isinstance(a, dict) and isinstance(a.get("key"), str)]
 rss_by_key = {}
 for a in agents:
-    pid = a.get("pid")
-    a["started"] = proc_start(pid) if pid else 0.0
-    if pid:
-        mb = proc_rss_mb(pid)
-        if mb > 0:
-            rss_by_key[a["key"]] = mb
-    if a.get("kind") in ("codex", "antigravity") and pid:
-        if a.get("kind") == "codex" and not a.get("cwd"):
-            a["cwd"] = proc_cwd(pid) or None
-        if not a.get("sessionId"):
-            a["sessionId"] = proc_session_id(pid) or None
+    try:
+        pid = a.get("pid")
+        a["started"] = proc_start(pid) if pid else 0.0
+        if pid:
+            mb = proc_rss_mb(pid)
+            if mb > 0:
+                rss_by_key[a["key"]] = mb
+        if a.get("kind") in ("codex", "antigravity") and pid:
+            if a.get("kind") == "codex" and not a.get("cwd"):
+                a["cwd"] = proc_cwd(pid) or None
+            if not a.get("sessionId"):
+                a["sessionId"] = proc_session_id(pid) or None
+    except Exception:
+        a["started"] = 0.0
 
 result = {}
 claimed = set()
@@ -285,73 +283,75 @@ claimed = set()
 codex_agents = sorted([a for a in agents if a.get("kind") == "codex"], key=lambda a: -a["started"])
 metas = {}
 for a in codex_agents:
-    session_id = a.get("sessionId") or ""
-    path = None
-    if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", session_id):
-        for d in codex_dirs:
-            hits = glob.glob(os.path.join(d, "sessions", "*", "*", "*", "*%s.jsonl" % session_id))
-            if hits:
-                path = hits[0]
-                break
-    if not path and a["started"]:
-        best = None
-        for c in codex_candidates(a["started"]):
-            if c in claimed:
-                continue
-            if c not in metas:
-                metas[c] = codex_meta(c)
-            ts, cwd = metas[c]
-            if ts < a["started"] - 5 or (a.get("cwd") and cwd and cwd != a["cwd"]):
-                continue
-            mtime = os.path.getmtime(c)
-            if best is None or mtime > best[0]:
-                best = (mtime, c)
-        path = best[1] if best else None
-    if path:
-        claimed.add(path)
-        result[a["key"]] = codex_usage(path)
+    try:
+        session_id = text(a.get("sessionId"))
+        found = None
+        if UUID_RE.fullmatch(session_id):
+            for d in codex_dirs:
+                hits = find_files(d, "sessions/*/*/*/*%s.jsonl" % session_id)
+                if hits:
+                    found = hits[0]
+                    break
+        if not found and a["started"]:
+            best = None
+            for c, st in codex_candidates(a["started"]):
+                if c in claimed:
+                    continue
+                if c not in metas:
+                    metas[c] = codex_meta(c)
+                ts, cwd = metas[c]
+                if ts < a["started"] - 5 or (a.get("cwd") and cwd and cwd != a["cwd"]):
+                    continue
+                if best is None or st.st_mtime > best[0]:
+                    best = (st.st_mtime, (c, st))
+            found = best[1] if best else None
+        if found:
+            claimed.add(found[0])
+            result[a["key"]] = codex_usage(*found)
+    except Exception:
+        continue
 
 for a in agents:
     if a.get("kind") == "claude" and a.get("pid"):
-        main_files, sub_files = claude_files(a["pid"])
-        if main_files or sub_files:
-            result[a["key"]] = claude_usage(main_files, sub_files)
+        try:
+            main_files, sub_files = claude_files(a["pid"])
+            if main_files or sub_files:
+                result[a["key"]] = claude_usage(main_files, sub_files)
+        except Exception:
+            continue
 
 agy_agents = sorted([a for a in agents if a.get("kind") == "antigravity"], key=lambda a: -a["started"])
-if agy_agents and os.path.isdir(agy_brain):
-    agy_files = glob.glob(os.path.join(agy_brain, "*", ".system_generated", "logs", "transcript.jsonl"))
+if agy_agents:
+    agy_files = find_files(agy_brain, "*/.system_generated/logs/transcript.jsonl")
     agy_metas = {}
     for a in agy_agents:
-        sid = a.get("sessionId") or ""
-        path = None
-        if UUID_RE.fullmatch(sid):
-            cand = os.path.join(agy_brain, sid, ".system_generated", "logs", "transcript.jsonl")
-            if os.path.isfile(cand):
-                path = cand
-        if not path and a["started"]:
-            best = None
-            for c in agy_files:
-                if c in claimed:
-                    continue
-                try:
-                    mtime = os.path.getmtime(c)
-                except OSError:
-                    continue
-                if mtime < a["started"] - 10:
-                    continue
-                if c not in agy_metas:
-                    agy_metas[c] = agy_meta(c)
-                ts = agy_metas[c]
-                if ts and ts < a["started"] - 10:
-                    continue
-                if best is None or mtime > best[0]:
-                    best = (mtime, c)
-            path = best[1] if best else None
-        if path:
-            claimed.add(path)
-            b = agy_usage(path)
-            if b["turns"] > 0:
-                result[a["key"]] = b
+        try:
+            sid = text(a.get("sessionId"))
+            found = None
+            if UUID_RE.fullmatch(sid):
+                found = next(((c, st) for c, st in agy_files if os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(c)))) == sid), None)
+            if not found and a["started"]:
+                best = None
+                for c, st in agy_files:
+                    if c in claimed or st.st_mtime < a["started"] - 10:
+                        continue
+                    if c not in agy_metas:
+                        agy_metas[c] = agy_meta(c)
+                    ts = agy_metas[c]
+                    if ts and ts < a["started"] - 10:
+                        continue
+                    if best is None or st.st_mtime > best[0]:
+                        best = (st.st_mtime, (c, st))
+                found = best[1] if best else None
+            if found:
+                claimed.add(found[0])
+                b = agy_usage(*found)
+                if b["turns"] > 0:
+                    result[a["key"]] = b
+        except Exception:
+            continue
+
+state.save()
 
 out = {}
 for key, b in result.items():
@@ -397,10 +397,10 @@ export async function fetchAgentSpend({ exec, machine, agents, claudeDirs = [], 
     machine,
     AGENT_SPEND_SCRIPT,
     [JSON.stringify({ agents, claudeDirs, codexDirs, prices: prices || {} })],
-    15000,
+    18000,
   );
   if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || "").trim() || `agent spend helper exited ${res.code}`);
+    throw helperExitError(res, "Agent spend");
   }
   const payload = parseJsonPayload(res.stdout, "agent spend");
   return { byKey: payload.byKey || {} };

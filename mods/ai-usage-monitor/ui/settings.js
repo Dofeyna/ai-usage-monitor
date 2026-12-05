@@ -320,8 +320,8 @@ export function renderAlertsCard(view, t) {
         "toggle-alert-webhook",
         "alertWebhook",
         webhookTarget
-          ? `Configured: ${webhookTarget}. HTTPS-only, scrubbed of emails, IPs and home paths.`
-          : `Opt-in: add "webhook": {"url": "https://..."} (or a file/fromEnv/keychain ref) in ${ACCOUNTS_FILENAME}.`,
+          ? `Configured: ${webhookTarget}. HTTPS-only, public hosts only unless allowPrivateNetwork is set; alerts carry no profile names while identities are hidden.`
+          : `Opt-in: add "webhook": {"url": {"file": "~/path/to/url"}} (or fromEnv/keychain; a plain "https://..." URL also works) in ${ACCOUNTS_FILENAME}.`,
       ),
     )
     .when(Boolean(webhookTarget || view.webhookStatusMsg), (el) =>
@@ -1117,7 +1117,7 @@ export function renderSettingsView(view, t) {
                       .text_color(enabled ? t.foreground : t.dim)
                       .cursor_pointer()
                       .on_mouse_down("left", stop)
-                      .on_click((_e, cx) => view.toggleProfileEnabled(cx, idx))
+                      .on_click((_e, cx) => view.toggleProfileEnabled(cx, acc))
                       .child(enabled ? "On" : "Off"),
                   )
                   .child(
@@ -1136,7 +1136,7 @@ export function renderSettingsView(view, t) {
                       .cursor_pointer()
                       .hover((s) => s.bg(t.hover).text_color(t.blocked))
                       .on_mouse_down("left", stop)
-                      .on_click((_e, cx) => view.deleteProfileAt(cx, idx))
+                      .on_click((_e, cx) => view.deleteProfileAt(cx, acc))
                       .child("×"),
                   ),
               );

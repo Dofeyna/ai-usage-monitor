@@ -58,7 +58,9 @@ function normalizeGrok(usagePayload, whoamiPayload, machine) {
     lowestRemaining: remainingFraction,
     nextResetMs: resetMs && resetMs > now ? resetMs : null,
     summary: formatPercent(remainingFraction),
-    note: "Fetched directly from `grok usage --json` and `grok whoami --format json` without starting an agent turn.",
+    note: whoamiPayload
+      ? "Fetched directly from `grok usage --json` and `grok whoami --format json` without starting an agent turn."
+      : "Fetched directly from `grok usage --json` without starting an agent turn.",
     credits,
     groups,
   };

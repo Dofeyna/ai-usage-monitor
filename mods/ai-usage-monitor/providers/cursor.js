@@ -1,12 +1,13 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { helperExitError } from "./claude.js";
 
 // Reads Cursor's local access token (read-only from state.vscdb) and queries
 // Cursor's /api/usage endpoint for monthly fast/premium request quotas.
 const CURSOR_FETCH_SCRIPT = `${SAFE_HTTP_PY}
 ALLOWED_HOSTS = {"www.cursor.com"}
 
-import base64, json, os, sqlite3, sys, urllib.request, urllib.error
+import base64, json, os, sqlite3, stat, sys, urllib.parse, urllib.request, urllib.error
 
 home = os.path.expanduser("~")
 custom_dir = os.environ.get("CURSOR_CONFIG_DIR") or ""
@@ -29,18 +30,31 @@ include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
 token = (os.environ.get("CURSOR_ACCESS_TOKEN") or "").strip()
 email = None
 
+def is_regular(path):
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+def ro_uri(path):
+    # Percent-encode the path so "?", "#" or "%" in a folder name can't be read
+    # as URI query/fragment syntax (which could drop mode=ro).
+    return "file:" + urllib.parse.quote(os.path.abspath(path), safe="/") + "?mode=ro"
+
+ITEM_SQL = "SELECT value FROM ItemTable WHERE key = ?"
+
 if not token:
     for db_path in db_candidates:
-        if not os.path.isfile(db_path):
+        if not is_regular(db_path):
             continue
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+            conn = sqlite3.connect(ro_uri(db_path), uri=True, timeout=3)
             cur = conn.cursor()
-            row = cur.execute("SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken'").fetchone()
+            row = cur.execute(ITEM_SQL, ("cursorAuth/accessToken",)).fetchone()
             if row and row[0]:
                 token = str(row[0]).strip()
             if include_identity:
-                erow = cur.execute("SELECT value FROM ItemTable WHERE key = 'cursorAuth/cachedEmail'").fetchone()
+                erow = cur.execute(ITEM_SQL, ("cursorAuth/cachedEmail",)).fetchone()
                 if erow and erow[0]:
                     email = str(erow[0]).strip()
             conn.close()
@@ -76,18 +90,40 @@ headers = {
     "Authorization": f"Bearer {token}",
 }
 if user_id:
-    headers["Cookie"] = f"WorkosCursorSessionToken={user_id}%3A%3A{token}"
+    # The subject comes from an unverified token: encode it so it can't add
+    # cookie attributes or query parameters.
+    headers["Cookie"] = "WorkosCursorSessionToken=" + urllib.parse.quote(user_id, safe="") + "%3A%3A" + urllib.parse.quote(token, safe=".-_~")
 
-url = f"https://www.cursor.com/api/usage?user={user_id}" if user_id else "https://www.cursor.com/api/usage"
+url = "https://www.cursor.com/api/usage"
+if user_id:
+    url += "?" + urllib.parse.urlencode({"user": user_id})
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+# Only request pools and the month start leave this host.
+def project(d):
+    if not isinstance(d, dict):
+        return {}
+    out = {}
+    if isinstance(d.get("startOfMonth"), str):
+        out["startOfMonth"] = d["startOfMonth"][:64]
+    for k, v in d.items():
+        if isinstance(v, dict) and isinstance(k, str) and len(k) <= 64:
+            out[k] = {"numRequests": _num(v.get("numRequests")), "maxRequestUsage": _num(v.get("maxRequestUsage"))}
+    return out
+
 req = urllib.request.Request(url, headers=headers)
 try:
     with safe_urlopen(req, timeout=12) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        print(json.dumps({"ok": True, "email": email, "data": data}))
+        data = project(json.loads(resp.read().decode("utf-8")))
+        print(json.dumps({"ok": True, "email": email if include_identity else None, "data": data}))
 except urllib.error.HTTPError as e:
     print(json.dumps({"ok": False, "error": f"Cursor usage API returned HTTP {e.code}"}))
-except Exception as e:
-    print(json.dumps({"ok": False, "error": str(e)}))
+except ValueError:
+    print(json.dumps({"ok": False, "error": "Cursor usage request refused or returned invalid JSON"}))
+except Exception:
+    print(json.dumps({"ok": False, "error": "Couldn't reach the Cursor usage API (network error)"}))
 `;
 
 function normalizeCursor(payload, machine) {
@@ -175,10 +211,7 @@ export const cursorProvider = {
     }
 
     const res = await runPython(exec, machine, CURSOR_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
-    if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Cursor helper exited with code ${res.code}`);
-    }
+    if (res.code !== 0) throw helperExitError(res, "Cursor");
     const payload = parseJsonPayload(res.stdout, "cursor usage");
     if (!payload.ok) {
       throw new Error(payload.error || "Cursor not configured");

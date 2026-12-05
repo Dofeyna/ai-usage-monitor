@@ -31,7 +31,7 @@ for spec in "${MODES[@]}"; do
   name="${spec%%|*}"; props="${spec#*|}"
   dir="$WORK/mode-$name/ai-usage-monitor"
   mkdir -p "$(dirname "$dir")" && cp -R "$MOD" "$dir"
-  python3 - "$dir/main.js" "$props" <<'PY'
+  python3 -I - "$dir/main.js" "$props" <<'PY'
 import sys
 path, props = sys.argv[1], sys.argv[2]
 s = open(path).read()
@@ -53,7 +53,7 @@ run_unit() {
   cp "$ROOT/tests/unit/main.js" "$ROOT/tests/unit/mod.json" "$MOD/format.js" "$MOD/layoutSetup.js" "$dir/"
   cp -R "$MOD/providers" "$dir/providers"
   local result="$dir/result.txt"
-  python3 - "$dir/main.js" "$result" "$canary" <<'PY'
+  python3 -I - "$dir/main.js" "$result" "$canary" <<'PY'
 import sys
 p, result, canary = sys.argv[1:]
 s = open(p).read().replace("__RESULT_PATH__", result).replace("__CANARY__", canary)

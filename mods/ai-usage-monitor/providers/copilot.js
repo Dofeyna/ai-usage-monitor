@@ -1,5 +1,6 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { helperExitError } from "./claude.js";
 
 // Queries GitHub Copilot's internal user quota endpoint using an existing Copilot
 // OAuth token (~/.config/github-copilot/apps.json, hosts.json, or `gh auth token`).
@@ -54,6 +55,49 @@ if not ordered:
     sys.exit(0)
 
 include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
+
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+def _str(v, n=64):
+    return v[:n] if isinstance(v, str) else None
+
+# Only the fields normalizeCopilot() reads leave this host.
+def project(d):
+    if not isinstance(d, dict):
+        return {}
+    out = {
+        "copilot_plan": _str(d.get("copilot_plan")),
+        "quota_reset_date_utc": _str(d.get("quota_reset_date_utc")),
+        "quota_reset_date": _str(d.get("quota_reset_date")),
+        "quota_snapshots": {},
+    }
+    snaps = d.get("quota_snapshots") if isinstance(d.get("quota_snapshots"), dict) else {}
+    for k in ("premium_interactions", "chat", "completions"):
+        q = snaps.get(k)
+        if isinstance(q, dict):
+            out["quota_snapshots"][k] = {
+                "unlimited": q.get("unlimited") is True,
+                "percent_remaining": _num(q.get("percent_remaining")),
+                "entitlement": _num(q.get("entitlement")),
+                "remaining": _num(q.get("remaining")),
+            }
+    if include_identity:
+        out["login"] = _str(d.get("login"))
+    return out
+
+def parse_retry_after(value):
+    if value is None:
+        return None
+    v = str(value).strip()
+    if v.isdigit():
+        return int(v)
+    try:
+        import email.utils, time as _time
+        return max(0, int(round(email.utils.parsedate_to_datetime(v).timestamp() - _time.time())))
+    except Exception:
+        return None
+
 last_err = "Copilot quota unavailable"
 for tok in ordered:
     req = urllib.request.Request(
@@ -67,18 +111,26 @@ for tok in ordered:
     )
     try:
         with safe_urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, dict) and not include_identity:
-                data = {k: v for k, v in data.items() if k != "login"}
+            data = project(json.loads(resp.read().decode("utf-8")))
             print(json.dumps({"ok": True, "data": data}))
             sys.exit(0)
     except urllib.error.HTTPError as e:
+        hdrs = e.headers or {}
+        retry_after = parse_retry_after(hdrs.get("Retry-After"))
+        secondary = e.code == 403 and (retry_after is not None or str(hdrs.get("x-ratelimit-remaining") or "").strip() == "0")
+        if e.code == 429 or secondary:
+            # A rate limit applies to the caller, not the token: trying the
+            # next credential would only extend it.
+            print(json.dumps({"ok": False, "status": 429, "retryAfterSec": retry_after, "error": "GitHub Copilot API rate-limited (429)"}))
+            sys.exit(0)
         if e.code in (401, 403, 404):
             last_err = f"GitHub Copilot not enabled or token lacks access (HTTP {e.code})"
         else:
             last_err = f"GitHub Copilot API error (HTTP {e.code})"
-    except Exception as e:
-        last_err = str(e)
+    except ValueError:
+        last_err = "Copilot request refused: not an approved HTTPS endpoint"
+    except Exception:
+        last_err = "Couldn't reach the GitHub Copilot API (network error)"
 
 print(json.dumps({"ok": False, "error": last_err}))
 `;
@@ -198,11 +250,14 @@ export const copilotProvider = {
     }
 
     const res = await runPython(exec, machine, COPILOT_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
-    if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Copilot helper exited with code ${res.code}`);
-    }
+    if (res.code !== 0) throw helperExitError(res, "Copilot");
     const payload = parseJsonPayload(res.stdout, "copilot usage");
+    if (!payload.ok && payload.status === 429) {
+      const err = new Error("GitHub Copilot API rate-limited (429) — backing off automatically.");
+      err.rateLimited = true;
+      if (typeof payload.retryAfterSec === "number" && payload.retryAfterSec > 0) err.retryAfterSec = payload.retryAfterSec;
+      throw err;
+    }
     if (!payload.ok) {
       throw new Error(payload.error || "GitHub Copilot not configured");
     }

@@ -82,7 +82,10 @@ export const ENV_REF_PREFIX = "@@ai-usage-ref:";
 
 // Shared by terminal launches and the CLI runner. The variable name is validated
 // before it is passed here; neither the reference target nor its value is reported.
-export const CHECK_CREDENTIAL_SH = 'require_credential() { case "$2" in *[![:space:]]*) return 0 ;; esac; printf "Credential reference unavailable: %s\n" "$1" >&2; exit 78; }; ';
+export const CHECK_CREDENTIAL_SH =
+  'require_credential() { case "$2" in *[![:space:]]*) return 0 ;; esac; printf "Credential reference unavailable: %s\n" "$1" >&2; exit 78; }; ' +
+  // A credential with a newline or other control character is refused: it could inject header lines.
+  'reject_ctrl() { case "$2" in *[[:cntrl:]]*) printf "Credential reference unavailable: %s\n" "$1" >&2; exit 78 ;; esac; }; ';
 
 /** A `{ file }`, `{ fromEnv }` or `{ keychain }` reference, or null. */
 export function envRef(value) {
@@ -110,7 +113,12 @@ export function cleanProfileEnv(raw, { allowCredentials = true } = {}) {
   return { env: Object.keys(env).length ? env : null, refused };
 }
 
-export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
+/**
+ * Profiles with the index of the raw entry each came from. Ids are unique per
+ * provider and machine: a repeated id gets "-2", "-3"… so two "Work" profiles
+ * never share a cache key or get edited together.
+ */
+function parseAccountEntries(rawText, { includeDisabled = false } = {}) {
   if (!rawText || !rawText.trim()) return [];
   let parsed;
   try {
@@ -124,12 +132,13 @@ export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
       ? parsed.accounts
       : [];
   const out = [];
+  const taken = new Set();
 
   for (let i = 0; i < list.length; i++) {
     const item = list[i];
     if (!item || typeof item !== "object") continue;
     const enabled = item.enabled !== false;
-    if (!enabled && !includeDisabled) continue;
+    // Disabled entries still take their id, so ids don't shift when one is toggled.
 
     const provider = String(item.provider || "").toLowerCase().trim();
     if (!VALID_PROVIDERS.has(provider)) continue;
@@ -137,12 +146,16 @@ export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
     const configDir = item.configDir ? String(item.configDir).trim() : null;
     const { env, refused: envRefused } = cleanProfileEnv(item.env, { allowCredentials: item.machine !== "*" });
     const label = item.label ? String(item.label).trim() : basename(configDir) || null;
-    const id = item.id
+    const baseId = item.id
       ? slugify(item.id, `acct-${i + 1}`)
       : slugify(label || configDir, `acct-${i + 1}`);
     const machine = item.machine === "*" ? "*" : normalizeMachine(item.machine);
+    let id = baseId;
+    for (let n = 2; taken.has(`${provider}\u0000${machine}\u0000${id}`); n++) id = `${baseId}-${n}`;
+    taken.add(`${provider}\u0000${machine}\u0000${id}`);
 
     out.push({
+      rawIndex: i,
       id,
       provider,
       machine,
@@ -154,7 +167,11 @@ export function parseAccountsConfig(rawText, { includeDisabled = false } = {}) {
     });
   }
 
-  return out;
+  return includeDisabled ? out : out.filter((e) => e.enabled);
+}
+
+export function parseAccountsConfig(rawText, opts = {}) {
+  return parseAccountEntries(rawText, opts).map(({ rawIndex, ...entry }) => entry);
 }
 
 /**
@@ -189,23 +206,49 @@ export function parseCustomPrices(raw) {
 
 const VALID_WEBHOOK_FORMATS = new Set(["auto", "ntfy", "slack", "discord", "json"]);
 
+/** Built-in webhook services, matched on whole DNS labels (`evilhooks.slack.com.example` never matches). */
+export const WEBHOOK_SERVICES = [
+  { id: "discord", name: "Discord", hosts: ["discord.com", "discordapp.com"] },
+  { id: "slack", name: "Slack", hosts: ["hooks.slack.com"] },
+  { id: "ntfy", name: "ntfy", hosts: ["ntfy.sh"] },
+];
+
+export function hostMatches(host, domain) {
+  const h = String(host || "").toLowerCase().replace(/\.$/, "");
+  return h === domain || h.endsWith(`.${domain}`);
+}
+
+export function webhookServiceFor(host) {
+  return WEBHOOK_SERVICES.find((svc) => svc.hosts.some((d) => hostMatches(host, d))) || null;
+}
+
 /**
- * Validates optional top-level `webhook` block in ai-usage-accounts.json:
- * `{ "url": "https://..." | { "file" | "fromEnv" | "keychain": "..." }, "format": "auto"|"ntfy"|"slack"|"discord"|"json" }`.
+ * Validates the optional top-level `webhook` block in ai-usage-accounts.json:
+ * `{ "url": "https://..." | { "file" | "fromEnv" | "keychain": "..." }, "format": "auto"|"ntfy"|"slack"|"discord"|"json",
+ *    "allowPrivateNetwork": false }`.
+ * Returns only a public summary (never the URL or the reference target): the
+ * webhook helper reads the secret itself from the accounts file on this computer,
+ * so it never enters shared state, the UI or a process argument list.
  */
 export function parseWebhookConfig(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const format = VALID_WEBHOOK_FORMATS.has(String(raw.format || "auto").toLowerCase())
     ? String(raw.format || "auto").toLowerCase()
     : "auto";
+  const allowPrivateNetwork = raw.allowPrivateNetwork === true;
   const ref = envRef(raw.url);
   if (ref) {
-    return { url: { [ref.kind]: ref.target }, format };
+    return { configured: true, source: ref.kind, service: null, format, allowPrivateNetwork };
   }
   if (typeof raw.url === "string") {
     const u = raw.url.trim();
     if (/^https:\/\/[^\s]+$/i.test(u)) {
-      return { url: u, format };
+      // No URL global in every runtime this runs in: take the host by hand.
+      const m = /^https:\/\/(?:[^@\/?#]*@)?(\[[^\]\/?#]*\]|[^:\/?#]+)/i.exec(u);
+      const host = m ? m[1].toLowerCase() : "";
+      if (!host) return null;
+      const svc = webhookServiceFor(host);
+      return { configured: true, source: "url", service: svc ? svc.id : "custom", format, allowPrivateNetwork };
     }
   }
   return null;
@@ -240,7 +283,10 @@ export async function loadAccountsConfig(readTextFile, appHomePath) {
   const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;
   try {
     const text = await readTextFile(filePath);
-    if (!text) return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: null };
+    if (!text || !text.trim()) {
+      // `empty`: the file exists but holds nothing yet (e.g. an editor mid-save).
+      return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: null, empty: text !== null && text !== undefined };
+    }
     const parsed = JSON.parse(text);
     const root = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     return {
@@ -250,35 +296,100 @@ export async function loadAccountsConfig(readTextFile, appHomePath) {
       webhook: parseWebhookConfig(root.webhook),
       error: null,
     };
-  } catch {
-    return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error: `Could not read ${ACCOUNTS_FILENAME}. Check the file and its permissions.` };
+  } catch (err) {
+    const invalid = err instanceof SyntaxError || /invalid JSON/.test(String(err?.message));
+    const error = invalid
+      ? `${ACCOUNTS_FILENAME} contains invalid JSON. Fix it and the profiles reload on their own.`
+      : `Could not read ${ACCOUNTS_FILENAME}. Check the file and its permissions.`;
+    return { accounts: [], allAccounts: [], customPrices: {}, webhook: null, error };
   }
 }
 
-export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePath, allAccounts) {
+const KNOWN_PROFILE_FIELDS = new Set(["id", "provider", "label", "machine", "configDir", "env", "enabled"]);
+
+const profileKey = (p) => `${p.provider}\u0000${p.machine}\u0000${p.id}`;
+
+/**
+ * Applies `mutate(allAccounts)` to the accounts file as one compare-and-swap:
+ * the text the list was parsed from is the `expected` snapshot, so a save from
+ * another copy in between makes the write fail; then the file is read again and
+ * the mutation re-applied to the fresh list (up to `attempts` times). A file that
+ * doesn't parse is never overwritten.
+ *
+ * Whatever this version doesn't understand is kept as it was: entries it skips
+ * (an unknown provider, say), unknown fields on a profile, and every top-level
+ * key besides "accounts". Only `env` is rewritten, which drops plaintext
+ * credentials and unsupported overrides on purpose.
+ */
+export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePath, mutate, { attempts = 3 } = {}) {
   if (!appHomePath) throw new Error("Herdr app home path is unavailable");
+  if (typeof mutate !== "function") throw new Error("saveAccountsConfig needs a mutation function");
   const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;
-  const expected = await readTextFile(filePath).catch(() => null);
-  let extras = {};
-  if (expected) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    const expected = await readTextFile(filePath);
+    const nextText = applyAccountsMutation(expected, mutate);
     try {
-      const prev = JSON.parse(expected);
-      if (prev && typeof prev === "object" && !Array.isArray(prev)) {
-        if (prev.prices && typeof prev.prices === "object") extras.prices = prev.prices;
-        if (prev.webhook && typeof prev.webhook === "object") extras.webhook = prev.webhook;
-      }
+      await writeTextFile(filePath, nextText.text, expected ?? null);
+    } catch (err) {
+      lastErr = err;
+      continue; // Changed underneath us: re-read and re-apply.
+    }
+    return {
+      previousAccounts: nextText.previous,
+      accounts: parseAccountsConfig(nextText.text, { includeDisabled: false }),
+      allAccounts: parseAccountsConfig(nextText.text, { includeDisabled: true }),
+      customPrices: parseCustomPrices(nextText.root.prices),
+      webhook: parseWebhookConfig(nextText.root.webhook),
+    };
+  }
+  throw new Error(
+    `${ACCOUNTS_FILENAME} kept changing while saving (${lastErr?.message || "conflict"}). Try again.`,
+  );
+}
+
+/** Pure part of saveAccountsConfig: the new file text for `mutate` applied to `text`. */
+export function applyAccountsMutation(text, mutate) {
+  let parsed = null;
+  if (text && text.trim()) {
+    try {
+      parsed = JSON.parse(text);
     } catch {
-      // Ignore malformed previous content when overwriting.
+      throw new Error(`${ACCOUNTS_FILENAME} contains invalid JSON. Fix it before saving profiles.`);
     }
   }
-  const nextText = serializeAccountsConfig(allAccounts, extras);
-  await writeTextFile(filePath, nextText, expected);
-  return {
-    accounts: parseAccountsConfig(nextText, { includeDisabled: false }),
-    allAccounts: parseAccountsConfig(nextText, { includeDisabled: true }),
-    customPrices: parseCustomPrices(extras.prices),
-    webhook: parseWebhookConfig(extras.webhook),
-  };
+  const root = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  const rawList = Array.isArray(parsed) ? parsed : Array.isArray(root.accounts) ? root.accounts : [];
+  const previous = text && text.trim() ? parseAccountsConfig(text, { includeDisabled: true }) : [];
+
+  // Pair each raw entry with the profile parsed from it.
+  const extrasByKey = new Map();
+  const parsedAt = new Map();
+  if (text && text.trim()) {
+    for (const p of parseAccountEntries(text, { includeDisabled: true })) parsedAt.set(p.rawIndex, p);
+  }
+  const skipped = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    const p = parsedAt.get(i);
+    if (!p) {
+      if (item !== null && item !== undefined) skipped.push(item);
+      continue;
+    }
+    const extra = {};
+    for (const [k, v] of Object.entries(item)) if (!KNOWN_PROFILE_FIELDS.has(k)) extra[k] = v;
+    if (Object.keys(extra).length) extrasByKey.set(profileKey(p), extra);
+  }
+
+  const next = mutate([...previous]);
+  const serialized = JSON.parse(serializeAccountsConfig(next));
+  const accounts = serialized.accounts.map((rec, i) => {
+    // serializeAccountsConfig maps 1:1, so next[i] is this record in parsed form.
+    const extra = next[i] ? extrasByKey.get(profileKey({ ...next[i], id: rec.id })) : null;
+    return extra ? { ...extra, ...rec } : rec;
+  });
+  const doc = { ...root, accounts: [...accounts, ...skipped] };
+  return { text: `${JSON.stringify(doc, null, 2)}\n`, previous, root };
 }
 
 /**
@@ -404,10 +515,13 @@ export function buildLaunchArgv(provider, entry) {
       if (ref) {
         const t = ref.target;
         const path = t === "~" ? `"$REAL_HOME"` : t.startsWith("~/") ? `"$REAL_HOME/"${shQuote(t.slice(2))}` : shQuote(t);
-        const lookup = ref.kind === "file" ? `cat -- ${path}`
-          : ref.kind === "fromEnv" ? `printenv -- ${shQuote(t)}`
+        if (ref.kind === "file") {
+          // Regular files only (no symlinks, FIFOs or devices), read with a size cap.
+          return `VALUE=""; if [ -f ${path} ] && [ ! -L ${path} ]; then VALUE="$(head -c 65536 -- ${path} 2>/dev/null)" || VALUE=""; fi; require_credential ${k} "$VALUE"; reject_ctrl ${k} "$VALUE"; export ${k}="$VALUE"; unset VALUE`;
+        }
+        const lookup = ref.kind === "fromEnv" ? `printenv -- ${shQuote(t)}`
           : `security find-generic-password -w -s ${shQuote(t)}`;
-        return `VALUE="$(${lookup} 2>/dev/null)" || VALUE=""; require_credential ${k} "$VALUE"; export ${k}="$VALUE"; unset VALUE`;
+        return `VALUE="$(${lookup} 2>/dev/null)" || VALUE=""; require_credential ${k} "$VALUE"; reject_ctrl ${k} "$VALUE"; export ${k}="$VALUE"; unset VALUE`;
       }
       const s = String(v);
       if (s === "~") return `export ${k}="$REAL_HOME"`;

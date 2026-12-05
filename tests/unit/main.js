@@ -6,12 +6,16 @@ import { writeTextFile } from "herdr";
 import * as L from "./layoutSetup.js";
 import { planDetection, providersFromAgents, DETECT_SIGNALS } from "./providers/detect.js";
 import { PROVIDERS } from "./providers/index.js";
-import { spendKind } from "./providers/agentSpend.js";
+import { spendKind, AGENT_SPEND_SCRIPT } from "./providers/agentSpend.js";
+import { LOCAL_TOKENS_SCRIPT, SCAN_PY } from "./providers/localTokens.js";
+import { LOCAL_LLM_SCRIPT } from "./providers/localLlmSavings.js";
 import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
 import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
-import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv } from "./providers/accounts.js";
+import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv, applyAccountsMutation } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, buildWeeklyWrapped, csvCell, makeNamer } from "./providers/exportReport.js";
 import { describeWebhookTarget } from "./providers/webhook.js";
+import { helperExitError, claudeErrorText } from "./providers/claude.js";
+import { runPython, runCli, CREDENTIAL_FILE_MAX_BYTES, SAFE_HTTP_PY } from "./providers/runtime.js";
 import { machineName, setKnownMachines, redactText, stripIdentity, stripHealthIdentity, accountIdentity } from "./format.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken, formatWeeklyAllowance, formatContextFill, formatCacheWarmth, formatMemoryMb, isHeavyIdleAgent, buildActivityHeatmap, evaluateSpendAlerts, windowTitleText } from "./format.js";
 
@@ -20,6 +24,46 @@ const CANARY = "__CANARY__" === "1";
 const MAIN = JSON.stringify({"id": "root", "type": "row", "titlebar": "none", "traffic_lights": [12, 16], "background": "canvas", "terminal_padding": [14, 12], "divider": {"width": 1, "color": "border"}, "children": [{"id": "sidebar", "type": "column", "size": {"px": 268}, "min": 44, "max": 480, "background": "chrome", "resizable": false, "children": [{"id": "brand", "type": "block", "size": {"px": 46}, "window_drag": true, "content": {"mod": "workspace-chrome"}}, {"id": "sidebar-lists", "type": "column", "children": [{"id": "spaces", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "spaces"}}, {"id": "agents", "type": "block", "size": {"weight": 1}, "min": 90, "content": {"mod": "agents"}}]}, {"id": "sidebar-footer", "type": "block", "size": {"px": 69}, "content": {"mod": "workspace-chrome", "props": {"footer": true}}}]}, {"id": "work", "type": "column", "resizable": false, "children": [{"id": "tabs", "type": "block", "size": {"px": 42}, "window_drag": true, "content": {"mod": "tabs"}}, {"id": "work-body", "type": "row", "padding": 8, "gap": 8, "children": [{"id": "main", "type": "block", "content": {"tab": "active", "pane": {"gap": 8, "radius": 10, "background": "background", "lone": true, "border": {"width": 1, "color": "border"}, "focus": {"width": 1, "color": "accent"}, "header": {"content": {"mod": "pane"}, "height": 30, "position": "top", "reveal": "always"}}}}, {"id": "panel", "type": "column", "hidden": true, "size": {"px": 368}, "min": 280, "max": 900, "children": [{"id": "panel-body", "type": "stack", "active": "files", "children": [{"id": "files", "type": "block", "content": {"mod": "files"}}, {"id": "changes", "type": "block", "content": {"mod": "changes"}}]}]}]}, {"id": "status", "type": "block", "size": {"px": 28}, "content": {"mod": "workspace-status"}}]}]});
 
 const SUITES = {
+  profiles(assert) {
+    // Bar row height: Herdr's sheet layout has an 8px work-bottom spacer.
+    const sheet = JSON.stringify({ id: "root", type: "row", children: [{ id: "work", type: "column", children: [
+      { id: "work-body", type: "row", children: [{ id: "sheet", type: "row", children: [{ id: "main", type: "block" }] }] },
+      { id: "work-bottom", type: "row", size: { px: 8 }, children: [] },
+    ] }] });
+    const d = JSON.parse(L.planUsageLayout(null, sheet, "main").text);
+    const findId = (n, id, out = []) => { if (n && typeof n === "object") { if (n.id === id) out.push(n); for (const c of n.children || []) findId(c, id, out); } return out; };
+    const statusRows = findId(d, "status");
+    assert(statusRows.length === 1 && statusRows[0].size.px >= 28, "bar row is at least 28px over an 8px work-bottom");
+    // A layout with both work-bottom and a deeper status gets one status node.
+    const both = JSON.stringify({ id: "root", type: "column", children: [
+      { id: "work-bottom", type: "row", size: { px: 8 }, children: [] },
+      { id: "work", type: "column", children: [{ id: "work-body", type: "row", children: [{ id: "main", type: "block" }] }, { id: "status", type: "block", size: { px: 28 }, content: { mod: "workspace-status" } }] },
+    ] });
+    const d2 = JSON.parse(L.planUsageLayout(null, both, "main").text);
+    assert(findId(d2, "status").length === 1 && findId(d2, "ai-usage-bar").length === 1, "never two status nodes");
+
+    // Profile saves: edit by identity, keep what this version doesn't understand.
+    const text = JSON.stringify({ accounts: [
+      { id: "a", provider: "claude", label: "A", note: "keep" },
+      { provider: "future-ai", label: "F" },
+      { id: "b", provider: "codex", label: "B", machine: "devbox" },
+    ], prices: { m: [1, 1, 1, 1] }, futureKey: 1 });
+    const same = (p) => p.provider === "codex" && p.machine === "devbox" && p.id === "b";
+    const out = JSON.parse(applyAccountsMutation(text, (l) => l.map((p) => (same(p) ? { ...p, enabled: false } : p))).text);
+    assert(out.accounts.some((a) => a.provider === "future-ai") && out.futureKey === 1 && out.prices, "unknown entries and keys survive a save");
+    assert(out.accounts.find((a) => a.id === "a")?.note === "keep" && out.accounts.find((a) => a.id === "b")?.enabled === false, "unknown fields kept; toggle hits the matched profile");
+    let threw = false;
+    try { applyAccountsMutation("{ broken", (l) => l); } catch { threw = true; }
+    assert(threw, "an invalid accounts file is never overwritten");
+    const dupText = JSON.stringify({ accounts: [
+      { provider: "claude", label: "Work", configDir: "/a", enabled: false },
+      { provider: "claude", label: "Work", configDir: "/b", note: "n2" },
+    ] });
+    const dupAll = parseAccountsConfig(dupText, { includeDisabled: true });
+    assert(dupAll.map((p) => p.id).join() === "work,work-2" && parseAccountsConfig(dupText).map((p) => p.id).join() === "work-2", "duplicate profiles get distinct, stable ids");
+    const afterDelete = JSON.parse(applyAccountsMutation(dupText, (l) => l.filter((p) => p.id !== dupAll[0].id)).text).accounts;
+    assert(afterDelete.length === 1 && afterDelete[0].configDir === "/b" && afterDelete[0].note === "n2", "deleting one duplicate leaves the other and its fields");
+  },
   anonymous(assert) {
     setShowEmails(false);
     setKnownMachines(["100.64.0.1", "devbox"]);
@@ -42,6 +86,46 @@ const SUITES = {
     setShowEmails(true);
     assert(machineName("devbox") === "devbox" && accountIdentity(acct) === "a.person" && redactText("100.64.0.1") === "100.64.0.1", "shown: names, handles and addresses");
     setShowEmails(false);
+  },
+  cli(assert) {
+    // runPython/runCli call exec before their first await, so a recording exec sees the command synchronously.
+    const calls = [];
+    const rec = (cmd, args) => { calls.push({ cmd, args }); return new Promise(() => {}); };
+    const ref = { OPENROUTER_API_KEY: { file: "~/work.key" } };
+    runPython(rec, null, "print(1)", [], 1000, ref);
+    const py = calls[0].args[2];
+    assert(calls[0].cmd === "python3" && /O_NOFOLLOW/.test(py) && /O_NONBLOCK/.test(py) && /S_ISREG/.test(py) && py.includes(`os.read(fd, ${CREDENTIAL_FILE_MAX_BYTES})`), "python ref: no symlinks, no FIFO blocking, regular files only, bounded read");
+    assert(calls[0].args.includes("@@ai-usage-ref:file:~/work.key") && !py.includes("work.key"), "python ref: target passed as an argument, not in the script");
+    runCli(rec, null, "codex", ["--version"], 1000, ref);
+    const sh = calls[1].args[1];
+    assert(calls[1].cmd === "/bin/sh" && sh.includes('[ -f "$P" ] && [ ! -L "$P" ]') && sh.includes(`head -c ${CREDENTIAL_FILE_MAX_BYTES} --`) && !/cat -- "\$P"/.test(sh), "shell ref: regular non-symlink files only, bounded read");
+    runPython(rec, "devbox", "print(1)", ["a"], 1000, null);
+    assert(calls[2].cmd === "python3" && calls[2].args[0] === "-I" && calls[2].args[1] === "-c" && calls[2].args[3] === "a", "python without env runs the script directly (isolated)");
+  },
+  audit2(assert) {
+    const calls = [];
+    const rec = (cmd, args) => { calls.push({ cmd, args }); return new Promise(() => {}); };
+    runPython(rec, null, "print(1)", []);
+    runPython(rec, null, "print(1)", [], 1000, { OPENROUTER_API_KEY: { file: "~/k" } });
+    assert(calls.every((c) => c.args[0] === "-I" && c.args[1] === "-c"), "audit2: every python helper runs isolated (-I)");
+    assert(/ord\(c\) < 32/.test(calls[1].args[2]), "audit2: python ref refuses control characters");
+    runCli(rec, null, "codex", [], 1000, { OPENROUTER_API_KEY: { file: "~/k" }, CLAUDE_CONFIG_DIR: "~/cfg" });
+    const sh = calls[2].args[1];
+    assert(sh.includes('\${V#"~/"}') && sh.includes('\${P#"~/"}') && !sh.includes("${V#~/}") && sh.includes("reject_ctrl"), "audit2: shell strips a quoted ~/ prefix and refuses control characters");
+    assert(SAFE_HTTP_PY.includes("def safe_error") && !SAFE_HTTP_PY.includes("str(e)"), "audit2: credentialed helpers report fixed error text");
+    assert(LOCAL_LLM_SCRIPT.includes('(m.group(1) + "000000")[:6]') && LOCAL_TOKENS_SCRIPT.includes('(m.group(1) + "000000")[:6]'), "audit2: timestamps normalised to 6 fractional digits for Python 3.9");
+    assert(LOCAL_LLM_SCRIPT.includes("MODEL_ID_RE") && !LOCAL_LLM_SCRIPT.includes('[^"]{2,120}'), "audit2: LM Studio model names must look like model ids");
+  },
+  providers(assert) {
+    const leak = { code: 1, stdout: "", stderr: "Traceback ... secret@example.com 10.1.2.3" };
+    const e1 = helperExitError(leak, "Claude usage");
+    assert(e1.message === "Claude usage helper exited with code 1", "helper failure hides stderr text");
+    const e2 = helperExitError({ code: 78, stderr: "Credential reference unavailable: CLAUDE_CODE_OAUTH_TOKEN\n" }, "Claude usage");
+    assert(e2.message === "Credential reference unavailable: CLAUDE_CODE_OAUTH_TOKEN", "missing credential reference names only the variable");
+    assert(!/secret/.test(helperExitError({ code: 78, stderr: "Credential reference unavailable: x@secret.com" }, "X").message), "exit 78 with odd text stays generic");
+    assert(claudeErrorText({ ok: false, status: 500, reason: "http" }) === "Anthropic usage API error (HTTP 500)", "Claude HTTP errors use status only");
+    assert(/network error/.test(claudeErrorText({ ok: false, status: 0, reason: "network" })), "Claude network errors are typed");
+    assert(/No Claude Code OAuth/.test(claudeErrorText({ ok: false, error: "No Claude Code OAuth credentials found." })), "fixed helper messages still pass through");
   },
   prices(assert) {
     const now = Date.UTC(2026, 11, 3, 12);
@@ -108,6 +192,30 @@ const SUITES = {
           L.findLayoutNode(dSheet, "sheet").children.some((c) => c.id === L.PANEL_BLOCK_ID),
         "new Herdr sheet layout docks panel inside sheet and bar at bottom",
       );
+      const countIds = (n, id) => (!n || typeof n !== "object" ? 0 : (n.id === id ? 1 : 0) + (Array.isArray(n.children) ? n.children.reduce((a, c) => a + countIds(c, id), 0) : 0));
+      const migrated = JSON.stringify({
+        id: "root", type: "row", children: [{ id: "work", type: "column", children: [
+          { id: "work-body", type: "row", children: [
+            { id: "sheet", type: "row", children: [{ id: "main", type: "block" }] },
+            { id: L.PANEL_BLOCK_ID, type: "block", hidden: true, content: { mod: "ai-usage-monitor" } },
+          ] },
+          { id: "status", type: "row", children: [{ id: L.BAR_BLOCK_ID, type: "block" }] },
+        ] }],
+      });
+      const pMig = L.planUsageLayout(migrated, null, "main");
+      const dMig = JSON.parse(pMig.text);
+      assert(pMig.ok && !pMig.changed && countIds(dMig, L.PANEL_BLOCK_ID) === 1 && countIds(dMig, L.BAR_BLOCK_ID) === 1, "migrated layout with panel under work-body and a sheet gains no second panel");
+      const customBottom = JSON.stringify({
+        id: "root", type: "row", children: [{ id: "work", type: "column", children: [
+          { id: "work-body", type: "row", children: [{ id: "main", type: "block" }] },
+          { id: "work-bottom", type: "block", size: { px: 30 }, content: { mod: "my-ticker", props: { x: 1 } } },
+        ] }],
+      });
+      const dCb = JSON.parse(L.planUsageLayout(null, customBottom, "main").text);
+      const keptBottom = L.findLayoutNode(dCb, "work-bottom");
+      assert(keptBottom && keptBottom.content.mod === "my-ticker" && keptBottom.content.props.x === 1 && L.findLayoutNode(dCb, "status").size.px === 30 && countIds(dCb, L.BAR_BLOCK_ID) === 1, "custom work-bottom content is kept next to the bar");
+      assert(L.isSafeLayoutName("main") && L.isSafeLayoutName("main-usage") && L.isSafeLayoutName("my_layout.v2"), "plain layout names accepted");
+      assert(!L.isSafeLayoutName("../main") && !L.isSafeLayoutName("a/b") && !L.isSafeLayoutName("..") && !L.isSafeLayoutName(".hidden") && !L.isSafeLayoutName("a\nb") && !L.isSafeLayoutName('a"b') && !L.isSafeLayoutName(""), "layout names with separators, dots or quotes refused");
         },
 
   forecast(assert) {
@@ -154,6 +262,16 @@ const SUITES = {
     assert(b({ mode: "off", majorIncident: true }) === null, "off -> nothing");
     assert(b({ fractions: [] }) === null && b({ fractions: [NaN, undefined] }) === null, "no data -> no badge");
     assert(b({ mode: "always", fractions: [1.4, -0.2] }) === "0%", "fractions clamped to 0..1");
+  },
+  logs(assert) {
+    // The Python itself is exercised outside Herdr; these guard the templates.
+    const scripts = [LOCAL_TOKENS_SCRIPT, AGENT_SPEND_SCRIPT, LOCAL_LLM_SCRIPT];
+    assert(scripts.every((s) => s.includes(SCAN_PY)), "every log reader includes the shared scan helpers");
+    assert(SCAN_PY.includes("followlinks=False") && SCAN_PY.includes("O_NOFOLLOW") && SCAN_PY.includes("S_ISREG"), "logs: regular files under the intended roots only");
+    assert(scripts.every((s) => !/glob\.glob|json\.load\(open|int\([^)]*\bor 0\)/.test(s)), "logs: no unbounded glob, open or int() cast of a record field");
+    assert(SCAN_PY.includes("MAX_LINE_BYTES") && SCAN_PY.includes("SCAN_SECONDS") && SCAN_PY.includes("_head_hash"), "logs: bounded work and rotation detection");
+    assert(LOCAL_LLM_SCRIPT.includes(String.raw`r'"prompt_tokens"\s*:\s*(\d+)'`) && LOCAL_LLM_SCRIPT.includes(String.raw`\b(qwen|llama`), "logs: regex escapes survive the JS template");
+    assert(scripts.every((s) => !/^\s*(match|case) [^=]*:\s*$/m.test(s)), "logs: no Python 3.10 match statements");
   },
 };
 
@@ -255,7 +373,7 @@ SUITES.credentials = (assert) => {
 
   const provider = { id: "openrouter", launchCmd: ["openrouter-cli"] };
   const argv = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: { file: "~/.openrouter/work_key" } } });
-  assert(argv && argv[2].includes("cat -- \"$REAL_HOME/\"'.openrouter/work_key'") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
+  assert(argv && argv[2].includes("head -c 65536 -- \"$REAL_HOME/\"'.openrouter/work_key'") && argv[2].includes("[ ! -L \"$REAL_HOME/\"'.openrouter/work_key' ]") && !argv[2].includes("cat --") && !argv[2].includes("sk-"), "launch resolves the file in the tab's shell");
   const argv2 = buildLaunchArgv(provider, { env: { OPENROUTER_API_KEY: "sk-plain-secret" } });
   assert(!JSON.stringify(argv2).includes("sk-plain-secret"), "launch never exports a plain-text secret");
   const opc = cleanProfileEnv({ OPENCODE_API_KEY: { fromEnv: "OPC_WORK_KEY" }, OPENCODE_CONFIG_DIR: "~/.opencode-work" });
@@ -360,9 +478,14 @@ SUITES.analyticsAndAlerts = (assert) => {
   const whDirect = parseWebhookConfig({ url: "https://ntfy.sh/test-topic", format: "ntfy" });
   const whRef = parseWebhookConfig({ url: { file: "~/.config/herdr-app/hook" }, format: "slack" });
   const whHttp = parseWebhookConfig({ url: "http://ntfy.sh/insecure" });
-  assert(whDirect && whDirect.format === "ntfy" && whRef?.url?.file === "~/.config/herdr-app/hook" && whHttp === null, "webhook config enforces https or secret ref");
-  assert(describeWebhookTarget(whDirect) === "ntfy.sh (ntfy)" && describeWebhookTarget(whRef) === "file ref (slack)", "webhook target label hides secret paths");
-
+  assert(whDirect && whDirect.format === "ntfy" && whDirect.service === "ntfy" && whRef?.source === "file" && whHttp === null, "webhook config enforces https or secret ref");
+  const SENTINEL = "SECRET-TOKEN-5c1a";
+  const whSlack = parseWebhookConfig({ url: `https://hooks.slack.com/services/T0/B0/${SENTINEL}` });
+  const whKey = parseWebhookConfig({ url: { keychain: `svc-${SENTINEL}` } });
+  const whLook = parseWebhookConfig({ url: `https://hooks.slack.com.evil.example/${SENTINEL}` });
+  assert(!JSON.stringify([whDirect, whRef, whSlack, whKey, whLook]).includes(SENTINEL) && !JSON.stringify(whRef).includes("herdr-app/hook"), "webhook summary keeps no URL, path or reference target");
+  assert(whSlack.service === "slack" && whLook.service === "custom", "webhook services match whole DNS labels");
+  assert(describeWebhookTarget(whDirect) === "ntfy, URL in settings file (ntfy)" && describeWebhookTarget(whRef) === "file ref (slack)" && !describeWebhookTarget(whLook).includes("evil"), "webhook target label shows no host or path");
   const serialized = serializeAccountsConfig([], { prices: cp, webhook: whDirect });
   assert(serialized.includes('"prices"') && serialized.includes('"webhook"'), "serializeAccountsConfig preserves prices and webhook");
 
