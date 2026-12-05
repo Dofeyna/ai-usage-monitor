@@ -51,7 +51,7 @@ for url in urls:
     except urllib.error.HTTPError as e:
         last_err = f"Z.ai API returned HTTP {e.code}" + (f" (key for the other region? set ZAI_REGION)" if e.code in (401, 403) else "")
     except Exception as e:
-        last_err = str(e)
+        last_err = safe_error("Z.ai API", e)
 
 print(json.dumps({"ok": False, "error": last_err}))
 `;

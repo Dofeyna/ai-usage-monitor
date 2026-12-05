@@ -52,7 +52,7 @@ for url in endpoints:
     except urllib.error.HTTPError as e:
         last_err = f"Moonshot API returned HTTP {e.code}" + (f" (key for the other region? set MOONSHOT_REGION)" if e.code in (401, 403) else "")
     except Exception as e:
-        last_err = str(e)
+        last_err = safe_error("Moonshot API", e)
 
 print(json.dumps({"ok": False, "error": last_err}))
 `;

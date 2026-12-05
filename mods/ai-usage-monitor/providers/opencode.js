@@ -7,7 +7,7 @@ import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
 const OPENCODE_FETCH_SCRIPT = `${SAFE_HTTP_PY}
 ALLOWED_HOSTS = {"opencode.ai"}
 
-import json, os, sqlite3, sys, urllib.error, urllib.request
+import json, os, sqlite3, stat, sys, urllib.error, urllib.parse, urllib.request
 
 home = os.path.expanduser("~")
 custom_dir = os.environ.get("OPENCODE_CONFIG_DIR") or ""
@@ -16,6 +16,22 @@ data_dir = os.path.expanduser(custom_dir) if custom_dir else os.path.join(home, 
 go_key = (os.environ.get("OPENCODE_API_KEY") or "").strip()
 console_token = ""
 org_id = ""
+
+def read_small_file(path, limit=65536):
+    # A regular file only: never blocks on a FIFO or device, and a huge file is refused.
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, limit + 1)
+        return None if len(data) > limit else data.decode("utf-8", "ignore")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 def extract_secret(raw):
     if isinstance(raw, str):
@@ -45,7 +61,8 @@ def extract_secret(raw):
 db_path = os.path.join(data_dir, "opencode.db")
 if os.path.isfile(db_path):
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
+        # Percent-encode the path so "?", "#" or "%" in it can't change the URI's meaning.
+        conn = sqlite3.connect("file:" + urllib.parse.quote(os.path.abspath(db_path)) + "?mode=ro", uri=True, timeout=3)
         cur = conn.cursor()
         rows = cur.execute(
             "SELECT integration_id, value FROM credential WHERE active = 1 AND integration_id IN ('opencode-go', 'opencode')"
@@ -68,10 +85,13 @@ for cand in (
     os.path.join(data_dir, "auth.json"),
     os.path.join(home, ".config", "opencode", "auth.json"),
 ):
-    if (go_key and console_token) or not os.path.isfile(cand):
+    if go_key and console_token:
+        continue
+    raw = read_small_file(cand, 1024 * 1024)
+    if raw is None:
         continue
     try:
-        d = json.load(open(cand, "r", encoding="utf-8"))
+        d = json.loads(raw)
         if isinstance(d, dict):
             if not go_key and "opencode-go" in d:
                 tok, _ = extract_secret(d.get("opencode-go"))
@@ -88,14 +108,10 @@ for cand in (
 
 if not go_key and not console_token:
     for fname in ("api_key", "key", "token"):
-        p = os.path.join(data_dir, fname)
-        try:
-            v = open(p, "r", encoding="utf-8").read().strip()
-            if v:
-                go_key = v
-                break
-        except Exception:
-            pass
+        v = (read_small_file(os.path.join(data_dir, fname)) or "").strip()
+        if v:
+            go_key = v
+            break
 
 if not go_key and not console_token:
     print(json.dumps({"ok": False, "error": "No OpenCode credentials found (sign in with 'opencode' or set OPENCODE_API_KEY)."}))
@@ -126,7 +142,7 @@ if go_key:
         except urllib.error.HTTPError as e:
             last_err = f"OpenCode Go API returned HTTP {e.code}"
         except Exception as e:
-            last_err = str(e)
+            last_err = safe_error("OpenCode Go API", e)
 
 if console_token and org_id:
     headers = {
@@ -142,7 +158,7 @@ if console_token and org_id:
             last_err = f"OpenCode Zen API returned HTTP {e.code}"
     except Exception as e:
         if not go_data:
-            last_err = str(e)
+            last_err = safe_error("OpenCode Zen API", e)
 
 if not go_data and not zen_data:
     print(json.dumps({"ok": False, "error": last_err or "Could not fetch OpenCode usage"}))

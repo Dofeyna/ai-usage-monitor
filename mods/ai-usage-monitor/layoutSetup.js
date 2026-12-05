@@ -63,12 +63,20 @@ export function layoutHasAnchors(tree) {
   return hasBody && hasBarAnchor;
 }
 
-function patchStatus(node) {
+// The bar row is at least as tall as Herdr's status bar (work-bottom is often an 8px spacer).
+const BAR_ROW_MIN_PX = 28;
+function barRowSize(size) {
+  const px = size && typeof size.px === "number" ? size.px : 0;
+  return px >= BAR_ROW_MIN_PX ? size : { px: BAR_ROW_MIN_PX };
+}
+
+/** Docks the bar at `anchorId` ("status" or "work-bottom"), searching the whole tree. */
+function patchStatus(node, anchorId) {
   if (!node || typeof node !== "object" || !Array.isArray(node.children)) return false;
   const children = node.children;
   for (let i = 0; i < children.length; i++) {
     const child = children[i];
-    if (child && typeof child === "object" && child.id === "status") {
+    if (anchorId === "status" && child && typeof child === "object" && child.id === "status") {
       if (child.type === "row") {
         const sub = Array.isArray(child.children) ? child.children : (child.children = []);
         const j = sub.findIndex((sc) => sc && sc.id === BAR_BLOCK_ID);
@@ -79,7 +87,7 @@ function patchStatus(node) {
       children[i] = {
         id: "status",
         type: "row",
-        size: child.size ?? { px: 28 },
+        size: barRowSize(child.size),
         resizable: false,
         divider: { width: 0, color: "border" },
         background: "chrome",
@@ -95,27 +103,21 @@ function patchStatus(node) {
       };
       return true;
     }
-    if (child && typeof child === "object" && child.id === "work-bottom") {
+    if (anchorId === "work-bottom" && child && typeof child === "object" && child.id === "work-bottom") {
+      // Keep whatever the person put in work-bottom: it becomes the row's
+      // flexible first cell, with the bar docked to its right.
       children[i] = {
         id: "status",
         type: "row",
-        size: { px: 28 },
+        size: barRowSize(child.size),
         resizable: false,
         divider: { width: 0, color: "border" },
         background: "chrome",
-        children: [
-          {
-            id: "status-spacer",
-            type: "row",
-            size: { weight: 1 },
-            children: [],
-          },
-          barBlock(),
-        ],
+        children: [{ ...child, size: { weight: 1 } }, barBlock()],
       };
       return true;
     }
-    if (patchStatus(child)) return true;
+    if (patchStatus(child, anchorId)) return true;
   }
   return false;
 }
@@ -150,9 +152,20 @@ function patchWorkBody(node, panelHidden) {
  * Existing blocks are left as they are, so re-running is a no-op.
  */
 export function patchUsageLayout(doc, { panelHidden = false } = {}) {
-  const addedBar = patchStatus(doc);
-  const addedPanel = patchWorkBody(doc, panelHidden);
+  // Look across the whole tree first: an older migration may have put a block
+  // somewhere the anchor search below wouldn't revisit (e.g. the panel directly
+  // under work-body when a `sheet` now exists). Never add a second copy.
+  const present = usageBlocksIn(doc);
+  // Prefer an existing `status` node anywhere in the tree; only use work-bottom
+  // when there is none, so the result never holds two nodes with id "status".
+  const addedBar = present.bar ? false : patchStatus(doc, "status") || patchStatus(doc, "work-bottom");
+  const addedPanel = present.panel ? false : patchWorkBody(doc, panelHidden);
   return { doc, addedBar, addedPanel, changed: addedBar || addedPanel };
+}
+
+/** A layout name is a single file-name component: no separators, dots-only names or control characters. */
+export function isSafeLayoutName(name) {
+  return typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name) && !name.includes("..");
 }
 
 export function usageLayoutPath(appHomeDir) {
@@ -195,6 +208,9 @@ export function planUsageLayout(existingText, sourceText, sourceName) {
  * closes floating windows and restarts this copy.
  */
 export async function writeUsageLayout({ readTextFile, writeTextFile, appHomeDir, sourceName }) {
+  if (!isSafeLayoutName(sourceName)) {
+    return { ok: false, error: `"${String(sourceName).slice(0, 64)}" is not a plain layout name` };
+  }
   const path = usageLayoutPath(appHomeDir);
   const existing = await readTextFile(path);
   const source = existing == null ? await readTextFile(`${appHomeDir}/layouts/${sourceName}.json`) : null;

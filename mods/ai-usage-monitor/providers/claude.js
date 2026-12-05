@@ -96,8 +96,71 @@ if not ordered:
     }))
     sys.exit(0)
 
-last_err = None
+# Only the fields normalizeClaude() reads cross the stdout boundary; anything
+# else the API adds (ids, names, org details) stays on this host.
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+def _str(v, n=120):
+    return v[:n] if isinstance(v, str) else None
+
+def _window(w):
+    if not isinstance(w, dict):
+        return None
+    return {"utilization": _num(w.get("utilization")), "utilization_precise": _num(w.get("utilization_precise")), "resets_at": _str(w.get("resets_at"), 64)}
+
+def _money(m):
+    if not isinstance(m, dict):
+        return None
+    return {"amount_minor": _num(m.get("amount_minor")), "exponent": _num(m.get("exponent")), "currency": _str(m.get("currency"), 8)}
+
+def project_usage(u):
+    if not isinstance(u, dict):
+        return {}
+    out = {}
+    for k in ("five_hour", "seven_day", "seven_day_sonnet", "seven_day_opus"):
+        w = _window(u.get(k))
+        if w:
+            out[k] = w
+    lims = []
+    for lim in (u.get("limits") if isinstance(u.get("limits"), list) else [])[:32]:
+        if not isinstance(lim, dict):
+            continue
+        scope = lim.get("scope") if isinstance(lim.get("scope"), dict) else {}
+        model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+        lims.append({
+            "kind": _str(lim.get("kind"), 32),
+            "percent": _num(lim.get("percent")),
+            "percent_precise": _num(lim.get("percent_precise")),
+            "resets_at": _str(lim.get("resets_at"), 64),
+            "scope": {"model": {"display_name": _str(model.get("display_name"), 64), "id": _str(model.get("id"), 64)}, "surface": _str(scope.get("surface"), 64)},
+        })
+    if lims:
+        out["limits"] = lims
+    extra = u.get("extra_usage")
+    if isinstance(extra, dict):
+        out["extra_usage"] = {"is_enabled": extra.get("is_enabled") is True}
+    spend = u.get("spend")
+    if isinstance(spend, dict):
+        out["spend"] = {"used": _money(spend.get("used")), "limit": _money(spend.get("limit"))}
+    return out
+
+def parse_retry_after(value):
+    # Retry-After is either delta-seconds or an HTTP-date (RFC 9110 10.2.3).
+    if value is None:
+        return None
+    v = str(value).strip()
+    if v.isdigit():
+        return int(v)
+    try:
+        import email.utils, time as _time
+        ts = email.utils.parsedate_to_datetime(v).timestamp()
+        return max(0, int(round(ts - _time.time())))
+    except Exception:
+        return None
+
 last_status = 0
+last_reason = "network"
 last_retry_after = None
 for c in ordered:
     req = urllib.request.Request(
@@ -111,40 +174,33 @@ for c in ordered:
     )
     try:
         with safe_urlopen(req, timeout=15) as resp:
-            usage = json.loads(resp.read().decode("utf-8"))
+            usage = project_usage(json.loads(resp.read().decode("utf-8")))
             account["plan"] = format_plan(c.get("subscriptionType"), c.get("rateLimitTier")) or account["plan"]
             print(json.dumps({"ok": True, "usage": usage, "account": account}))
             sys.exit(0)
     except urllib.error.HTTPError as e:
+        # The response body is never forwarded: it can carry account details.
         last_status = e.code
+        last_reason = "http"
         try:
-            ra = e.headers.get("Retry-After") if e.headers else None
-            if ra and str(ra).strip().isdigit():
-                last_retry_after = int(str(ra).strip())
+            last_retry_after = parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
         except Exception:
-            pass
-        body = ""
-        try:
-            body = e.read().decode("utf-8")
-        except Exception:
-            pass
-        try:
-            parsed = json.loads(body)
-            last_err = parsed.get("error", {}).get("message") or body[:240]
-        except Exception:
-            last_err = body[:240] or f"HTTP {e.code}"
+            last_retry_after = None
         if e.code == 401:
             continue
         break
-    except Exception as e:
-        last_err = str(e)
+    except ValueError:
+        last_reason = "refused"
+        break
+    except Exception:
+        last_reason = "network"
         break
 
 print(json.dumps({
     "ok": False,
     "status": last_status,
+    "reason": last_reason,
     "retryAfterSec": last_retry_after,
-    "error": last_err or "Failed to fetch Claude usage",
 }))
 `;
 
@@ -303,6 +359,27 @@ function normalizeClaude(payload, machine) {
   };
 }
 
+// Helper stdout and stderr are never shown verbatim: they can carry upstream
+// response text. Only a credential-reference failure (a variable name) and the
+// exit code are surfaced.
+export function helperExitError(res, name) {
+  const line = String(res?.stderr || "")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => /^Credential reference unavailable: [A-Za-z_][A-Za-z0-9_]*$/.test(l));
+  if (res?.code === 78 && line) return new Error(line);
+  if (res?.code === 127) return new Error(`${name} helper: python3 not found`);
+  return new Error(`${name} helper exited with code ${res?.code}`);
+}
+
+// Builds the user-facing error from the helper's typed fields only.
+export function claudeErrorText(payload) {
+  if (payload?.error) return String(payload.error);
+  if (payload?.reason === "refused") return "Claude usage request refused: not an approved HTTPS endpoint";
+  if (payload?.reason === "network" || !payload?.status) return "Couldn't reach the Anthropic usage API (network error)";
+  return `Anthropic usage API error (HTTP ${payload.status})`;
+}
+
 export const claudeProvider = {
   id: "claude",
   code: "CLD",
@@ -319,10 +396,7 @@ export const claudeProvider = {
     }
 
     const res = await runPython(exec, machine, CLAUDE_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 25000, env);
-    if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Claude usage helper exited with code ${res.code}`);
-    }
+    if (res.code !== 0) throw helperExitError(res, "Claude usage");
     const payload = parseJsonPayload(res.stdout, "claude usage");
     if (!payload.ok) {
       if (payload.status === 429) {
@@ -336,7 +410,7 @@ export const claudeProvider = {
       if (payload.status === 401) {
         throw new Error("Claude OAuth token expired — open Claude Code once to refresh login.");
       }
-      throw new Error(payload.error || "Failed to fetch Claude usage");
+      throw new Error(claudeErrorText(payload));
     }
     const snap = normalizeClaude(payload, machine);
     snap.profileId = profile?.id || "default";

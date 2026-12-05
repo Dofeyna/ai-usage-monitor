@@ -48,11 +48,12 @@ for url in urls:
             if body.get("model_remains") or (body.get("base_resp") or {}).get("status_code") == 0:
                 print(json.dumps({"ok": True, "data": body}))
                 sys.exit(0)
-            last_err = (body.get("base_resp") or {}).get("status_msg") or last_err
+            code = (body.get("base_resp") or {}).get("status_code")
+            last_err = "MiniMax API returned an error" + (" (code " + str(code) + ")" if isinstance(code, int) else "")
     except urllib.error.HTTPError as e:
         last_err = f"MiniMax API returned HTTP {e.code}" + (f" (key for the other region? set MINIMAX_REGION)" if e.code in (401, 403) else "")
     except Exception as e:
-        last_err = str(e)
+        last_err = safe_error("MiniMax API", e)
 
 print(json.dumps({"ok": False, "error": last_err}))
 `;

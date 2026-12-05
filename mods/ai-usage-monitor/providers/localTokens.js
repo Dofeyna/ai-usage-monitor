@@ -87,7 +87,7 @@ def _live_rates(m, prompt):
     return None
 
 def model_rates(model, prompt=0, ts=0.0):
-    m = (model or "").lower()
+    m = str(model or "").lower()
     live = _live_rates(m, prompt)
     if live:
         return live
@@ -161,21 +161,362 @@ def calc_cache_saved(model, inp, cache_read, cache_write, ts=0.0):
     return (cache_read * max(0.0, r_in - r_cr)) / 1_000_000.0
 
 def parse_ts(val):
-    if not val:
+    # Seconds since the epoch, or 0.0 for anything that isn't a usable time.
+    if not val or isinstance(val, bool):
         return 0.0
     if isinstance(val, (int, float)):
-        return val / 1000.0 if val > 1e12 else float(val)
+        v = float(val)
+        v = v / 1000.0 if v > 1e12 else v
+        return v if 0 < v < 4102444800 else 0.0
     try:
-        s = str(val).replace("Z", "+00:00")
-        return datetime.datetime.fromisoformat(s).timestamp()
+        s = str(val)[:64].strip().replace("Z", "+00:00")
+        # Python 3.9's fromisoformat takes only 3 or 6 fractional digits.
+        s = _re.sub(r"\\.(\\d+)", lambda m: "." + (m.group(1) + "000000")[:6], s, count=1)
+        v = datetime.datetime.fromisoformat(s).timestamp()
+        return v if 0 < v < 4102444800 else 0.0
     except Exception:
         return 0.0
 `;
 
-const LOCAL_TOKENS_SCRIPT = `
-import datetime, glob, json, os, sys, time
+/**
+ * Python helpers for reading usage logs: regular files under the intended roots
+ * only (no symlinks followed), per-record validation so one malformed row is
+ * skipped instead of failing the scan, bounded time/bytes per run, and per-file
+ * progress kept in ~/.cache/ai-usage-monitor so a growing log is read only from
+ * where the last run stopped (a replaced or truncated file is read again).
+ */
+export const SCAN_PY = `
+# Shared log-scanning helpers: bounded work, regular files only, and per-file
+# progress kept between runs so a growing log is read from where it stopped.
+import fnmatch as _fnmatch, hashlib as _hashlib, json as _sjson, os as _sos, stat as _sstat
+import tempfile as _stempfile, time as _stime
+
+MAX_JSON_BYTES = 64 * 1024 * 1024    # whole-file JSON logs larger than this are skipped
+MAX_LINE_BYTES = 8 * 1024 * 1024     # a longer JSONL record is skipped
+MAX_FILES = 50000                    # per discovery root
+MAX_STATE_BYTES = 256 * 1024 * 1024
+SCAN_START = _stime.time()
+SCAN_SECONDS = 6.0                   # stop reading new bytes after this (well under the 20 s helper timeout: state load/save and totals come on top); the rest is read next run
+SCAN_BYTES = [1024 * 1024 * 1024]    # and after this many bytes
+scan_partial = [False]
+STATE_VERSION = 1
+
+def scan_over():
+    if SCAN_BYTES[0] <= 0 or _stime.time() - SCAN_START > SCAN_SECONDS:
+        scan_partial[0] = True
+        return True
+    return False
+
+def num(v):
+    """A non-negative token count, or 0 for anything that isn't one."""
+    if v is None or isinstance(v, bool):
+        return 0
+    if isinstance(v, int):
+        return v if 0 <= v < 10 ** 15 else 0
+    if isinstance(v, float):
+        return int(v) if 0 <= v < 1e15 else 0
+    if isinstance(v, str):
+        s = v.strip()
+        return int(s) if s.isascii() and s.isdigit() and len(s) < 16 else 0
+    return 0
+
+def text(v, limit=400):
+    return v[:limit] if isinstance(v, str) else ""
+
+def obj(v):
+    return v if isinstance(v, dict) else {}
+
+def each(items, fn):
+    """fn(item) -> list of records, per item; one bad item never stops the rest."""
+    out = []
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        try:
+            got = fn(item)
+        except Exception:
+            continue
+        if got:
+            out.extend(got)
+    return out
+
+def _name_ok(name, pat):
+    if name.startswith(".") and not pat.startswith("."):
+        return False
+    return _fnmatch.fnmatchcase(name, pat)
+
+def find_files(root, pattern):
+    """[(path, lstat)] of regular files under root matching pattern ("a/*/b.jsonl",
+    or "**/*.json" for any depth). Never follows a symlinked folder or file below
+    root, so every result is inside it."""
+    out = []
+    try:
+        real = _sos.path.realpath(root)
+        if not _sos.path.isdir(real):
+            return out
+    except Exception:
+        return out
+    recursive = pattern.startswith("**/")
+    parts = [pattern[3:]] if recursive else pattern.split("/")
+    last = len(parts) - 1
+    for dirpath, dirnames, filenames in _sos.walk(real, followlinks=False):
+        rel = _sos.path.relpath(dirpath, real)
+        level = 0 if rel == "." else rel.count(_sos.sep) + 1
+        if recursive:
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            fpat = parts[0]
+        elif level < last:
+            dirnames[:] = sorted(d for d in dirnames if _name_ok(d, parts[level]))
+            continue
+        else:
+            dirnames[:] = []
+            if level > last:
+                continue
+            fpat = parts[last]
+        for fn in sorted(filenames):
+            if not _name_ok(fn, fpat):
+                continue
+            full = _sos.path.join(dirpath, fn)
+            try:
+                st = _sos.lstat(full)
+            except OSError:
+                continue
+            if _sstat.S_ISREG(st.st_mode):
+                out.append((full, st))
+                if len(out) >= MAX_FILES:
+                    scan_partial[0] = True
+                    return out
+    return out
+
+def regular_stat(path):
+    try:
+        st = _sos.lstat(path)
+    except OSError:
+        return None
+    return st if _sstat.S_ISREG(st.st_mode) else None
+
+def open_regular(path):
+    """Binary file object for a regular file, without following a final symlink
+    or blocking on a FIFO or device; None otherwise."""
+    flags = _sos.O_RDONLY | getattr(_sos, "O_NOFOLLOW", 0) | getattr(_sos, "O_NONBLOCK", 0)
+    try:
+        fd = _sos.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if _sstat.S_ISREG(_sos.fstat(fd).st_mode):
+            return _sos.fdopen(fd, "rb")
+    except Exception:
+        pass
+    try:
+        _sos.close(fd)
+    except OSError:
+        pass
+    return None
+
+def read_json_file(path, limit=MAX_JSON_BYTES):
+    f = open_regular(path)
+    if f is None:
+        return None
+    try:
+        with f:
+            raw = f.read(limit + 1)
+        if len(raw) > limit:
+            return None
+        SCAN_BYTES[0] -= len(raw)
+        return _sjson.loads(raw.decode("utf-8", "ignore"))
+    except Exception:
+        return None
+
+def _mtime_ns(st):
+    return getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+
+def _same_file(ent, st):
+    return isinstance(ent, dict) and ent.get("dev") == st.st_dev and ent.get("ino") == st.st_ino
+
+def _head_hash(f, n):
+    f.seek(0)
+    return _hashlib.sha256(f.read(min(n, 4096))).hexdigest()[:32]
+
+def _keep(recs, cutoff):
+    if cutoff is None:
+        return recs
+    out = []
+    for r in recs:
+        try:
+            if r[1] >= cutoff:
+                out.append(r)
+        except Exception:
+            continue
+    return out
+
+class ScanState:
+    """Per-file progress between runs, in ~/.cache/ai-usage-monitor/<name> (0600).
+    Keyed by each log file's absolute path (for Claude that path also encodes
+    the project's working directory and the session id), and holds numeric
+    usage, model names, timestamps and project folder names; never message
+    text. Losing it only costs a full reread."""
+
+    def __init__(self, name, keep_secs=0):
+        base = _sos.environ.get("XDG_CACHE_HOME") or _sos.path.join(_sos.path.expanduser("~"), ".cache")
+        self.dir = _sos.path.join(base, "ai-usage-monitor")
+        self.path = _sos.path.join(self.dir, name)
+        self.keep = keep_secs
+        self.old = {}
+        self.new = {}
+        self.dirty = False
+        raw = None
+        f = open_regular(self.path)
+        if f is not None:
+            try:
+                with f:
+                    raw = f.read(MAX_STATE_BYTES + 1)
+            except Exception:
+                raw = None
+        if raw and len(raw) <= MAX_STATE_BYTES:
+            try:
+                d = _sjson.loads(raw.decode("utf-8", "ignore"))
+                if isinstance(d, dict) and d.get("v") == STATE_VERSION and isinstance(d.get("files"), dict):
+                    self.old = d["files"]
+            except Exception:
+                self.old = {}
+
+    def get(self, key):
+        ent = self.old.get(key)
+        return ent if isinstance(ent, dict) else None
+
+    def put(self, key, ent, changed):
+        ent["seen"] = int(_stime.time())
+        self.new[key] = ent
+        if changed:
+            self.dirty = True
+
+    def save(self):
+        files = dict(self.new)
+        now = _stime.time()
+        for k, e in self.old.items():
+            if k in files:
+                continue
+            if self.keep and isinstance(e, dict) and now - (e.get("seen") or 0) < self.keep:
+                files[k] = e
+            else:
+                self.dirty = True
+        if not self.dirty:
+            return
+        tmp = None
+        try:
+            _sos.makedirs(self.dir, mode=0o700, exist_ok=True)
+            st = _sos.lstat(self.dir)
+            if not _sstat.S_ISDIR(st.st_mode) or st.st_uid != _sos.getuid():
+                return
+            if st.st_mode & 0o077:
+                _sos.chmod(self.dir, 0o700)
+            fd, tmp = _stempfile.mkstemp(prefix=".state-", dir=self.dir)
+            with _sos.fdopen(fd, "w", encoding="utf-8") as f:
+                _sjson.dump({"v": STATE_VERSION, "files": files}, f, separators=(",", ":"))
+            _sos.replace(tmp, self.path)
+            tmp = None
+        except Exception:
+            pass
+        finally:
+            if tmp:
+                try:
+                    _sos.unlink(tmp)
+                except OSError:
+                    pass
+
+def _parse_line(line, handler, ctx, needles, as_json):
+    try:
+        if needles and not any(n in line for n in needles):
+            return []
+        s = line.decode("utf-8", "ignore")
+        if as_json:
+            d = _sjson.loads(s)
+            if not isinstance(d, dict):
+                return []
+        else:
+            d = s
+        return handler(d, ctx) or []
+    except Exception:
+        return []
+
+def scan_lines(state, key, path, st, handler, ctx0, needles=None, as_json=True, cutoff=None):
+    """Records (lists, [key, ts, ...]) from every line of an append-only log.
+    handler(record_or_line, ctx) returns a list of records and may update ctx,
+    which is kept with the file's progress. Only complete lines are committed;
+    a replaced, truncated or rewritten file is read again from the start."""
+    ent = state.get(key)
+    mt = _mtime_ns(st)
+    if (_same_file(ent, st) and ent.get("off") == st.st_size and ent.get("mt") == mt
+            and isinstance(ent.get("recs"), list)):
+        recs = _keep(ent["recs"], cutoff)
+        ent["recs"] = recs
+        state.put(key, ent, False)
+        return recs
+    f = open_regular(path)
+    if f is None:
+        return []
+    tail = []
+    with f:
+        off, recs, ctx = 0, [], dict(ctx0)
+        if (_same_file(ent, st) and isinstance(ent.get("off"), int) and 0 < ent["off"] <= st.st_size
+                and isinstance(ent.get("recs"), list) and isinstance(ent.get("ctx"), dict)
+                and _head_hash(f, ent["off"]) == ent.get("h")):
+            off, recs, ctx = ent["off"], ent["recs"], ent["ctx"]
+        f.seek(off)
+        while not scan_over():
+            line = f.readline(MAX_LINE_BYTES)
+            if not line:
+                break
+            if not line.endswith(b"\\n"):
+                if len(line) < MAX_LINE_BYTES:
+                    # Unterminated last line: count it now, commit it once it is complete.
+                    tail = _parse_line(line, handler, dict(ctx), needles, as_json)
+                    break
+                while line and not line.endswith(b"\\n"):
+                    SCAN_BYTES[0] -= len(line)
+                    line = f.readline(MAX_LINE_BYTES)
+                if not line:
+                    break
+                off = f.tell()
+                continue
+            off = f.tell()
+            SCAN_BYTES[0] -= len(line)
+            recs.extend(_parse_line(line, handler, ctx, needles, as_json))
+        h = _head_hash(f, off) if off else ""
+    recs = _keep(recs, cutoff)
+    state.put(key, {"dev": st.st_dev, "ino": st.st_ino, "off": off, "mt": mt, "h": h, "ctx": ctx, "recs": recs}, True)
+    return recs + _keep(tail, cutoff)
+
+def scan_json(state, key, path, st, handler, cutoff=None):
+    """Records from a whole-file JSON log, reparsed only when the file changed."""
+    ent = state.get(key)
+    mt = _mtime_ns(st)
+    if (_same_file(ent, st) and ent.get("off") == st.st_size and ent.get("mt") == mt
+            and isinstance(ent.get("recs"), list)):
+        recs = _keep(ent["recs"], cutoff)
+        ent["recs"] = recs
+        state.put(key, ent, False)
+        return recs
+    if st.st_size > MAX_JSON_BYTES or scan_over():
+        return []
+    data = read_json_file(path)
+    recs = []
+    if data is not None:
+        try:
+            recs = handler(data) or []
+        except Exception:
+            recs = []
+    recs = _keep(recs, cutoff)
+    state.put(key, {"dev": st.st_dev, "ino": st.st_ino, "off": st.st_size, "mt": mt, "recs": recs}, True)
+    return recs
+`;
+
+export const LOCAL_TOKENS_SCRIPT = `
+import datetime, json, os, sys, time
 
 ${PRICING_PY}
+${SCAN_PY}
 if len(sys.argv) > 1:
     try:
         LIVE_PRICES.update(json.loads(sys.argv[1]).get("prices") or {})
@@ -230,7 +571,7 @@ codex_dir = os.environ.get("CODEX_HOME") or os.path.join(home, ".codex")
 agy_brain = os.path.join(home, ".gemini", "antigravity-cli", "brain")
 
 def clean_project(cwd, fallback_slug=""):
-    c = (cwd or "").rstrip("/")
+    c = (cwd if isinstance(cwd, str) else "").rstrip("/")
     if c:
         if c == home or c == "~":
             return "~"
@@ -284,393 +625,284 @@ def record_turn(prov_id, ts, model, inp, cr, cw, out, proj):
         prec["todayIn"] += inp + cr + cw
         prec["todayCr"] += cr
 
-# 1. Claude Code local JSONL logs (deduplicated by message.id)
-claude_seen = {}
-for path in glob.glob(os.path.join(claude_dir, "projects", "*", "*.jsonl")):
-    try:
-        if os.path.getmtime(path) < earliest_cutoff - 3600:
-            continue
-    except OSError:
-        continue
-    proj_slug = os.path.basename(os.path.dirname(path))
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if '"usage"' not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                msg = d.get("message")
-                if not isinstance(msg, dict):
-                    continue
-                usage = msg.get("usage")
-                if not isinstance(usage, dict):
-                    continue
-                ts = parse_ts(d.get("timestamp"))
-                if ts < earliest_cutoff:
-                    continue
-                mid = msg.get("id") or d.get("uuid") or f"{path}:{ts}"
-                proj = clean_project(d.get("cwd"), proj_slug)
-                claude_seen[mid] = (
-                    ts,
-                    msg.get("model") or "claude",
-                    int(usage.get("input_tokens") or 0),
-                    int(usage.get("cache_read_input_tokens") or 0),
-                    int(usage.get("cache_creation_input_tokens") or 0),
-                    int(usage.get("output_tokens") or 0),
-                    proj,
-                )
-    except OSError:
-        continue
+# Every source below is read through find_files (regular files under its root,
+# no symlinks followed) and scan_lines/scan_json (one bad record is skipped, not
+# fatal; progress is kept so an unchanged log isn't parsed again). A record is
+# [dedupe key or None, ts, model, input, cache_read, cache_write, output, project].
+state = ScanState("local-tokens-v1.json")
+collected = []
 
-for ts, model, inp, cr, cw, out, proj in claude_seen.values():
-    record_turn("claude", ts, model, inp, cr, cw, out, proj)
+def fresh(st):
+    return st.st_mtime >= earliest_cutoff - 3600
+
+def turn(key, ts, model, inp, cr, cw, out, proj):
+    if ts < earliest_cutoff:
+        return []
+    return [[key, ts, model, inp, cr, cw, out, proj]]
+
+def take(prov_id, recs):
+    for r in recs:
+        collected.append((prov_id, r))
+
+def lines_of(prov_id, path, st, handler, ctx0, needles):
+    take(prov_id, scan_lines(state, prov_id + "|" + path, path, st, handler, ctx0, needles, cutoff=earliest_cutoff))
+
+def json_of(prov_id, path, st, handler):
+    take(prov_id, scan_json(state, prov_id + "|" + path, path, st, handler, cutoff=earliest_cutoff))
+
+# 1. Claude Code local JSONL logs (deduplicated by message.id)
+def h_claude(d, path, slug):
+    msg = obj(d.get("message"))
+    usage = msg.get("usage")
+    if not isinstance(usage, dict):
+        return []
+    ts = parse_ts(d.get("timestamp"))
+    mid = text(msg.get("id")) or text(d.get("uuid")) or "%s:%s" % (path, ts)
+    return turn(
+        mid, ts, text(msg.get("model")) or "claude",
+        num(usage.get("input_tokens")),
+        num(usage.get("cache_read_input_tokens")),
+        num(usage.get("cache_creation_input_tokens")),
+        num(usage.get("output_tokens")),
+        clean_project(text(d.get("cwd")), slug),
+    )
+
+for path, st in find_files(claude_dir, "projects/*/*.jsonl"):
+    if fresh(st):
+        slug = os.path.basename(os.path.dirname(path))
+        lines_of("claude", path, st, lambda d, ctx, p=path, s=slug: h_claude(d, p, s), {}, [b'"usage"'])
 
 # 2. Codex local JSONL session logs
-for path in glob.glob(os.path.join(codex_dir, "sessions", "*", "*", "*", "*.jsonl")):
-    try:
-        if os.path.getmtime(path) < earliest_cutoff - 3600:
-            continue
-    except OSError:
-        continue
-    proj = "codex"
-    model = "codex"
-    last_tot = -1
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if "token_count" not in line and "session_meta" not in line and "turn_context" not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                payload = d.get("payload")
-                if not isinstance(payload, dict):
-                    continue
-                ptype = payload.get("type")
-                if d.get("type") == "session_meta" and payload.get("cwd"):
-                    proj = clean_project(str(payload["cwd"]), "codex")
-                elif d.get("type") == "turn_context" and payload.get("model"):
-                    model = str(payload["model"])
-                elif ptype == "token_count":
-                    info = payload.get("info")
-                    if not isinstance(info, dict):
-                        continue
-                    tot = info.get("total_token_usage") or {}
-                    tot_n = int(tot.get("total_tokens") or 0)
-                    if tot_n <= 0 or tot_n == last_tot:
-                        continue
-                    last_tot = tot_n
-                    ts = parse_ts(d.get("timestamp"))
-                    if ts < earliest_cutoff:
-                        continue
-                    last_u = info.get("last_token_usage") or {}
-                    total_in = int(last_u.get("input_tokens") or 0)
-                    cr = int(last_u.get("cached_input_tokens") or 0)
-                    cw = int(last_u.get("cache_write_input_tokens") or 0)
-                    inp = max(0, total_in - cr)
-                    out = int(last_u.get("output_tokens") or 0)
-                    record_turn("codex", ts, model, inp, cr, cw, out, proj)
-    except OSError:
-        continue
+def h_codex(d, ctx):
+    payload = d.get("payload")
+    if not isinstance(payload, dict):
+        return []
+    if d.get("type") == "session_meta" and payload.get("cwd"):
+        ctx["proj"] = clean_project(text(payload.get("cwd")), "codex")
+    elif d.get("type") == "turn_context" and payload.get("model"):
+        ctx["model"] = text(payload.get("model")) or ctx["model"]
+    elif payload.get("type") == "token_count":
+        info = payload.get("info")
+        if not isinstance(info, dict):
+            return []
+        tot_n = num(obj(info.get("total_token_usage")).get("total_tokens"))
+        if tot_n <= 0 or tot_n == ctx["last"]:
+            return []
+        ctx["last"] = tot_n
+        ts = parse_ts(d.get("timestamp"))
+        last_u = obj(info.get("last_token_usage"))
+        total_in = num(last_u.get("input_tokens"))
+        cr = num(last_u.get("cached_input_tokens"))
+        cw = num(last_u.get("cache_write_input_tokens"))
+        return turn(None, ts, ctx["model"], max(0, total_in - cr), cr, cw, num(last_u.get("output_tokens")), ctx["proj"])
+    return []
+
+for path, st in find_files(codex_dir, "sessions/*/*/*/*.jsonl"):
+    if fresh(st):
+        lines_of("codex", path, st, h_codex, {"proj": "codex", "model": "codex", "last": -1},
+                 [b"token_count", b"session_meta", b"turn_context"])
 
 # 3. Antigravity local transcript.jsonl logs (numeric token fields only)
-for path in glob.glob(os.path.join(agy_brain, "*", ".system_generated", "logs", "transcript.jsonl")):
-    try:
-        if os.path.getmtime(path) < earliest_cutoff - 3600:
-            continue
-    except OSError:
-        continue
-    try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if '"input_tokens"' not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                if d.get("type") != "PLANNER_RESPONSE":
-                    continue
-                ts = parse_ts(d.get("created_at"))
-                if ts < earliest_cutoff:
-                    continue
-                model = d.get("model") or "gemini"
-                inp = int(d.get("input_tokens") or 0)
-                cr = int(d.get("cache_read_tokens") or 0)
-                out = int(d.get("output_tokens") or 0)
-                if inp + cr + out <= 0:
-                    continue
-                record_turn("antigravity", ts, model, inp, cr, 0, out, "antigravity")
-    except OSError:
-        continue
+def h_agy(d, ctx):
+    if d.get("type") != "PLANNER_RESPONSE":
+        return []
+    inp = num(d.get("input_tokens"))
+    cr = num(d.get("cache_read_tokens"))
+    out = num(d.get("output_tokens"))
+    if inp + cr + out <= 0:
+        return []
+    return turn(None, parse_ts(d.get("created_at")), text(d.get("model")) or "gemini", inp, cr, 0, out, "antigravity")
 
-# 4. Gemini CLI local session JSON logs (~/.gemini/tmp/*/chats/session-*.json)
-gemini_tmp = os.path.join(home, ".gemini", "tmp")
-if os.path.isdir(gemini_tmp):
-    for path in glob.glob(os.path.join(gemini_tmp, "*", "chats", "session-*.json")):
-        try:
-            if os.path.getmtime(path) < earliest_cutoff - 3600:
-                continue
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                data = json.load(f)
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        proj = clean_project(data.get("cwd") or data.get("projectRoot"), "gemini")
-        for msg in data.get("messages") or []:
-            if not isinstance(msg, dict):
-                continue
-            tok = msg.get("tokens")
-            if not isinstance(tok, dict):
-                continue
-            ts = parse_ts(msg.get("timestamp") or data.get("lastUpdated") or data.get("startTime"))
-            if ts < earliest_cutoff:
-                continue
-            model = msg.get("model") or data.get("model") or "gemini"
-            cr = int(tok.get("cached") or 0)
-            raw_in = int(tok.get("input") or 0)
-            inp = max(0, raw_in - cr)
-            out = int(tok.get("output") or 0) + int(tok.get("thoughts") or 0)
-            if inp + cr + out > 0:
-                record_turn("gemini", ts, model, inp, cr, 0, out, proj)
+for path, st in find_files(agy_brain, "*/.system_generated/logs/transcript.jsonl"):
+    if fresh(st):
+        lines_of("antigravity", path, st, h_agy, {}, [b'"input_tokens"'])
 
-# 5. Pi coding agent local JSONL logs (~/.pi/agent/sessions/**/*.jsonl)
-pi_sessions = os.path.join(home, ".pi", "agent", "sessions")
-if os.path.isdir(pi_sessions):
-    for path in glob.glob(os.path.join(pi_sessions, "**", "*.jsonl"), recursive=True):
-        try:
-            if os.path.getmtime(path) < earliest_cutoff - 3600:
-                continue
-            proj = clean_project("", os.path.basename(os.path.dirname(path)))
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if '"usage"' not in line and '"cwd"' not in line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    if d.get("type") == "session" and d.get("cwd"):
-                        proj = clean_project(str(d["cwd"]), "pi")
-                        continue
-                    msg = d.get("message") if isinstance(d.get("message"), dict) else None
-                    if not msg or msg.get("role") != "assistant":
-                        continue
-                    u = msg.get("usage")
-                    if not isinstance(u, dict):
-                        continue
-                    ts = parse_ts(d.get("timestamp") or msg.get("timestamp"))
-                    if ts < earliest_cutoff:
-                        continue
-                    model = msg.get("model") or "pi"
-                    inp = int(u.get("input") or u.get("input_tokens") or 0)
-                    cr = int(u.get("cacheRead") or u.get("cache_read_input_tokens") or 0)
-                    cw = int(u.get("cacheWrite") or u.get("cache_creation_input_tokens") or 0)
-                    out = int(u.get("output") or u.get("output_tokens") or 0)
-                    if inp + cr + cw + out > 0:
-                        record_turn("pi", ts, model, inp, cr, cw, out, proj)
-        except OSError:
-            continue
+# 4. Gemini CLI and 15. Qwen Code local session JSON logs (~/.<tool>/tmp/*/chats/session-*.json)
+def h_gemini_like(data, name):
+    if not isinstance(data, dict):
+        return []
+    proj = clean_project(text(data.get("cwd")) or text(data.get("projectRoot")), name)
+
+    def one(msg):
+        if not isinstance(msg, dict):
+            return []
+        tok = msg.get("tokens")
+        if not isinstance(tok, dict):
+            return []
+        ts = parse_ts(msg.get("timestamp") or data.get("lastUpdated") or data.get("startTime"))
+        cr = num(tok.get("cached"))
+        inp = max(0, num(tok.get("input")) - cr)
+        out = num(tok.get("output")) + num(tok.get("thoughts"))
+        if inp + cr + out <= 0:
+            return []
+        model = text(msg.get("model")) or text(data.get("model")) or name
+        return turn(None, ts, model, inp, cr, 0, out, proj)
+
+    return each(data.get("messages"), one)
+
+for path, st in find_files(os.path.join(home, ".gemini", "tmp"), "*/chats/session-*.json"):
+    if fresh(st):
+        json_of("gemini", path, st, lambda data: h_gemini_like(data, "gemini"))
+
+# 5. Pi coding agent and 7. OMP (Oh-My-Pi) local JSONL logs (~/.<tool>/agent/sessions/**/*.jsonl)
+def h_pi_like(d, ctx, name):
+    if d.get("type") == "session" and d.get("cwd"):
+        ctx["proj"] = clean_project(text(d.get("cwd")), name)
+        return []
+    msg = d.get("message")
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return []
+    u = msg.get("usage")
+    if not isinstance(u, dict):
+        return []
+    inp = num(u.get("input") or u.get("input_tokens"))
+    cr = num(u.get("cacheRead") or u.get("cache_read_input_tokens"))
+    cw = num(u.get("cacheWrite") or u.get("cache_creation_input_tokens"))
+    out = num(u.get("output") or u.get("output_tokens"))
+    if inp + cr + cw + out <= 0:
+        return []
+    ts = parse_ts(d.get("timestamp") or msg.get("timestamp"))
+    return turn(None, ts, text(msg.get("model")) or name, inp, cr, cw, out, ctx["proj"])
+
+for name in ("pi", "omp"):
+    for path, st in find_files(os.path.join(home, "." + name, "agent", "sessions"), "**/*.jsonl"):
+        if fresh(st):
+            proj0 = clean_project("", os.path.basename(os.path.dirname(path)))
+            lines_of(name, path, st, lambda d, ctx, n=name: h_pi_like(d, ctx, n), {"proj": proj0},
+                     [b'"usage"', b'"cwd"'])
 
 # 6. OpenCode cloud-model local message logs (~/.local/share/opencode/storage/message/**/*.json)
-opencode_msgs = os.path.join(home, ".local", "share", "opencode", "storage", "message")
-if os.path.isdir(opencode_msgs):
-    for path in glob.glob(os.path.join(opencode_msgs, "**", "*.json"), recursive=True):
-        try:
-            mtime = os.path.getmtime(path)
-            if mtime < earliest_cutoff - 3600:
-                continue
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                d = json.load(f)
-        except Exception:
-            continue
-        if not isinstance(d, dict):
-            continue
-        prov = str(d.get("providerID") or d.get("provider") or "").lower()
-        if prov in ("ollama", "lmstudio", "local", "llamacpp", "vllm"):
-            continue
-        tok = d.get("tokens")
-        if not isinstance(tok, dict):
-            continue
-        ts = parse_ts((d.get("time") or {}).get("created") or d.get("createdAt")) or mtime
-        if ts < earliest_cutoff:
-            continue
-        model = str(d.get("modelID") or d.get("model") or "opencode")
-        cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
-        inp = int(tok.get("input") or 0)
-        cr = int(cache.get("read") or tok.get("cacheRead") or 0)
-        cw = int(cache.get("write") or tok.get("cacheWrite") or 0)
-        out = int(tok.get("output") or 0) + int(tok.get("reasoning") or 0)
-        proj = clean_project((d.get("path") or {}).get("root") if isinstance(d.get("path"), dict) else None, "opencode")
-        if inp + cr + cw + out > 0:
-            record_turn("opencode", ts, model, inp, cr, cw, out, proj)
+def h_opencode(d, mtime):
+    if not isinstance(d, dict):
+        return []
+    prov = (text(d.get("providerID")) or text(d.get("provider"))).lower()
+    if prov in ("ollama", "lmstudio", "local", "llamacpp", "vllm"):
+        return []
+    tok = d.get("tokens")
+    if not isinstance(tok, dict):
+        return []
+    ts = parse_ts(obj(d.get("time")).get("created") or d.get("createdAt")) or mtime
+    cache = obj(tok.get("cache"))
+    inp = num(tok.get("input"))
+    cr = num(cache.get("read") or tok.get("cacheRead"))
+    cw = num(cache.get("write") or tok.get("cacheWrite"))
+    out = num(tok.get("output")) + num(tok.get("reasoning"))
+    if inp + cr + cw + out <= 0:
+        return []
+    model = text(d.get("modelID")) or text(d.get("model")) or "opencode"
+    proj = clean_project(text(obj(d.get("path")).get("root")), "opencode")
+    return turn(None, ts, model, inp, cr, cw, out, proj)
 
-# 7. OMP (Oh-My-Pi) local JSONL logs (~/.omp/agent/sessions/**/*.jsonl)
-omp_sessions = os.path.join(home, ".omp", "agent", "sessions")
-if os.path.isdir(omp_sessions):
-    for path in glob.glob(os.path.join(omp_sessions, "**", "*.jsonl"), recursive=True):
-        try:
-            if os.path.getmtime(path) < earliest_cutoff - 3600:
-                continue
-            proj = clean_project("", os.path.basename(os.path.dirname(path)))
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if '"usage"' not in line and '"cwd"' not in line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    if d.get("type") == "session" and d.get("cwd"):
-                        proj = clean_project(str(d["cwd"]), "omp")
-                        continue
-                    msg = d.get("message") if isinstance(d.get("message"), dict) else None
-                    if not msg or msg.get("role") != "assistant":
-                        continue
-                    u = msg.get("usage")
-                    if not isinstance(u, dict):
-                        continue
-                    ts = parse_ts(d.get("timestamp") or msg.get("timestamp"))
-                    if ts < earliest_cutoff:
-                        continue
-                    model = msg.get("model") or "omp"
-                    inp = int(u.get("input") or u.get("input_tokens") or 0)
-                    cr = int(u.get("cacheRead") or u.get("cache_read_input_tokens") or 0)
-                    cw = int(u.get("cacheWrite") or u.get("cache_creation_input_tokens") or 0)
-                    out = int(u.get("output") or u.get("output_tokens") or 0)
-                    if inp + cr + cw + out > 0:
-                        record_turn("omp", ts, model, inp, cr, cw, out, proj)
-        except OSError:
-            continue
+for path, st in find_files(os.path.join(home, ".local", "share", "opencode", "storage", "message"), "**/*.json"):
+    if fresh(st):
+        json_of("opencode", path, st, lambda d, m=st.st_mtime: h_opencode(d, m))
 
 # 8. Hermes local JSONL session/usage logs (~/.hermes/sessions/**/*.jsonl, ~/.hermes/logs/**/*.jsonl)
+def h_hermes(d, ctx, mtime):
+    if d.get("cwd"):
+        ctx["proj"] = clean_project(text(d.get("cwd")), "hermes")
+    msg = obj(d.get("message"))
+    u = d.get("usage")
+    if not isinstance(u, dict):
+        u = msg.get("usage")
+    if not isinstance(u, dict):
+        return []
+    ts = parse_ts(d.get("timestamp") or d.get("created_at") or d.get("ts")) or mtime
+    model = text(d.get("model")) or text(msg.get("model")) or "hermes"
+    cr = num(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cacheRead"))
+    cw = num(u.get("cache_creation_input_tokens") or u.get("cacheWrite"))
+    raw_in = num(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input"))
+    inp = max(0, raw_in - cr) if u.get("prompt_tokens") and cr else raw_in
+    out = num(u.get("output_tokens") or u.get("completion_tokens") or u.get("output"))
+    if inp + cr + cw + out <= 0:
+        return []
+    return turn(None, ts, model, inp, cr, cw, out, ctx["proj"])
+
 for h_sub in ("sessions", "logs"):
-    h_dir = os.path.join(home, ".hermes", h_sub)
-    if not os.path.isdir(h_dir):
-        continue
-    for path in glob.glob(os.path.join(h_dir, "**", "*.jsonl"), recursive=True):
-        try:
-            mtime = os.path.getmtime(path)
-            if mtime < earliest_cutoff - 3600:
-                continue
-            proj = clean_project("", os.path.basename(os.path.dirname(path)))
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if "tokens" not in line and '"usage"' not in line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(d, dict):
-                        continue
-                    if d.get("cwd"):
-                        proj = clean_project(str(d["cwd"]), "hermes")
-                    u = d.get("usage")
-                    if not isinstance(u, dict) and isinstance(d.get("message"), dict):
-                        u = d["message"].get("usage")
-                    if not isinstance(u, dict):
-                        continue
-                    ts = parse_ts(d.get("timestamp") or d.get("created_at") or d.get("ts")) or mtime
-                    if ts < earliest_cutoff:
-                        continue
-                    model = d.get("model") or (d.get("message") or {}).get("model") or "hermes"
-                    cr = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cacheRead") or 0)
-                    cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
-                    raw_in = int(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input") or 0)
-                    inp = max(0, raw_in - cr) if u.get("prompt_tokens") and cr else raw_in
-                    out = int(u.get("output_tokens") or u.get("completion_tokens") or u.get("output") or 0)
-                    if inp + cr + cw + out > 0:
-                        record_turn("hermes", ts, model, inp, cr, cw, out, proj)
-        except OSError:
-            continue
+    for path, st in find_files(os.path.join(home, ".hermes", h_sub), "**/*.jsonl"):
+        if fresh(st):
+            proj0 = clean_project("", os.path.basename(os.path.dirname(path)))
+            lines_of("hermes", path, st, lambda d, ctx, m=st.st_mtime: h_hermes(d, ctx, m), {"proj": proj0},
+                     [b"tokens", b'"usage"'])
 
 # 9. Aider local analytics JSONL (~/.aider.analytics.jsonl or ~/.aider/analytics.jsonl)
+def h_aider(d, ctx):
+    props = d.get("properties") if isinstance(d.get("properties"), dict) else d
+    ts = parse_ts(d.get("time") or d.get("timestamp"))
+    model = text(props.get("main_model")) or text(props.get("model")) or "aider"
+    inp = num(props.get("prompt_tokens") or props.get("input_tokens"))
+    cr = num(props.get("cache_read_tokens"))
+    cw = num(props.get("cache_write_tokens"))
+    out = num(props.get("completion_tokens") or props.get("output_tokens"))
+    if inp + cr + cw + out <= 0:
+        return []
+    return turn(None, ts, model, inp, cr, cw, out, "aider")
+
 for a_path in (os.path.join(home, ".aider.analytics.jsonl"), os.path.join(home, ".aider", "analytics.jsonl")):
-    if not os.path.isfile(a_path):
-        continue
-    try:
-        if os.path.getmtime(a_path) < earliest_cutoff - 3600:
-            continue
-        with open(a_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if "tokens" not in line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                props = d.get("properties") if isinstance(d.get("properties"), dict) else d
-                if not isinstance(props, dict):
-                    continue
-                ts = parse_ts(d.get("time") or d.get("timestamp"))
-                if ts < earliest_cutoff:
-                    continue
-                model = str(props.get("main_model") or props.get("model") or "aider")
-                inp = int(props.get("prompt_tokens") or props.get("input_tokens") or 0)
-                cr = int(props.get("cache_read_tokens") or 0)
-                cw = int(props.get("cache_write_tokens") or 0)
-                out = int(props.get("completion_tokens") or props.get("output_tokens") or 0)
-                if inp + cr + cw + out > 0:
-                    record_turn("aider", ts, model, inp, cr, cw, out, "aider")
-    except OSError:
-        continue
+    st = regular_stat(a_path)
+    if st is not None and fresh(st):
+        lines_of("aider", a_path, st, h_aider, {}, [b"tokens"])
 
 # 10. Kiro local session JSON/JSONL logs (~/.kiro/sessions/**/*.{json,jsonl})
+def kiro_item(item, proj, mtime):
+    if not isinstance(item, dict):
+        return []
+    u = item.get("usage") or item.get("tokens")
+    if not isinstance(u, dict):
+        return []
+    ts = parse_ts(item.get("timestamp") or item.get("createdAt")) or mtime
+    inp = num(u.get("input_tokens") or u.get("input") or u.get("prompt_tokens"))
+    cr = num(u.get("cache_read_input_tokens") or u.get("cached") or u.get("cacheRead"))
+    cw = num(u.get("cache_creation_input_tokens") or u.get("cacheWrite"))
+    out = num(u.get("output_tokens") or u.get("output") or u.get("completion_tokens"))
+    if inp + cr + cw + out <= 0:
+        return []
+    return turn(None, ts, text(item.get("model")) or "kiro", inp, cr, cw, out, proj)
+
+def h_kiro_json(data, proj, mtime):
+    if isinstance(data, dict):
+        proj = clean_project(text(data.get("cwd")) or text(data.get("workspace")), "kiro")
+        items = data.get("messages") or data.get("turns") or [data]
+    elif isinstance(data, list):
+        items = data
+    else:
+        return []
+    return each(items, lambda it: kiro_item(it, proj, mtime))
+
 kiro_sessions = os.path.join(home, ".kiro", "sessions")
-if os.path.isdir(kiro_sessions):
-    for pattern in ("*.json", "*.jsonl"):
-        for path in glob.glob(os.path.join(kiro_sessions, "**", pattern), recursive=True):
-            try:
-                mtime = os.path.getmtime(path)
-                if mtime < earliest_cutoff - 3600:
-                    continue
-                proj = clean_project("", os.path.basename(os.path.dirname(path)))
-                if pattern == "*.json":
-                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                        data = json.load(f)
-                    if isinstance(data, dict):
-                        proj = clean_project(data.get("cwd") or data.get("workspace"), "kiro")
-                        items = data.get("messages") or data.get("turns") or [data]
-                    elif isinstance(data, list):
-                        items = data
-                    else:
-                        items = []
-                else:
-                    items = []
-                    with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                        for line in f:
-                            if "token" not in line and '"usage"' not in line:
-                                continue
-                            try:
-                                items.append(json.loads(line))
-                            except Exception:
-                                continue
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    u = item.get("usage") or item.get("tokens")
-                    if not isinstance(u, dict):
-                        continue
-                    ts = parse_ts(item.get("timestamp") or item.get("createdAt")) or mtime
-                    if ts < earliest_cutoff:
-                        continue
-                    model = str(item.get("model") or "kiro")
-                    inp = int(u.get("input_tokens") or u.get("input") or u.get("prompt_tokens") or 0)
-                    cr = int(u.get("cache_read_input_tokens") or u.get("cached") or u.get("cacheRead") or 0)
-                    cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
-                    out = int(u.get("output_tokens") or u.get("output") or u.get("completion_tokens") or 0)
-                    if inp + cr + cw + out > 0:
-                        record_turn("kiro", ts, model, inp, cr, cw, out, proj)
-            except Exception:
-                continue
+for pattern in ("**/*.json", "**/*.jsonl"):
+    for path, st in find_files(kiro_sessions, pattern):
+        if not fresh(st):
+            continue
+        proj0 = clean_project("", os.path.basename(os.path.dirname(path)))
+        if pattern == "**/*.json":
+            json_of("kiro", path, st, lambda data, p=proj0, m=st.st_mtime: h_kiro_json(data, p, m))
+        else:
+            lines_of("kiro", path, st, lambda d, ctx, m=st.st_mtime: kiro_item(d, ctx["proj"], m), {"proj": proj0},
+                     [b"token", b'"usage"'])
 
 # 11. Cline & Roo Code local task usage logs (VS Code / Cursor globalStorage)
+def cline_item(item, mtime):
+    if not isinstance(item, dict) or item.get("say") != "api_req_started":
+        return []
+    ts = parse_ts(item.get("ts")) or mtime
+    if ts < earliest_cutoff:
+        return []
+    txt = item.get("text")
+    if not isinstance(txt, str) or '"tokensIn"' not in txt or len(txt) > 1000000:
+        return []
+    meta = json.loads(txt)
+    if not isinstance(meta, dict):
+        return []
+    inp = num(meta.get("tokensIn"))
+    out = num(meta.get("tokensOut"))
+    cr = num(meta.get("cacheReads"))
+    cw = num(meta.get("cacheWrites"))
+    if inp + cr + cw + out <= 0:
+        return []
+    model = text(meta.get("model")) or text(meta.get("apiModelId")) or "cline"
+    return turn(None, ts, model, inp, cr, cw, out, "cline")
+
 cline_bases = [
     os.path.join(home, "Library", "Application Support", "Code", "User", "globalStorage"),
     os.path.join(home, "Library", "Application Support", "Cursor", "User", "globalStorage"),
@@ -678,203 +910,108 @@ cline_bases = [
     os.path.join(home, ".config", "Cursor", "User", "globalStorage"),
 ]
 for base in cline_bases:
-    if not os.path.isdir(base):
-        continue
     for ext_id in ("saoudrizwan.claude-dev", "rooveterinaryinc.roo-cline"):
-        tasks_dir = os.path.join(base, ext_id, "tasks")
-        if not os.path.isdir(tasks_dir):
-            continue
-        for path in glob.glob(os.path.join(tasks_dir, "*", "ui_messages.json")):
-            try:
-                mtime = os.path.getmtime(path)
-                if mtime < earliest_cutoff - 3600:
-                    continue
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    items = json.load(f)
-            except Exception:
-                continue
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if not isinstance(item, dict) or item.get("say") != "api_req_started":
-                    continue
-                ts = parse_ts(item.get("ts")) or mtime
-                if ts < earliest_cutoff:
-                    continue
-                txt = item.get("text")
-                if not isinstance(txt, str) or '"tokensIn"' not in txt:
-                    continue
-                try:
-                    meta = json.loads(txt)
-                except Exception:
-                    continue
-                if not isinstance(meta, dict):
-                    continue
-                inp = int(meta.get("tokensIn") or 0)
-                out = int(meta.get("tokensOut") or 0)
-                cr = int(meta.get("cacheReads") or 0)
-                cw = int(meta.get("cacheWrites") or 0)
-                model = str(meta.get("model") or meta.get("apiModelId") or "cline")
-                if inp + cr + cw + out > 0:
-                    record_turn("cline", ts, model, inp, cr, cw, out, "cline")
+        for path, st in find_files(base, ext_id + "/tasks/*/ui_messages.json"):
+            if fresh(st):
+                json_of("cline", path, st, lambda items, m=st.st_mtime: each(items, lambda it: cline_item(it, m)))
 
 # 12. Amp local thread/session logs (~/.local/share/amp/threads/*.json, ~/.amp/sessions/**/*.jsonl)
-for amp_dir, pattern in (
-    (os.path.join(home, ".local", "share", "amp", "threads"), "*.json"),
-    (os.path.join(home, ".amp", "sessions"), "*.jsonl"),
-):
-    if not os.path.isdir(amp_dir):
-        continue
-    for path in glob.glob(os.path.join(amp_dir, "**", pattern), recursive=True):
-        try:
-            mtime = os.path.getmtime(path)
-            if mtime < earliest_cutoff - 3600:
-                continue
-            if pattern == "*.json":
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    data = json.load(f)
-                items = data.get("messages") or [] if isinstance(data, dict) else []
-                proj = clean_project((data.get("cwd") if isinstance(data, dict) else None), "amp")
-            else:
-                items = []
-                proj = "amp"
-                with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        if '"usage"' not in line and "tokens" not in line:
-                            continue
-                        try:
-                            items.append(json.loads(line))
-                        except Exception:
-                            continue
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                u = item.get("usage")
-                if not isinstance(u, dict) and isinstance(item.get("message"), dict):
-                    u = item["message"].get("usage")
-                if not isinstance(u, dict):
-                    continue
-                ts = parse_ts(item.get("timestamp") or item.get("createdAt")) or mtime
-                if ts < earliest_cutoff:
-                    continue
-                model = str(item.get("model") or (item.get("message") or {}).get("model") or "amp")
-                inp = int(u.get("input_tokens") or u.get("inputTokens") or u.get("input") or 0)
-                cr = int(u.get("cache_read_input_tokens") or u.get("cacheReadInputTokens") or u.get("cacheRead") or 0)
-                cw = int(u.get("cache_creation_input_tokens") or u.get("cacheCreationInputTokens") or u.get("cacheWrite") or 0)
-                out = int(u.get("output_tokens") or u.get("outputTokens") or u.get("output") or 0)
-                if inp + cr + cw + out > 0:
-                    record_turn("amp", ts, model, inp, cr, cw, out, proj)
-        except Exception:
-            continue
+def amp_item(item, proj, mtime):
+    if not isinstance(item, dict):
+        return []
+    msg = obj(item.get("message"))
+    u = item.get("usage")
+    if not isinstance(u, dict):
+        u = msg.get("usage")
+    if not isinstance(u, dict):
+        return []
+    ts = parse_ts(item.get("timestamp") or item.get("createdAt")) or mtime
+    model = text(item.get("model")) or text(msg.get("model")) or "amp"
+    inp = num(u.get("input_tokens") or u.get("inputTokens") or u.get("input"))
+    cr = num(u.get("cache_read_input_tokens") or u.get("cacheReadInputTokens") or u.get("cacheRead"))
+    cw = num(u.get("cache_creation_input_tokens") or u.get("cacheCreationInputTokens") or u.get("cacheWrite"))
+    out = num(u.get("output_tokens") or u.get("outputTokens") or u.get("output"))
+    if inp + cr + cw + out <= 0:
+        return []
+    return turn(None, ts, model, inp, cr, cw, out, proj)
+
+def h_amp_json(data, mtime):
+    if not isinstance(data, dict):
+        return []
+    proj = clean_project(text(data.get("cwd")), "amp")
+    return each(data.get("messages"), lambda it: amp_item(it, proj, mtime))
+
+for path, st in find_files(os.path.join(home, ".local", "share", "amp", "threads"), "**/*.json"):
+    if fresh(st):
+        json_of("amp", path, st, lambda data, m=st.st_mtime: h_amp_json(data, m))
+for path, st in find_files(os.path.join(home, ".amp", "sessions"), "**/*.jsonl"):
+    if fresh(st):
+        lines_of("amp", path, st, lambda d, ctx, m=st.st_mtime: amp_item(d, "amp", m), {}, [b'"usage"', b"tokens"])
 
 # 13. Factory Droid local JSONL sessions (~/.factory/sessions/**/*.jsonl)
-droid_dir = os.path.join(home, ".factory", "sessions")
-if os.path.isdir(droid_dir):
-    for path in glob.glob(os.path.join(droid_dir, "**", "*.jsonl"), recursive=True):
-        try:
-            mtime = os.path.getmtime(path)
-            if mtime < earliest_cutoff - 3600:
-                continue
-            proj = "droid"
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if '"usage"' not in line and "tokens" not in line and '"cwd"' not in line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(d, dict):
-                        continue
-                    if d.get("cwd"):
-                        proj = clean_project(str(d["cwd"]), "droid")
-                    u = d.get("usage") or (d.get("message") or {}).get("usage") if isinstance(d.get("message"), dict) else d.get("usage")
-                    if not isinstance(u, dict):
-                        continue
-                    ts = parse_ts(d.get("timestamp") or d.get("created_at")) or mtime
-                    if ts < earliest_cutoff:
-                        continue
-                    model = str(d.get("model") or (d.get("message") or {}).get("model") or "droid")
-                    inp = int(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input") or 0)
-                    cr = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cacheRead") or 0)
-                    cw = int(u.get("cache_creation_input_tokens") or u.get("cacheWrite") or 0)
-                    out = int(u.get("output_tokens") or u.get("completion_tokens") or u.get("output") or 0)
-                    if inp + cr + cw + out > 0:
-                        record_turn("droid", ts, model, inp, cr, cw, out, proj)
-        except OSError:
-            continue
+def h_droid(d, ctx, mtime):
+    if d.get("cwd"):
+        ctx["proj"] = clean_project(text(d.get("cwd")), "droid")
+    msg = obj(d.get("message"))
+    u = d.get("usage") or msg.get("usage")
+    if not isinstance(u, dict):
+        return []
+    ts = parse_ts(d.get("timestamp") or d.get("created_at")) or mtime
+    model = text(d.get("model")) or text(msg.get("model")) or "droid"
+    inp = num(u.get("input_tokens") or u.get("prompt_tokens") or u.get("input"))
+    cr = num(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cacheRead"))
+    cw = num(u.get("cache_creation_input_tokens") or u.get("cacheWrite"))
+    out = num(u.get("output_tokens") or u.get("completion_tokens") or u.get("output"))
+    if inp + cr + cw + out <= 0:
+        return []
+    return turn(None, ts, model, inp, cr, cw, out, ctx["proj"])
+
+for path, st in find_files(os.path.join(home, ".factory", "sessions"), "**/*.jsonl"):
+    if fresh(st):
+        lines_of("droid", path, st, lambda d, ctx, m=st.st_mtime: h_droid(d, ctx, m), {"proj": "droid"},
+                 [b'"usage"', b"tokens", b'"cwd"'])
 
 # 14. Goose local JSONL sessions (~/.local/share/goose/sessions, ~/.config/goose/sessions)
+def h_goose(d, ctx, mtime):
+    if d.get("working_dir"):
+        ctx["proj"] = clean_project(text(d.get("working_dir")), "goose")
+    u = d.get("usage") or obj(d.get("metadata")).get("usage")
+    if not isinstance(u, dict):
+        return []
+    ts = parse_ts(d.get("created") or d.get("timestamp")) or mtime
+    inp = num(u.get("input_tokens") or u.get("prompt_tokens"))
+    cr = num(u.get("cache_read_input_tokens") or u.get("cached_tokens"))
+    cw = num(u.get("cache_creation_input_tokens"))
+    out = num(u.get("output_tokens") or u.get("completion_tokens"))
+    if inp + cr + cw + out <= 0:
+        return []
+    return turn(None, ts, text(d.get("model")) or "goose", inp, cr, cw, out, ctx["proj"])
+
 for goose_dir in (
     os.path.join(home, ".local", "share", "goose", "sessions"),
     os.path.join(home, ".config", "goose", "sessions"),
 ):
-    if not os.path.isdir(goose_dir):
-        continue
-    for path in glob.glob(os.path.join(goose_dir, "**", "*.jsonl"), recursive=True):
-        try:
-            mtime = os.path.getmtime(path)
-            if mtime < earliest_cutoff - 3600:
-                continue
-            proj = "goose"
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if "token" not in line and '"usage"' not in line and '"working_dir"' not in line:
-                        continue
-                    try:
-                        d = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(d, dict):
-                        continue
-                    if d.get("working_dir"):
-                        proj = clean_project(str(d["working_dir"]), "goose")
-                    u = d.get("usage") or (d.get("metadata") or {}).get("usage") if isinstance(d.get("metadata"), dict) else d.get("usage")
-                    if not isinstance(u, dict):
-                        continue
-                    ts = parse_ts(d.get("created") or d.get("timestamp")) or mtime
-                    if ts < earliest_cutoff:
-                        continue
-                    model = str(d.get("model") or "goose")
-                    inp = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
-                    cr = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or 0)
-                    cw = int(u.get("cache_creation_input_tokens") or 0)
-                    out = int(u.get("output_tokens") or u.get("completion_tokens") or 0)
-                    if inp + cr + cw + out > 0:
-                        record_turn("goose", ts, model, inp, cr, cw, out, proj)
-        except OSError:
-            continue
+    for path, st in find_files(goose_dir, "**/*.jsonl"):
+        if fresh(st):
+            lines_of("goose", path, st, lambda d, ctx, m=st.st_mtime: h_goose(d, ctx, m), {"proj": "goose"},
+                     [b"token", b'"usage"', b'"working_dir"'])
 
-# 15. Qwen Code local session JSON logs (~/.qwen/tmp/*/chats/session-*.json)
-qwen_tmp = os.path.join(home, ".qwen", "tmp")
-if os.path.isdir(qwen_tmp):
-    for path in glob.glob(os.path.join(qwen_tmp, "*", "chats", "session-*.json")):
-        try:
-            if os.path.getmtime(path) < earliest_cutoff - 3600:
-                continue
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                data = json.load(f)
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        proj = clean_project(data.get("cwd") or data.get("projectRoot"), "qwen")
-        for msg in data.get("messages") or []:
-            if not isinstance(msg, dict):
-                continue
-            tok = msg.get("tokens")
-            if not isinstance(tok, dict):
-                continue
-            ts = parse_ts(msg.get("timestamp") or data.get("lastUpdated") or data.get("startTime"))
-            if ts < earliest_cutoff:
-                continue
-            model = msg.get("model") or data.get("model") or "qwen"
-            cr = int(tok.get("cached") or 0)
-            raw_in = int(tok.get("input") or 0)
-            inp = max(0, raw_in - cr)
-            out = int(tok.get("output") or 0) + int(tok.get("thoughts") or 0)
-            if inp + cr + out > 0:
-                record_turn("qwen", ts, model, inp, cr, 0, out, proj)
+# 15. Qwen Code (same layout as Gemini CLI)
+for path, st in find_files(os.path.join(home, ".qwen", "tmp"), "*/chats/session-*.json"):
+    if fresh(st):
+        json_of("qwen", path, st, lambda data: h_gemini_like(data, "qwen"))
+
+state.save()
+
+claude_seen = {}
+for prov_id, r in collected:
+    if prov_id == "claude":
+        claude_seen[r[0]] = r
+for r in claude_seen.values():
+    record_turn("claude", *r[1:])
+for prov_id, r in collected:
+    if prov_id != "claude":
+        record_turn(prov_id, *r[1:])
 
 def finalize_bucket(b):
     total_tok = b["input"] + b["cacheRead"] + b["cacheWrite"] + b["output"]
@@ -947,11 +1084,12 @@ print(json.dumps({
     "byProject": by_project,
     "topModels": top_models,
     "daily": daily_out,
+    "partial": scan_partial[0],
 }))
 `;
 
 export async function fetchLocalTokens({ exec, machine, prices = null }) {
-  const res = await runPython(exec, machine, LOCAL_TOKENS_SCRIPT, [JSON.stringify({ prices: prices || {} })], 12000);
+  const res = await runPython(exec, machine, LOCAL_TOKENS_SCRIPT, [JSON.stringify({ prices: prices || {} })], 20000);
   if (res.code !== 0) {
     throw new Error((res.stderr || res.stdout || "").trim() || `local tokens helper exited ${res.code}`);
   }
@@ -967,5 +1105,7 @@ export async function fetchLocalTokens({ exec, machine, prices = null }) {
     byProject: payload.byProject || {},
     topModels: Array.isArray(payload.topModels) ? payload.topModels : [],
     daily: Array.isArray(payload.daily) ? payload.daily : [],
+    // true while a large backlog is still being read over several runs
+    partial: payload.partial === true,
   };
 }

@@ -2,6 +2,26 @@ import { CHECK_CREDENTIAL_SH, cleanProfileEnv, envRef, ENV_REF_PREFIX } from "./
 
 // Shared local/remote command execution helpers for Herdr mods.
 
+/** Largest credential reference file that is read; the rest is ignored. */
+export const CREDENTIAL_FILE_MAX_BYTES = 65536;
+
+/**
+ * Runs python3, then /usr/bin/python3 when python3 can't be found: either the
+ * exec rejects (Herdr) or it reports the shell's "not found" code 127 (the CLI).
+ */
+async function execPython(exec, rawArgs, opts) {
+  // -I (isolated): no script/current folder on sys.path, no PYTHON* variables,
+  // no user site-packages, so a stray json.py in the cwd can't be imported.
+  const args = ["-I", ...rawArgs];
+  try {
+    const res = await exec("python3", args, opts);
+    if (res?.code !== 127) return res;
+  } catch {
+    // Fall through to the absolute path.
+  }
+  return exec("/usr/bin/python3", args, opts);
+}
+
 /**
  * Python prelude for provider scripts that send a credential. Each script sets
  * ALLOWED_HOSTS; safe_urlopen() refuses anything that isn't HTTPS to one of
@@ -26,6 +46,19 @@ def safe_urlopen(req, timeout=12):
     if u.scheme != "https" or host not in ALLOWED_HOSTS or u.port not in (None, 443):
         raise ValueError("refused request to " + u.scheme + "://" + host + ": not an approved HTTPS endpoint")
     return _opener.open(req, timeout=timeout)
+
+def safe_error(name, e):
+    # Fixed text only: exception messages can quote request headers (a bad key
+    # with a newline ends up in http.client's ValueError) or upstream bodies.
+    if isinstance(e, _ue.HTTPError):
+        return name + " returned HTTP " + str(int(e.code))
+    if isinstance(e, _ue.URLError) or isinstance(e, OSError):
+        return name + ": network error"
+    if isinstance(e, _json.JSONDecodeError):
+        return name + ": unexpected response"
+    if isinstance(e, ValueError):
+        return name + ": request refused (not an approved endpoint, or an invalid credential)"
+    return name + ": request failed"
 
 def pick_region(prefix, regions, path):
     region = (_os.environ.get(prefix + "_REGION") or "").strip().lower()
@@ -89,6 +122,7 @@ export async function runCli(exec, machine, binary, args, timeout = 30000, env =
   // Resolve binary BEFORE applying any HOME override so ~/.local/bin stays discoverable.
   const shellCmd =
     CHECK_CREDENTIAL_SH +
+    // reject_ctrl (from CHECK_CREDENTIAL_SH) refuses a secret with control characters.
     `REAL_HOME="$HOME"; ` +
     `BIN="$1"; shift; ` +
     `RESOLVED=""; ` +
@@ -100,10 +134,12 @@ export async function runCli(exec, machine, binary, args, timeout = 30000, env =
     `ENV_COUNT="$1"; shift; ` +
     `i=0; while [ "$i" -lt "$ENV_COUNT" ]; do ` +
     `  K="$1"; V="$2"; shift 2; ` +
-    `  case "$V" in "~") V="$REAL_HOME" ;; "~/"*) V="$REAL_HOME/\${V#~/}" ;; ` +
-    `    "${ENV_REF_PREFIX}file:"*) P="\${V#${ENV_REF_PREFIX}file:}"; case "$P" in "~/"*) P="$REAL_HOME/\${P#~/}" ;; esac; V="$(cat -- "$P" 2>/dev/null)" || V=""; require_credential "$K" "$V" ;; ` +
-    `    "${ENV_REF_PREFIX}fromEnv:"*) V="$(printenv -- "\${V#${ENV_REF_PREFIX}fromEnv:}" 2>/dev/null)" || V=""; require_credential "$K" "$V" ;; ` +
-    `    "${ENV_REF_PREFIX}keychain:"*) V="$(security find-generic-password -w -s "\${V#${ENV_REF_PREFIX}keychain:}" 2>/dev/null)" || V=""; require_credential "$K" "$V" ;; ` +
+    `  case "$V" in "~") V="$REAL_HOME" ;; "~/"*) V="$REAL_HOME/\${V#"~/"}" ;; ` +
+    // Only a regular file that is not a symlink is read, and at most 64 KiB of
+    // it: a FIFO or device fails the -f test instead of blocking the shell.
+    `    "${ENV_REF_PREFIX}file:"*) P="\${V#${ENV_REF_PREFIX}file:}"; case "$P" in "~/"*) P="$REAL_HOME/\${P#"~/"}" ;; esac; V=""; if [ -f "$P" ] && [ ! -L "$P" ]; then V="$(head -c ${CREDENTIAL_FILE_MAX_BYTES} -- "$P" 2>/dev/null)" || V=""; fi; require_credential "$K" "$V"; reject_ctrl "$K" "$V" ;; ` +
+    `    "${ENV_REF_PREFIX}fromEnv:"*) V="$(printenv -- "\${V#${ENV_REF_PREFIX}fromEnv:}" 2>/dev/null)" || V=""; require_credential "$K" "$V"; reject_ctrl "$K" "$V" ;; ` +
+    `    "${ENV_REF_PREFIX}keychain:"*) V="$(security find-generic-password -w -s "\${V#${ENV_REF_PREFIX}keychain:}" 2>/dev/null)" || V=""; require_credential "$K" "$V"; reject_ctrl "$K" "$V" ;; ` +
     `  esac; ` +
     `  export "$K=$V"; ` +
     `  i=$((i + 1)); ` +
@@ -130,13 +166,7 @@ export async function runPython(exec, machine, script, args = [], timeout = 2500
   if (machine) opts.on = machine;
   const envPairs = cleanEnvPairs(env);
 
-  if (envPairs.length === 0) {
-    try {
-      return await exec("python3", ["-c", script, ...args], opts);
-    } catch {
-      return exec("/usr/bin/python3", ["-c", script, ...args], opts);
-    }
-  }
+  if (envPairs.length === 0) return execPython(exec, ["-c", script, ...args], opts);
 
   // Pass env overrides via positional args into a tiny Python bootstrap so no shell quoting is needed.
   const wrapper =
@@ -152,14 +182,23 @@ export async function runPython(exec, machine, script, args = [], timeout = 2500
     `        kind, _, target = v[len("${ENV_REF_PREFIX}"):].partition(":")\n` +
     `        try:\n` +
     `            if kind == "file":\n` +
-    `                with open(os.path.expanduser(target), encoding="utf-8") as fh: v = fh.read().strip()\n` +
+    // O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps a FIFO from blocking the
+    // open, and only a regular file is read, up to a fixed size.
+    `                import stat\n` +
+    `                fd = os.open(os.path.expanduser(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))\n` +
+    `                try:\n` +
+    `                    if not stat.S_ISREG(os.fstat(fd).st_mode): raise OSError("not a regular file")\n` +
+    `                    v = os.read(fd, ${CREDENTIAL_FILE_MAX_BYTES}).decode("utf-8").strip()\n` +
+    `                finally:\n` +
+    `                    os.close(fd)\n` +
     `            elif kind == "fromEnv": v = os.environ.get(target, "")\n` +
     `            elif kind == "keychain":\n` +
     `                import subprocess\n` +
     `                v = subprocess.run(["security", "find-generic-password", "-w", "-s", target], capture_output=True, text=True, timeout=10, check=True).stdout.strip()\n` +
     `            else: v = ""\n` +
     `        except Exception: v = ""\n` +
-    `        if not v.strip():\n` +
+    `        v = v.strip()\n` +
+    `        if not v or any(ord(c) < 32 or ord(c) == 127 for c in v):\n` +
     `            print("Credential reference unavailable: " + k, file=sys.stderr)\n` +
     `            sys.exit(78)\n` +
     `    os.environ[k] = v\n` +
@@ -172,9 +211,5 @@ export async function runPython(exec, machine, script, args = [], timeout = 2500
   }
   const pyArgs = ["-c", wrapper, String(envPairs.length), ...envArgs, script, ...args];
 
-  try {
-    return await exec("python3", pyArgs, opts);
-  } catch {
-    return exec("/usr/bin/python3", pyArgs, opts);
-  }
+  return execPython(exec, pyArgs, opts);
 }

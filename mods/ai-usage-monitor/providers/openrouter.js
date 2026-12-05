@@ -1,5 +1,6 @@
 import { clampFraction, formatPercent } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { helperExitError } from "./claude.js";
 
 // Queries OpenRouter's read-only /api/v1/credits and /api/v1/auth/key endpoints.
 // Discovers OPENROUTER_API_KEY from env or ~/.openrouter/api_key (or profile configDir).
@@ -40,29 +41,49 @@ def get_json(url):
     with safe_urlopen(req, timeout=12) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
+def describe(e):
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (401, 403):
+            return f"OpenRouter rejected the API key (HTTP {e.code})"
+        return f"OpenRouter API error (HTTP {e.code})"
+    if isinstance(e, ValueError):
+        return "OpenRouter request refused: not an approved HTTPS endpoint or invalid response"
+    return "Couldn't reach the OpenRouter API (network error)"
+
 credits_data = None
 key_data = None
 err = None
 try:
     credits_data = get_json("https://openrouter.ai/api/v1/credits").get("data")
 except Exception as e:
-    err = str(e)
+    err = describe(e)
 
 try:
     key_data = get_json("https://openrouter.ai/api/v1/auth/key").get("data")
 except Exception as e:
     if not credits_data:
-        err = str(e)
+        err = describe(e)
 
 if not credits_data and not key_data:
     print(json.dumps({"ok": False, "error": err or "OpenRouter API request failed"}))
     sys.exit(0)
 
 include_identity = len(sys.argv) > 1 and sys.argv[1] == "1"
-if isinstance(key_data, dict) and not include_identity:
-    key_data = {k: v for k, v in key_data.items() if k != "label"}
 
-print(json.dumps({"ok": True, "credits": credits_data, "key": key_data}))
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+# Only the fields normalizeOpenRouter() reads leave this host.
+credits_out = None
+if isinstance(credits_data, dict):
+    credits_out = {"total_credits": _num(credits_data.get("total_credits")), "total_usage": _num(credits_data.get("total_usage"))}
+key_out = None
+if isinstance(key_data, dict):
+    key_out = {"limit": _num(key_data.get("limit")), "usage": _num(key_data.get("usage")), "is_free_tier": key_data.get("is_free_tier") is True}
+    if include_identity and isinstance(key_data.get("label"), str):
+        key_out["label"] = key_data["label"][:120]
+
+print(json.dumps({"ok": True, "credits": credits_out, "key": key_out}))
 `;
 
 function fmtUsd(val) {
@@ -180,10 +201,7 @@ export const openrouterProvider = {
     }
 
     const res = await runPython(exec, machine, OPENROUTER_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 15000, env);
-    if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `OpenRouter helper exited with code ${res.code}`);
-    }
+    if (res.code !== 0) throw helperExitError(res, "OpenRouter");
     const payload = parseJsonPayload(res.stdout, "openrouter credits");
     if (!payload.ok) {
       throw new Error(payload.error || "OpenRouter API key not found");

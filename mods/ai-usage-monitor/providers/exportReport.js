@@ -274,11 +274,29 @@ async function withPrivateTextFile(exec, writeTextFile, directory, content, useF
   }
 
   const staging = `${tempDir}/content`;
+  let failed = false;
   try {
+    // Create the staging file 0600 before Herdr's writer fills it, then make
+    // sure it is still a private regular file (whatever mode the writer uses).
+    const made = await exec("/bin/sh", ["-c", 'umask 077 && : > "$1"', "--", staging], { timeout: 5000 });
+    if (made.code !== 0) throw new Error("Could not create a private output file");
     await writeTextFile(staging, content, null);
+    const priv = await exec("/bin/sh", [
+      "-c", '[ -f "$1" ] && [ ! -L "$1" ] && chmod 600 "$1"', "--", staging,
+    ], { timeout: 5000 });
+    if (priv.code !== 0) throw new Error("Could not make the output file private");
     return await useFile(staging);
+  } catch (err) {
+    failed = true;
+    throw err;
   } finally {
-    await exec("/bin/sh", ["-c", 'rm -f "$1/content"; rmdir "$1"', "--", tempDir], { timeout: 5000 }).catch(() => {});
+    // Fails (and is reported) if anything is left behind in the private folder.
+    const cleanup = await exec("/bin/sh", [
+      "-c", 'rm -f -- "$1/content"; rmdir -- "$1" && [ ! -e "$1" ]', "--", tempDir,
+    ], { timeout: 5000 }).catch(() => ({ code: 1 }));
+    if (cleanup.code !== 0 && !failed) {
+      throw new Error(`Could not remove the temporary copy in ${directory}/.ai-usage-output.*`);
+    }
   }
 }
 

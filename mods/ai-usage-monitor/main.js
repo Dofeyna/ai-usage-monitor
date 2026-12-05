@@ -129,6 +129,17 @@ const SHARED_LOCAL_LLM_KEY = "ai-usage-monitor.local-llm.v1";
 const SHARED_ALERTS_KEY = "ai-usage-monitor.alerts.v2";
 const SHARED_ACCOUNTS_KEY = "ai-usage-monitor.accounts.v1";
 const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
+// One in-flight request per provider/profile key across every copy (bar, panel, window):
+// { [key]: { owner, gen, untilMs } }; and the generation of the newest committed result.
+const SHARED_INFLIGHT_KEY = "ai-usage-monitor.inflight.v1";
+const SHARED_COMMIT_GEN_KEY = "ai-usage-monitor.commit-gen.v1";
+const INFLIGHT_LEASE_MS = 120000;
+// The one copy that watches this computer's agent log folders: { owner, untilMs }.
+const SHARED_LOG_WATCH_KEY = "ai-usage-monitor.log-watch.v1";
+const LOG_WATCH_LEASE_MS = 60000;
+const sameProfile = (a, b) =>
+  Boolean(a && b) && a.provider === b.provider && a.machine === b.machine && a.id === b.id;
+const COPY_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 const SHARED_INCIDENTS_KEY = "ai-usage-monitor.incidents.v1";
 // models.dev list prices: { fetchedAt, checkedAt, etag, count, prices, error }
 const SHARED_PRICES_KEY = "ai-usage-monitor.prices.v1";
@@ -168,6 +179,8 @@ const ALERT_EVENT_PREFS = {
 };
 // A watch that can't start (folder missing, too many folders) is retried this often.
 const LOG_WATCH_RETRY_MS = 10 * 60 * 1000;
+// A watch that resolves with no changes is re-armed after this pause.
+const LOG_WATCH_IDLE_RETRY_MS = 30 * 1000;
 // Agent log folders under home; the timer still covers remote machines.
 const WATCHED_LOG_DIRS = [".claude/projects", ".codex/sessions", ".gemini/antigravity-cli/brain", ".omp/agent/sessions"];
 const BACKOFF_STEPS_MIN = [5, 10, 20, 30];
@@ -689,7 +702,8 @@ export default class AIUsageMonitor extends View {
     if (!this.detectHandled() && !this.detectState()) {
       this.runDetection(cx);
     }
-    this.startLogWatch(cx);
+    this.syncLogWatch(cx);
+    cx.timer.every(LOG_WATCH_LEASE_MS / 3, (cx) => this.syncLogWatch(cx));
 
     cx.timer.every(AGENT_SCAN_MS, (cx) => {
       cx.spawn(async (cx) => this.scanAgents(cx));
@@ -707,19 +721,56 @@ export default class AIUsageMonitor extends View {
 
   /**
    * Live token & cost stats: watch the local agent log folders and rescan a
-   * few seconds after writes stop. Every copy watches (copies come and go);
-   * one of them rescans. Remote machines keep the timer.
+   * few seconds after writes stop. Nothing is watched until local stats are
+   * turned on, and only one copy (holding a shared lease it renews) watches;
+   * when that copy closes its lease runs out and another takes over. Turning
+   * local stats off stops the watches. Remote machines keep the timer.
    */
-  startLogWatch(cx) {
+  syncLogWatch(cx) {
     if (checking()) return;
+    const want = this.logsAllowed(null) && this.claimLogWatch();
+    if (want && !this.logWatch) this.startLogWatch(cx);
+    else if (!want && this.logWatch) this.stopLogWatch();
+  }
+
+  claimLogWatch() {
+    const now = Date.now();
+    const cur = readSharedObject(SHARED_LOG_WATCH_KEY, {});
+    if (cur.owner && cur.owner !== COPY_ID && cur.untilMs > now) return false;
+    setShared(SHARED_LOG_WATCH_KEY, { owner: COPY_ID, untilMs: now + LOG_WATCH_LEASE_MS });
+    return readSharedObject(SHARED_LOG_WATCH_KEY, {}).owner === COPY_ID;
+  }
+
+  stopLogWatch() {
+    const w = this.logWatch;
+    this.logWatch = null;
+    if (!w) return;
+    w.stopped = true;
+    for (const handle of w.handles) {
+      try {
+        handle.cancel();
+      } catch {
+        // Already settled.
+      }
+    }
+    w.handles.clear();
+    const cur = readSharedObject(SHARED_LOG_WATCH_KEY, {});
+    if (cur.owner === COPY_ID) setShared(SHARED_LOG_WATCH_KEY, {});
+  }
+
+  startLogWatch(cx) {
+    if (checking() || this.logWatch) return;
     const h = (home() || "").replace(/\/+$/, "");
     if (!h) return;
+    const w = { stopped: false, handles: new Set() };
+    this.logWatch = w;
     this.logWatchDirty = false;
     this.logWatchSettleAt = 0;
     // One loop rescans once writes have settled (a full scan takes ~50ms).
     cx.spawn(async (cx) => {
-      for (;;) {
+      while (!w.stopped) {
         await cx.sleep(1000);
+        if (w.stopped) break;
         if (this.logWatchDirty && Date.now() >= this.logWatchSettleAt) {
           this.logWatchDirty = false;
           await this.rescanLocalTokens(cx);
@@ -729,13 +780,21 @@ export default class AIUsageMonitor extends View {
     for (const rel of WATCHED_LOG_DIRS) {
       const dir = `${h}/${rel}`;
       cx.spawn(async (cx) => {
-        for (;;) {
+        while (!w.stopped) {
+          let handle = null;
           try {
-            const changed = await watchFolder(dir);
-            if (changed.length) this.onLogsChanged();
+            handle = watchFolder(dir);
+            w.handles.add(handle);
+            const changed = await handle;
+            if (!w.stopped && changed.length) this.onLogsChanged();
+            // Nothing changed: the watch was reclaimed (or the folder can't be
+            // watched). Pause before re-arming so this never spins.
+            else if (!w.stopped) await cx.sleep(LOG_WATCH_IDLE_RETRY_MS);
           } catch {
             // Missing folder, or Herdr's watch limit: try again later.
-            await cx.sleep(LOG_WATCH_RETRY_MS);
+            if (!w.stopped) await cx.sleep(LOG_WATCH_RETRY_MS);
+          } finally {
+            if (handle) w.handles.delete(handle);
           }
         }
       });
@@ -751,9 +810,15 @@ export default class AIUsageMonitor extends View {
   /** Rescans this computer's agent logs after a change; one copy does it. */
   async rescanLocalTokens(cx) {
     if (!this.logsAllowed(null)) return;
-    if (!this.targetMachines().includes(null)) return; // this copy shows a remote machine
+    // Stats are stored per machine, so the watching copy rescans this computer's
+    // logs even while it shows a remote space.
     if (this.loadingTokens.local) return;
     if (!this.claimCommand("log-rescan", LOG_WATCH_SETTLE_MS - 1000)) return;
+    const lease = this.claimInflight("tokens::local");
+    if (!lease) {
+      this.onLogsChanged(); // A scan is running elsewhere: try again once it settles.
+      return;
+    }
     this.loadingTokens.local = true;
     this.lastTokensPollAt.local = Date.now();
     try {
@@ -765,6 +830,7 @@ export default class AIUsageMonitor extends View {
     } catch {
       // Optional local stats; the timer tries again.
     } finally {
+      this.releaseInflight("tokens::local", lease);
       this.loadingTokens.local = false;
       cx.notify();
     }
@@ -1088,6 +1154,7 @@ export default class AIUsageMonitor extends View {
     if (!LOCAL_LOG_MODES.includes(mode)) return;
     this.updatePrefs({ localLogs: mode });
     localStorage.setItem(LOGS_CONSENT_DISMISSED_KEY, "1");
+    this.syncLogWatch(cx);
     this.refreshLogPrivacy(cx);
   }
 
@@ -1357,8 +1424,18 @@ export default class AIUsageMonitor extends View {
     return this.readCustomAccountsState().customPrices || {};
   }
 
+  /** Public webhook summary (configured, service, format): never the URL, see parseWebhookConfig. */
   readWebhookConfig() {
-    return this.readCustomAccountsState().webhook || null;
+    const wh = this.readCustomAccountsState().webhook;
+    return wh && wh.configured === true ? wh : null;
+  }
+
+  accountsFilePath() {
+    try {
+      return `${appHome()}/${ACCOUNTS_FILENAME}`;
+    } catch {
+      return null;
+    }
   }
 
   refreshAccountsConfig(cx, triggerSync = false) {
@@ -1371,6 +1448,16 @@ export default class AIUsageMonitor extends View {
       }
       const next = await loadAccountsConfig(readTextFile, dir);
       const prev = this.readCustomAccountsState();
+      // An empty file (an editor mid-save) or one that can't be read or parsed is
+      // not "every profile was removed": keep the profiles and their cached data.
+      if (next.empty && prev.allAccounts.length > 0) return;
+      if (next.error) {
+        if (prev.error !== next.error) {
+          setShared(SHARED_ACCOUNTS_KEY, { ...readSharedObject(SHARED_ACCOUNTS_KEY, {}), error: next.error, loadedAt: Date.now() });
+          cx.notify();
+        }
+        return;
+      }
       const pricesChanged = JSON.stringify(prev.customPrices) !== JSON.stringify(next.customPrices);
       const changed =
         JSON.stringify(prev.allAccounts) !== JSON.stringify(next.allAccounts) ||
@@ -1407,10 +1494,8 @@ export default class AIUsageMonitor extends View {
     cx.spawn(async (cx) => {
       try {
         const dir = appHome();
-        const current = await loadAccountsConfig(readTextFile, dir);
-        const updatedList = mutator([...(current.allAccounts || [])]);
-        const saved = await saveAccountsConfig(readTextFile, writeTextFile, dir, updatedList);
-        this.purgeRemovedProfiles(current.allAccounts, saved.allAccounts);
+        const saved = await saveAccountsConfig(readTextFile, writeTextFile, dir, mutator);
+        this.purgeRemovedProfiles(saved.previousAccounts, saved.allAccounts);
         setShared(SHARED_ACCOUNTS_KEY, {
           accounts: saved.accounts,
           allAccounts: saved.allAccounts,
@@ -1505,15 +1590,14 @@ export default class AIUsageMonitor extends View {
     });
   }
 
-  toggleProfileEnabled(cx, index) {
+  /**
+   * Profile edits match on provider + machine + id, never on a list position:
+   * the file may have changed since the list on screen was loaded.
+   */
+  toggleProfileEnabled(cx, profile) {
     this.persistAccountsMutation(
       cx,
-      (list) => {
-        if (list[index]) {
-          list[index] = { ...list[index], enabled: list[index].enabled === false };
-        }
-        return list;
-      },
+      (list) => list.map((p) => (sameProfile(p, profile) ? { ...p, enabled: p.enabled === false } : p)),
       "Updated profile",
     );
   }
@@ -1535,10 +1619,10 @@ export default class AIUsageMonitor extends View {
     }
   }
 
-  deleteProfileAt(cx, index) {
+  deleteProfileAt(cx, profile) {
     this.persistAccountsMutation(
       cx,
-      (list) => list.filter((_, i) => i !== index),
+      (list) => list.filter((p) => !sameProfile(p, profile)),
       "Removed profile",
     );
   }
@@ -1632,6 +1716,42 @@ export default class AIUsageMonitor extends View {
     return readSharedObject(SHARED_BACKOFF_KEY, {});
   }
 
+  /**
+   * Claims the one in-flight request for `key` across all copies. Returns a
+   * generation number (newer than any earlier claim) or 0 when another copy
+   * holds a live lease.
+   */
+  claimInflight(key) {
+    const now = Date.now();
+    const map = readSharedObject(SHARED_INFLIGHT_KEY, {});
+    const cur = map[key];
+    if (cur && cur.owner !== COPY_ID && cur.untilMs > now) return 0;
+    const commits = readSharedObject(SHARED_COMMIT_GEN_KEY, {});
+    const gen = Math.max(now, (cur?.gen || 0) + 1, (commits[key] || 0) + 1);
+    const next = {};
+    for (const [k, v] of Object.entries(map)) if (v && v.untilMs > now) next[k] = v;
+    next[key] = { owner: COPY_ID, gen, untilMs: now + INFLIGHT_LEASE_MS };
+    setShared(SHARED_INFLIGHT_KEY, next);
+    // Another copy may have written in between: only the lease that stuck wins.
+    return readSharedObject(SHARED_INFLIGHT_KEY, {})[key]?.gen === gen ? gen : 0;
+  }
+
+  releaseInflight(key, gen) {
+    const map = readSharedObject(SHARED_INFLIGHT_KEY, {});
+    if (map[key]?.gen !== gen) return;
+    const next = { ...map };
+    delete next[key];
+    setShared(SHARED_INFLIGHT_KEY, next);
+  }
+
+  /** True (and recorded) when no result newer than `gen` was committed for `key`. */
+  commitGeneration(key, gen) {
+    const commits = readSharedObject(SHARED_COMMIT_GEN_KEY, {});
+    if ((commits[key] || 0) > gen) return false;
+    setShared(SHARED_COMMIT_GEN_KEY, { ...commits, [key]: gen });
+    return true;
+  }
+
   writeBackoff(key, entry) {
     const prev = readSharedObject(SHARED_BACKOFF_KEY, {});
     const next = { ...prev };
@@ -1679,6 +1799,11 @@ export default class AIUsageMonitor extends View {
     return entry?.label ? `${provider.shortName} (${entry.label})` : provider.shortName;
   }
 
+  /** Name for alerts that leave this computer (webhooks): no profile label while identities are hidden. */
+  externalEntryName(provider, entry) {
+    return this.readPrefs().showEmails ? this.entryDisplayName(provider, entry) : provider.shortName;
+  }
+
   maybeAlertLowQuota(entry, prevSnap, nextSnap) {
     const prefs = this.readPrefs();
     const threshold = prefs.alertThreshold;
@@ -1707,6 +1832,7 @@ export default class AIUsageMonitor extends View {
         : null;
       const alt = suggestion?.alternatives?.[0];
       const altArgs = alt ? this.launchArgs(alt.provider, alt.entry) : null;
+      const extName = this.externalEntryName(provider, entry);
       if (altArgs) {
         const altName = this.entryDisplayName(alt.provider, alt.entry);
         const altPct = Math.round(clampFraction(alt.snap.lowestRemaining) * 100);
@@ -1716,6 +1842,10 @@ export default class AIUsageMonitor extends View {
           level: "warning",
           action: { name: "tab.new", args: altArgs },
           sound: "blocked",
+          external: {
+            title: `${extName} is at ${pct}%`,
+            body: `${resetIn} ${this.externalEntryName(alt.provider, alt.entry)} has ${altPct}% left.`.trim(),
+          },
         });
       } else {
         this.deliverAlert("low", {
@@ -1724,6 +1854,7 @@ export default class AIUsageMonitor extends View {
           level: "warning",
           action: this.openPanelAction(),
           sound: "blocked",
+          external: { title: `${extName} is at ${pct}%`, body: resetIn || "Running low." },
         });
       }
     } else {
@@ -1734,6 +1865,7 @@ export default class AIUsageMonitor extends View {
         level: "success",
         action: args ? { name: "tab.new", args } : this.openPanelAction(),
         sound: "done",
+        external: { title: `${this.externalEntryName(provider, entry)} has reset: ${pct}% available`, body: "Quota is back." },
       });
     }
   }
@@ -1804,7 +1936,7 @@ export default class AIUsageMonitor extends View {
    * Tells the person about `event` in every way they have on: a Herdr toast,
    * a system notification on this computer, an optional webhook, and a sound. Best-effort.
    */
-  deliverAlert(event, { title, body = "", level = "info", action = null, sound = null }) {
+  deliverAlert(event, { title, body = "", level = "info", action = null, sound = null, external = null }) {
     if (checking() || !this.alertWanted(event)) return;
     const prefs = this.readPrefs();
     if (sound && prefs.alertSound) {
@@ -1822,10 +1954,12 @@ export default class AIUsageMonitor extends View {
       }
     }
     if (prefs.alertSystem) this.systemNotify(title, body);
-    if (prefs.alertWebhook) {
-      const webhook = this.readWebhookConfig();
-      if (webhook) {
-        sendWebhookAlert({ exec, webhook, event, title, body, level }).catch(() => {});
+    if (prefs.alertWebhook && this.readWebhookConfig()) {
+      // Webhooks leave this computer: send the identity-free wording when there is one.
+      const out = external || { title, body };
+      const configPath = this.accountsFilePath();
+      if (configPath) {
+        sendWebhookAlert({ exec, configPath, event, title: out.title, body: out.body || "", level }).catch(() => {});
       }
     }
   }
@@ -1843,7 +1977,7 @@ export default class AIUsageMonitor extends View {
       try {
         const res = await sendWebhookAlert({
           exec,
-          webhook,
+          configPath: this.accountsFilePath(),
           event: "test",
           title: "AI Usage Monitor test alert",
           body: "Webhook delivery is working.",
@@ -1865,13 +1999,17 @@ export default class AIUsageMonitor extends View {
    * arguments, never as script text.
    */
   systemNotify(title, body) {
+    // "--" ends option parsing, so a title starting with "-e" can't add a script line.
+    const clean = (s) => String(s || "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+    title = clean(title);
+    body = clean(body);
     const tryOrder = this.systemNotifier ? [this.systemNotifier] : ["osascript", "notify-send"];
     (async () => {
       for (const cmd of tryOrder) {
         const args =
           cmd === "osascript"
-            ? ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", String(title), String(body || "")]
-            : ["--app-name=AI Usage Monitor", String(title), String(body || "")];
+            ? ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--", title, body]
+            : ["--app-name=AI Usage Monitor", "--", title, body];
         try {
           const res = await exec(cmd, args, { timeout: 10000 });
           if (res.code === 0) {
@@ -1961,6 +2099,8 @@ export default class AIUsageMonitor extends View {
       return;
     }
     const revision = shared(SHARED_LOG_REVISION);
+    const spendLease = this.claimInflight("agent-spend");
+    if (!spendLease) return; // Another copy is reading per-tab spend right now.
     this.loadingAgentSpend = true;
     try {
       const accounts = this.readCustomAccounts();
@@ -2006,10 +2146,16 @@ export default class AIUsageMonitor extends View {
         }
       }
       if (revision === shared(SHARED_LOG_REVISION)) {
-        setShared(SHARED_AGENT_SPEND_KEY, next);
+        // Apply only what this run changed, on top of the current map, so
+        // entries another copy wrote meanwhile aren't lost.
+        const merged = { ...readSharedObject(SHARED_AGENT_SPEND_KEY, {}) };
+        for (const addr of Object.keys(prev)) if (!(addr in next)) delete merged[addr];
+        for (const [addr, v] of Object.entries(next)) if (prev[addr] !== v) merged[addr] = v;
+        setShared(SHARED_AGENT_SPEND_KEY, merged);
         this.maybeAlertSpend();
       }
     } finally {
+      this.releaseInflight("agent-spend", spendLease);
       this.loadingAgentSpend = false;
       cx.notify();
     }
@@ -2042,6 +2188,10 @@ export default class AIUsageMonitor extends View {
   async scanAgents(cx) {
     if (this.scanningAgents) return;
     if (!this.readPrefs().inspectAgentScreens || !this.claimCommand("agent-scan", AGENT_SCAN_MS - 1000)) return;
+    // The tick claim is short; a scan of many agents can outlast it. The lease is
+    // held for the whole scan so two copies never both send "continue".
+    const scanLease = this.claimInflight("agent-scan");
+    if (!scanLease) return;
     const revision = shared(SHARED_CACHE_REVISION);
     const screenRevision = shared(SHARED_SCREEN_REVISION);
     const stillAllowed = () => this.readPrefs().inspectAgentScreens &&
@@ -2160,6 +2310,7 @@ export default class AIUsageMonitor extends View {
         cx.notify();
       }
     } finally {
+      this.releaseInflight("agent-scan", scanLease);
       this.scanningAgents = false;
     }
   }
@@ -2642,7 +2793,8 @@ export default class AIUsageMonitor extends View {
     for (const entry of entries) {
       if (this.loading[entry.key]) continue;
       const bo = backoffs[entry.key];
-      if (!force && bo && bo.untilMs > now) continue;
+      // A rate-limit backoff holds even for a manual refresh: retrying early only extends it.
+      if (bo && bo.untilMs > now) continue;
       const snap = snaps[entry.key];
       const last = Math.max(this.lastPollAt[entry.key] || 0, snap?.fetchedAt || 0);
       const polledRecently = last > 0 && now - last < pollMs;
@@ -2655,11 +2807,14 @@ export default class AIUsageMonitor extends View {
   refreshEntry(entry, cx, force = false) {
     const provider = getProvider(entry.providerId);
     if (!provider || !provider.implemented || this.loading[entry.key]) return;
+    const bo = this.readBackoffs()[entry.key];
+    if (bo && bo.untilMs > Date.now()) return;
+    const gen = this.claimInflight(entry.key);
+    if (!gen) return; // Another copy is already fetching this profile.
 
     this.loading[entry.key] = true;
     this.lastPollAt[entry.key] = Date.now();
     this.writeError(entry.key, null);
-    if (force) this.writeBackoff(entry.key, null);
     cx.notify();
 
     const revision = shared(SHARED_CACHE_REVISION);
@@ -2675,6 +2830,7 @@ export default class AIUsageMonitor extends View {
           includeIdentity: this.readPrefs().showEmails,
         });
         if (revision !== shared(SHARED_CACHE_REVISION)) return;
+        if (!this.commitGeneration(entry.key, gen)) return; // A newer result already landed.
         this.now = Date.now();
         this.writeSnapshot(entry.key, snapshot);
         this.recordHistory(entry.key, snapshot);
@@ -2683,6 +2839,7 @@ export default class AIUsageMonitor extends View {
         this.writeError(entry.key, null);
       } catch (err) {
         if (revision !== shared(SHARED_CACHE_REVISION)) return;
+        if (!this.commitGeneration(entry.key, gen)) return;
         const msg = err?.message || String(err);
         const isRateLimited =
           Boolean(err?.rateLimited) ||
@@ -2705,7 +2862,11 @@ export default class AIUsageMonitor extends View {
           this.writeError(entry.key, null);
         } else {
           this.writeBackoff(entry.key, null);
+          // Setup problems drop the cached reading; an HTTP error (even "404 Not
+          // Found") is transient and keeps it.
+          const httpError = /\bHTTP\s*\d{3}\b|\b(?:status|code)\s*\d{3}\b|\b404\b/i.test(msg);
           if (
+            !httpError &&
             /credential reference unavailable|not found|enoent|no such file|credentials found|not signed in|not authenticated|not logged in|not enabled|not running|not configured/i.test(
               msg,
             )
@@ -2715,6 +2876,7 @@ export default class AIUsageMonitor extends View {
           this.writeError(entry.key, msg);
         }
       } finally {
+        this.releaseInflight(entry.key, gen);
         this.loading[entry.key] = false;
         this.syncBarLayout();
         this.syncBadge();
@@ -2731,6 +2893,8 @@ export default class AIUsageMonitor extends View {
     const last = Math.max(this.lastHealthPollAt[mKey] || 0, cached?.fetchedAt || 0);
     if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
 
+    const lease = this.claimInflight(`health::${mKey}`);
+    if (!lease) return;
     this.loadingHealth[mKey] = true;
     this.lastHealthPollAt[mKey] = now;
     const revision = shared(SHARED_CACHE_REVISION);
@@ -2745,6 +2909,7 @@ export default class AIUsageMonitor extends View {
       } catch {
         // Optional info; stay quiet on failure.
       } finally {
+        this.releaseInflight(`health::${mKey}`, lease);
         this.loadingHealth[mKey] = false;
         cx.notify();
       }
@@ -2760,6 +2925,8 @@ export default class AIUsageMonitor extends View {
     const last = Math.max(this.lastTokensPollAt[mKey] || 0, cached?.fetchedAt || 0);
     if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
 
+    const lease = this.claimInflight(`tokens::${mKey}`);
+    if (!lease) return; // Another copy is scanning these logs.
     this.loadingTokens[mKey] = true;
     this.lastTokensPollAt[mKey] = now;
     cx.spawn(async (cx) => {
@@ -2771,6 +2938,7 @@ export default class AIUsageMonitor extends View {
       } catch {
         // Optional local stats; stay quiet on failure.
       } finally {
+        this.releaseInflight(`tokens::${mKey}`, lease);
         this.loadingTokens[mKey] = false;
         cx.notify();
       }
@@ -2786,6 +2954,8 @@ export default class AIUsageMonitor extends View {
     const last = Math.max(this.lastLocalLlmPollAt[mKey] || 0, cached?.fetchedAt || 0);
     if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
 
+    const lease = this.claimInflight(`llm::${mKey}`);
+    if (!lease) return;
     this.loadingLocalLlm[mKey] = true;
     this.lastLocalLlmPollAt[mKey] = now;
     cx.spawn(async (cx) => {
@@ -2797,6 +2967,7 @@ export default class AIUsageMonitor extends View {
       } catch {
         // Optional local LLM stats; stay quiet on failure.
       } finally {
+        this.releaseInflight(`llm::${mKey}`, lease);
         this.loadingLocalLlm[mKey] = false;
         cx.notify();
       }
@@ -3798,6 +3969,22 @@ export default class AIUsageMonitor extends View {
           .text_color(t.dim)
           .child("Settings & Profiles"),
       );
+  }
+
+  /** Bounded cleanup when this copy closes: hand back every lease it holds right away. */
+  async close(cx) {
+    try {
+      this.stopLogWatch();
+      const map = readSharedObject(SHARED_INFLIGHT_KEY, {});
+      const mine = Object.keys(map).filter((k) => map[k]?.owner === COPY_ID);
+      if (mine.length) {
+        const next = { ...map };
+        for (const k of mine) delete next[k];
+        setShared(SHARED_INFLIGHT_KEY, next);
+      }
+    } catch {
+      // Best effort: leases also expire on their own.
+    }
   }
 
   render(cx) {

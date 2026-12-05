@@ -43,7 +43,7 @@ try:
 except urllib.error.HTTPError as e:
     print(json.dumps({"ok": False, "error": f"DeepSeek API returned HTTP {e.code}"}))
 except Exception as e:
-    print(json.dumps({"ok": False, "error": str(e)}))
+    print(json.dumps({"ok": False, "error": safe_error("DeepSeek API", e)}))
 `;
 
 function fmtCurrency(amount, currency) {

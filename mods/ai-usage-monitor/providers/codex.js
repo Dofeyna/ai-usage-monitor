@@ -1,5 +1,6 @@
 import { clampFraction, formatPercent, parseResetTime, windowKeyFromMinutes } from "../format.js";
 import { parseJsonPayload, runPython } from "./runtime.js";
+import { helperExitError } from "./claude.js";
 
 // Queries Codex's official JSON-RPC app-server (`account/rateLimits/read`) over stdio
 // so Codex handles token refresh and backend auth itself without burning any tokens.
@@ -49,11 +50,12 @@ if not codex_bin:
     print(json.dumps({"ok": False, "error": "codex CLI not found in PATH or ~/.local/bin"}))
     sys.exit(0)
 
+# The app-server's stderr is never read or forwarded: it can echo account details.
 p = subprocess.Popen(
     [codex_bin, "app-server", "--stdio"],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
     text=True,
 )
 
@@ -90,7 +92,14 @@ try:
             if "result" in msg:
                 result = msg["result"]
             elif "error" in msg:
-                error = (msg["error"] or {}).get("message") or str(msg["error"])
+                e = msg["error"] if isinstance(msg["error"], dict) else {}
+                text = str(e.get("message") or "").lower()
+                # Map to a fixed message: the server's own text is not forwarded.
+                if any(w in text for w in ("not logged in", "not signed in", "login", "unauthorized", "authenticat")):
+                    error = "Codex is not logged in (run 'codex login')."
+                else:
+                    code = e.get("code")
+                    error = "Codex app-server returned an error" + (f" (code {code})" if isinstance(code, int) else "")
             break
 finally:
     try:
@@ -102,17 +111,50 @@ finally:
         except Exception:
             pass
 
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+def _str(v, n=64):
+    return v[:n] if isinstance(v, str) else None
+
+def _window(w):
+    if not isinstance(w, dict):
+        return None
+    return {"usedPercent": _num(w.get("usedPercent")), "resetsAt": w.get("resetsAt") if isinstance(w.get("resetsAt"), (int, float, str)) else None, "windowDurationMins": _num(w.get("windowDurationMins"))}
+
+def _limit(rl):
+    if not isinstance(rl, dict):
+        return None
+    out = {k: _str(rl.get(k)) for k in ("limitId", "limitName", "normalModelSlug", "planType")}
+    out["primary"] = _window(rl.get("primary"))
+    out["secondary"] = _window(rl.get("secondary"))
+    cr = rl.get("credits")
+    if isinstance(cr, dict):
+        bal = cr.get("balance")
+        out["credits"] = {"unlimited": cr.get("unlimited") is True, "hasCredits": cr.get("hasCredits") is True, "balance": bal if isinstance(bal, (int, float, str)) and not isinstance(bal, bool) else None}
+    return out
+
+# Only the fields normalizeCodex() reads leave this host.
+def project(r):
+    if not isinstance(r, dict):
+        return {}
+    out = {}
+    if r.get("rateLimits") is not None:
+        out["rateLimits"] = _limit(r.get("rateLimits"))
+    by_id = r.get("rateLimitsByLimitId")
+    if isinstance(by_id, dict):
+        out["rateLimitsByLimitId"] = {str(k)[:64]: _limit(v) for k, v in list(by_id.items())[:16] if isinstance(v, dict)}
+    rc = r.get("rateLimitResetCredits")
+    if isinstance(rc, dict):
+        out["rateLimitResetCredits"] = {"availableCount": _num(rc.get("availableCount"))}
+    if include_identity:
+        out["accountId"] = _str(r.get("accountId"), 128)
+    return out
+
 if result is not None:
-    if isinstance(result, dict) and not include_identity:
-        result = {k: v for k, v in result.items() if k != "accountId"}
-    print(json.dumps({"ok": True, "result": result, "account": account}))
+    print(json.dumps({"ok": True, "result": project(result), "account": account}))
 else:
-    stderr_txt = ""
-    try:
-        stderr_txt = (p.stderr.read() or "").strip()[:240]
-    except Exception:
-        pass
-    print(json.dumps({"ok": False, "error": error or stderr_txt or "Timed out reading Codex rate limits"}))
+    print(json.dumps({"ok": False, "error": error or "Timed out reading Codex rate limits"}))
 `;
 
 function titleCase(str) {
@@ -246,10 +288,7 @@ export const codexProvider = {
     }
 
     const res = await runPython(exec, machine, CODEX_FETCH_SCRIPT, [includeIdentity ? "1" : "0"], 25000, env);
-    if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Codex usage helper exited with code ${res.code}`);
-    }
+    if (res.code !== 0) throw helperExitError(res, "Codex usage");
     const payload = parseJsonPayload(res.stdout, "codex rateLimits");
     if (!payload.ok) {
       throw new Error(payload.error || "Failed to fetch Codex rate limits");

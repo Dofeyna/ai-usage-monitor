@@ -54,7 +54,7 @@ try:
 except urllib.error.HTTPError as e:
     print(json.dumps({"ok": False, "error": f"OpenAI costs API returned HTTP {e.code} (requires an Admin API key)"}))
 except Exception as e:
-    print(json.dumps({"ok": False, "error": str(e)}))
+    print(json.dumps({"ok": False, "error": safe_error("OpenAI costs API", e)}))
 `;
 
 function normalizeOpenAiApi(payload, machine) {
