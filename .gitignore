@@ -8,3 +8,4 @@ mods/**/herdr.d.ts
 mods/**/jsconfig.json
 ROADMAP.md
 DEV_HISTORY.md
+/FOUND_ISSUES.md
