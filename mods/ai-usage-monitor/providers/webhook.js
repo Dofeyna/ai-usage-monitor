@@ -60,7 +60,8 @@ def embedded_ipv4(ip):
     return out
 
 def single_allowed(ip):
-    if ip.is_unspecified or ip.is_multicast:
+    # Link-local (incl. the 169.254.169.254 cloud metadata service) is never allowed.
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
         return False
     if ALLOW_PRIVATE:
         return True
@@ -111,7 +112,8 @@ def clean(text, limit):
     s = re.sub(r"[\\w.+-]+@[\\w-]+(?:\\.[\\w-]+)+", "<email>", s)
     s = re.sub(r"\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b", "<ip>", s)
     s = re.sub(r"(?<![\\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\\w:])", lambda m: m.group(0) if re.fullmatch(r"\\d{1,2}(?::\\d{2}){1,2}", m.group(0)) else "<ip>", s)
-    s = re.sub(r'/(?:Users|home)/[^/\\s"\\']+', "~", s)
+    s = re.sub(r"\\b[\\w-]+(?:\\.[\\w-]+)*\\.(?:ts\\.net|local|lan|internal|home\\.arpa)\\b", "<host>", s, flags=re.I)
+    s = re.sub(r'/(?:Users|home|var/home)/[^/\\s"\\']+|/root(?=/|\\b)', "~", s)
     return re.sub(r" {2,}", " ", s).strip()[:limit]
 
 def read_ref_file(path):
@@ -185,9 +187,13 @@ def slack_escape(s):
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 headers = {"User-Agent": "ai-usage-monitor/1.0"}
+def discord_escape(s):
+    # Plain text: no masked links, formatting, quotes or spoilers.
+    return re.sub(r"([\\\\*_~\\x60|>\\[\\]()#<:-])", r"\\\\\\1", s)
+
 if fmt == "discord":
     payload = json.dumps({
-        "content": (title + "\\n" + body).strip(),
+        "content": discord_escape((title + "\\n" + body).strip()),
         "allowed_mentions": {"parse": []},
     }).encode("utf-8")
     headers["Content-Type"] = "application/json"

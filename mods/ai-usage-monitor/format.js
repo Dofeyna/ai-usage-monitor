@@ -156,7 +156,9 @@ export function redactText(text) {
     .replace(/\b\d{1,3}(\.\d{1,3}){3}\b/g, "<ip>")
     .replace(/\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b/gi, "<ip>")
     .replace(/(?<![:\w])(?:(?:[0-9a-f]{1,4}:){1,6}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::(?:[0-9a-f]{1,4}:){0,6}[0-9a-f]{1,4})(?![\w]|:[0-9a-f])/gi, "<ip>")
-    .replace(/\/(Users|home)\/[^/\s"']+/g, "~");
+    // Private-network host names (Tailscale MagicDNS, mDNS, LAN suffixes).
+    .replace(/\b[\w-]+(?:\.[\w-]+)*\.(?:ts\.net|local|lan|internal|home\.arpa)\b/gi, "<host>")
+    .replace(/\/(?:Users|home|var\/home)\/[^/\s"']+|\/root(?=\/|\b)/g, "~");
 }
 
 /** The part of an email before "@", or null when emails are hidden. */
