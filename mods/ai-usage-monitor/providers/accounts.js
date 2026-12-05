@@ -101,8 +101,10 @@ const PROFILE_SETTINGS = new Set([
   "OPENCODE_CONFIG_DIR", "OPENROUTER_CONFIG_DIR", "DEEPSEEK_CONFIG_DIR", "MOONSHOT_CONFIG_DIR",
   "ZAI_CONFIG_DIR", "MINIMAX_CONFIG_DIR", "VERCEL_AI_CONFIG_DIR", "OPENAI_CONFIG_DIR",
   "OPENAI_MONTHLY_BUDGET", "MOONSHOT_REGION", "MOONSHOT_BASE_URL", "ZAI_REGION", "ZAI_BASE_URL",
-  "MINIMAX_REGION", "MINIMAX_BASE_URL", "OLLAMA_HOST", "LMSTUDIO_HOST",
+  "MINIMAX_REGION", "MINIMAX_BASE_URL", "OLLAMA_HOST", "LMSTUDIO_HOST", "AI_USAGE_PROXY",
 ]);
+/** Settings that take one of a few words. */
+const CHOICE_SETTINGS = { AI_USAGE_PROXY: new Set(["system", "off"]) };
 const PROFILE_CREDENTIALS = new Set([
   "COPILOT_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "CURSOR_ACCESS_TOKEN", "OPENCODE_API_KEY",
   "OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY", "KIMI_API_KEY",
@@ -256,7 +258,8 @@ export function cleanProfileEnv(raw, { allowCredentials = true, provider = null 
       (typeof v === "string" || typeof v === "number") &&
       !String(v).trim().startsWith(ENV_REF_PREFIX) &&
       !hasUrlUserinfo(v) && !/[\x00-\x1f\x7f]/.test(String(v)) &&
-      (!HOST_URL_SETTINGS.has(k) || validServerOrigin(v))
+      (!HOST_URL_SETTINGS.has(k) || validServerOrigin(v)) &&
+      (!CHOICE_SETTINGS[k] || CHOICE_SETTINGS[k].has(String(v).trim().toLowerCase()))
     ) {
       env[k] = String(v);
     } else {

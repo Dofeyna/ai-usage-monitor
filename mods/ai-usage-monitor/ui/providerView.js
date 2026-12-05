@@ -13,6 +13,7 @@ import {
   findSwitchSuggestion,
   healthColor,
   machineName,
+  manualRetryAllowed,
   redactText,
 } from "../format.js";
 import {
@@ -430,7 +431,7 @@ export function renderProviderView(view, t, provider, machinesList, entries, sna
               .text_color(t.working)
               .truncate()
               .child(
-                `Rate-limited (429) — showing cached reading; auto-retry in ${formatDuration(backoff.untilMs - view.now)}`,
+                `Rate-limited (429) — showing cached reading; auto-retry in ${formatDuration(backoff.untilMs - view.now)}${manualRetryAllowed(backoff, view.now) ? " · Refresh to try now" : ""}`,
               ),
           ),
       ),

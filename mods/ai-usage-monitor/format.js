@@ -807,3 +807,32 @@ export function parseLimitNotice(screen, now = Date.now(), tailLines = 15) {
   }
   return null;
 }
+
+/** How long a step backoff must have run before a manual refresh may try once. */
+export const MANUAL_RETRY_AFTER_MS = 60_000;
+
+/**
+ * Whether a manual refresh may fetch despite a 429 backoff. A server's
+ * Retry-After is honored as given. Our own 5m → 30m steps are a guess, so one
+ * manual try is allowed per backoff, a minute after it began.
+ */
+export function manualRetryAllowed(backoff, now) {
+  if (!backoff || !(backoff.untilMs > now)) return true;
+  if (backoff.serverRetry || backoff.probed) return false;
+  return Number.isFinite(backoff.sinceMs) && now - backoff.sinceMs >= MANUAL_RETRY_AFTER_MS;
+}
+
+/**
+ * The backoff after a 429. A failed manual try keeps the running wait (it does
+ * not step it up); a Retry-After replaces it.
+ */
+export function nextBackoff(prev, { retryAfterSec, probe = false, now, steps }) {
+  const attempts = (prev?.attempts || 0) + 1;
+  if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
+    const waitSec = Math.max(60, Math.ceil(retryAfterSec));
+    return { untilMs: now + waitSec * 1000, sinceMs: now, attempts, retryAfterSec: waitSec, serverRetry: true };
+  }
+  if (probe && prev && prev.untilMs > now) return { ...prev, probed: true };
+  const waitSec = steps[Math.min(attempts - 1, steps.length - 1)] * 60;
+  return { untilMs: now + waitSec * 1000, sinceMs: now, attempts, retryAfterSec: waitSec };
+}

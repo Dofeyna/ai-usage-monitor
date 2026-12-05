@@ -36,4 +36,5 @@ export const closeOverlay = () => null;
 export const nextCommand = () => new Promise(() => {});
 export const window = () => ({ visible: true });
 export const watchFolder = () => Object.assign(new Promise(() => {}), { cancel() {} });
+export const keys = () => [];
 export const pickFolder = async () => null;

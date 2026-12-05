@@ -30,6 +30,7 @@ import {
   watchFolder,
   knownAgents,
   hc,
+  keys,
 } from "herdr";
 import { PROVIDERS, getProvider } from "./providers/index.js";
 import { fetchMachineHealth } from "./providers/machineHealth.js";
@@ -67,6 +68,8 @@ import {
 import {
   clampFraction,
   formatDuration,
+  manualRetryAllowed,
+  nextBackoff,
   formatRelativeAge,
   formatResetClock,
   findSwitchSuggestion,
@@ -94,7 +97,9 @@ import {
   USAGE_LAYOUT,
   PANEL_BLOCK_ID,
   PREV_LAYOUT_STORAGE_KEY,
+  foreignShortcut,
   layoutHasAnchors,
+  pruneShortcutsFile,
   removeUsageLayout,
   usageBlocksIn,
   usageLayoutPath,
@@ -674,6 +679,7 @@ export default class AIUsageMonitor extends View {
     }
     this.purgeDisallowedLogStats();
     if (!this.readPrefs().showEmails) this.scrubStoredIdentities();
+    this.pruneForeignShortcut(cx);
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -2890,10 +2896,12 @@ export default class AIUsageMonitor extends View {
 
   refreshAll(cx, force = false) {
     const machinesList = this.targetMachines();
+    const held = force ? [] : null;
     for (const p of this.visibleProviders()) {
       if (!p.implemented) continue;
-      this.refreshProvider(p.id, cx, force, machinesList);
+      this.refreshProvider(p.id, cx, force, machinesList, held);
     }
+    if (held) this.reportHeldBackoffs(held);
     for (const m of machinesList) {
       this.refreshHealth(cx, force, m);
       this.refreshLocalTokens(cx, force, m);
@@ -2903,9 +2911,11 @@ export default class AIUsageMonitor extends View {
     this.refreshPrices(cx);
   }
 
-  refreshProvider(id, cx, force = true, machinesList = this.targetMachines()) {
+  refreshProvider(id, cx, force = true, machinesList = this.targetMachines(), held = null) {
     const provider = getProvider(id);
     if (!provider || !provider.implemented) return;
+    const report = force && !held;
+    if (force && !held) held = [];
     const snaps = this.readSnapshots();
     const backoffs = this.readBackoffs();
     const entries = this.entriesForProvider(id, machinesList);
@@ -2915,8 +2925,13 @@ export default class AIUsageMonitor extends View {
     for (const entry of entries) {
       if (this.loading[entry.key]) continue;
       const bo = backoffs[entry.key];
-      // A rate-limit backoff holds even for a manual refresh: retrying early only extends it.
-      if (bo && bo.untilMs > now) continue;
+      if (bo && bo.untilMs > now) {
+        // A manual refresh gets one early try during our own step backoff;
+        // a server's Retry-After, or a try already spent, holds.
+        if (force && manualRetryAllowed(bo, now)) this.refreshEntry(entry, cx, force, true);
+        else if (force) held.push({ entry, untilMs: bo.untilMs });
+        continue;
+      }
       const snap = snaps[entry.key];
       const last = Math.max(this.lastPollAt[entry.key] || 0, snap?.fetchedAt || 0);
       const polledRecently = last > 0 && now - last < pollMs;
@@ -2924,6 +2939,19 @@ export default class AIUsageMonitor extends View {
         this.refreshEntry(entry, cx, force);
       }
     }
+    if (report) this.reportHeldBackoffs(held);
+  }
+
+  /** Says why a manual refresh left some accounts alone, instead of doing nothing. */
+  reportHeldBackoffs(held) {
+    if (!held.length || checking()) return;
+    const soonest = Math.min(...held.map((h) => h.untilMs));
+    const names = [...new Set(held.map((h) => getProvider(h.entry.providerId)?.shortName || h.entry.providerId))];
+    notify({
+      title: "Still rate-limited",
+      body: `${names.slice(0, 3).join(", ")}${names.length > 3 ? ` +${names.length - 3}` : ""}: retrying early would extend the limit. Next try in ${formatDuration(soonest - Date.now())}.`,
+      level: "info",
+    });
   }
 
   currentAccountEntry(entry) {
@@ -2931,15 +2959,18 @@ export default class AIUsageMonitor extends View {
     return this.entriesForProvider(entry.providerId, [entry.machine]).find((candidate) => candidate.key === entry.key) || null;
   }
 
-  refreshEntry(entry, cx, force = false) {
+  refreshEntry(entry, cx, force = false, probe = false) {
     entry = this.currentAccountEntry(entry);
     if (!entry) return;
     const provider = getProvider(entry.providerId);
     if (!provider || !provider.implemented || this.loading[entry.key]) return;
     const bo = this.readBackoffs()[entry.key];
-    if (bo && bo.untilMs > Date.now()) return;
+    const backedOff = Boolean(bo && bo.untilMs > Date.now());
+    if (backedOff && !(probe && manualRetryAllowed(bo, Date.now()))) return;
     const lease = this.claimInflight(entry.key);
     if (!lease) return; // Another copy is already fetching this profile.
+    // Spend the one early try now, so other copies don't make a second one.
+    if (backedOff) this.writeBackoff(entry.key, { ...bo, probed: true });
 
     this.loading[entry.key] = true;
     this.lastPollAt[entry.key] = Date.now();
@@ -2979,18 +3010,12 @@ export default class AIUsageMonitor extends View {
           /\b429\b|rate.?limit|too many requests|at capacity/i.test(msg);
 
         if (isRateLimited) {
-          const prevBo = this.readBackoffs()[entry.key];
-          const attempts = (prevBo?.attempts || 0) + 1;
-          const stepMin = BACKOFF_STEPS_MIN[Math.min(attempts - 1, BACKOFF_STEPS_MIN.length - 1)];
-          const waitSec =
-            Number.isFinite(err?.retryAfterSec) && err.retryAfterSec > 0
-              ? Math.max(60, Math.ceil(err.retryAfterSec))
-              : stepMin * 60;
-          this.writeBackoff(entry.key, {
-            untilMs: Date.now() + waitSec * 1000,
-            attempts,
-            retryAfterSec: waitSec,
-          });
+          this.writeBackoff(entry.key, nextBackoff(this.readBackoffs()[entry.key], {
+            retryAfterSec: err?.retryAfterSec,
+            probe: backedOff,
+            now: Date.now(),
+            steps: BACKOFF_STEPS_MIN,
+          }));
           // Keep cached snapshot visible during backoff; don't flash a red error banner.
           this.writeError(entry.key, null);
         } else {
@@ -3541,6 +3566,30 @@ export default class AIUsageMonitor extends View {
       }
       this.layoutSetupBusy = false;
       cx.notify();
+    });
+  }
+
+  // keys.json can't bind per platform, so the shipped file binds both
+  // Cmd+Shift+U and Ctrl+Shift+U. Drop this mod's copy of the one that isn't
+  // this platform's (on macOS, Ctrl+Shift+U would only take a key from
+  // terminal programs). Cheap check first: most starts find nothing to do.
+  pruneForeignShortcut(cx) {
+    const platform = window()?.platform;
+    if (!platform) return;
+    const drop = foreignShortcut(platform);
+    let bound = false;
+    try {
+      bound = (keys() || []).some((k) => String(k?.keys || "").toLowerCase() === drop);
+    } catch {
+      bound = false;
+    }
+    if (!bound) return;
+    cx.spawn(async () => {
+      try {
+        await pruneShortcutsFile({ exec, appHomeDir: appHome(), platform });
+      } catch {
+        // Leave keys.json as it is.
+      }
     });
   }
 

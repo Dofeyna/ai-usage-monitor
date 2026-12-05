@@ -107,3 +107,44 @@ test("two concurrent profile saves both land", async () => {
   const ids = JSON.parse(store.files.get(ACCOUNTS)).accounts.map((p) => p.id).sort();
   assert.deepEqual(ids, ["a", "x", "y"]);
 });
+
+test("manual refresh during a step backoff: one early try across copies, and a 429 keeps the wait", async () => {
+  store.shared.clear();
+  const { getProvider } = await import("../../mods/ai-usage-monitor/providers/index.js");
+  const provider = getProvider("claude");
+  const realFetch = provider.fetch;
+  let calls = 0;
+  provider.fetch = async () => {
+    calls += 1;
+    const err = new Error("HTTP 429");
+    err.rateLimited = true;
+    throw err;
+  };
+  try {
+    const entry = { providerId: "claude", machine: null, key: accountCacheKey(null, "claude", "default") };
+    const a = makeCopy(CopyA), b = makeCopy(CopyB);
+    for (const v of [a, b]) {
+      v.entriesForProvider = () => [entry];
+      v.currentAccountEntry = (e) => e;
+      v.reportHeldBackoffs = (held) => { v.held = held; };
+    }
+    const since = Date.now() - 2 * 60_000;
+    const until = since + 5 * 60_000;
+    a.writeBackoff(entry.key, { untilMs: until, sinceMs: since, attempts: 1, retryAfterSec: 300 });
+    const cx = makeCx();
+    a.refreshProvider("claude", cx, true);
+    b.refreshProvider("claude", cx, true);
+    await cx.settle();
+    assert.equal(calls, 1, "only one copy tries early");
+    const bo = a.readBackoffs()[entry.key];
+    assert.equal(bo.untilMs, until, "the failed try does not extend the backoff");
+    assert.equal(bo.probed, true);
+    assert.equal(b.held?.length, 1, "the copy that held off says so");
+    a.refreshProvider("claude", cx, true);
+    await cx.settle();
+    assert.equal(calls, 1, "the early try is spent");
+    assert.equal(a.held?.length, 1);
+  } finally {
+    provider.fetch = realFetch;
+  }
+});
