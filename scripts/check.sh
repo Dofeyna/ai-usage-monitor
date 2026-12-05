@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the mod the way Herdr loads it, in every place it can be shown, and
-# runs the unit tests (tests/unit). Needs the Herdr desktop app (`herdr-app`) on PATH.
+# runs the unit tests (tests/unit, and tests/node when Node is installed). Needs the Herdr desktop app (`herdr-app`) on PATH.
 #
 #   ./scripts/check.sh            all modes + unit tests
 #   ./scripts/check.sh --canary   also prove a failing test is reported
@@ -92,6 +92,18 @@ if [[ "$(tail -1 <<<"$unit")" == "ALL PASSED" ]]; then
   echo "ok    unit tests ($(grep -c '^ok' <<<"$unit") assertions)"
 else
   echo "FAIL  unit tests"; grep -v '^ok' <<<"$unit" | sed 's/^/      /'; fail=1
+fi
+
+# Multi-copy logic in main.js (leases, external edits, profile saves) under Node
+# with stubbed Herdr modules. Skipped when Node isn't installed.
+if command -v node >/dev/null; then
+  if out="$(cd "$ROOT" && node --no-deprecation --import ./tests/node/register.mjs --test tests/node/*.test.mjs 2>&1)"; then
+    echo "ok    node tests ($(grep -cE '^(ok|✔) ' <<<"$out") passed, node $(node --version))"
+  else
+    echo "FAIL  node tests"; echo "$out" | sed 's/^/      /'; fail=1
+  fi
+else
+  echo "skip  node tests (node not found)"
 fi
 
 if [[ "${1:-}" == "--canary" ]]; then

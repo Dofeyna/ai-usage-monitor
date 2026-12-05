@@ -330,18 +330,41 @@ bar_block = {
     },
 }
 
+# A column like Herdr's own `panel`: layout corners only apply to containers.
 panel_block = {
     "id": "ai-usage-panel",
-    "type": "block",
+    "type": "column",
     "hidden": True,
     "size": {"px": 390},
     "min": 300,
     "max": 640,
-    "content": {
-        "mod": "ai-usage-monitor",
-        "props": {"mode": "panel"},
-    },
+    "children": [{
+        "id": "ai-usage-panel-body",
+        "type": "block",
+        "content": {
+            "mod": "ai-usage-monitor",
+            "props": {"mode": "panel"},
+        },
+    }],
 }
+
+PANEL_LOOK_FIELDS = ("background", "corners", "padding", "radius", "border", "shadow")
+
+def sync_panel_option_looks(doc):
+    """Where an option restyles Herdr's `panel` (Pane gaps), give ours the same look."""
+    options = doc.get("options")
+    if not isinstance(options, dict) or not find_slot(doc, "panel") or not find_slot(doc, "ai-usage-panel"):
+        return
+    for option in options.values():
+        sets = option.get("set") if isinstance(option, dict) else None
+        if not isinstance(sets, dict):
+            continue
+        for patch in sets.values():
+            if not isinstance(patch, dict) or "ai-usage-panel" in patch or not isinstance(patch.get("panel"), dict):
+                continue
+            look = {k: v for k, v in patch["panel"].items() if k in PANEL_LOOK_FIELDS}
+            if look:
+                patch["ai-usage-panel"] = look
 
 def find_slot(node, node_id):
     """(list, index) holding the node with this id anywhere in the tree, or None."""
@@ -459,7 +482,8 @@ def raise_bar_row(node):
 
 did_status = refresh_existing("ai-usage-bar", bar_block, ("size",)) or patch_status(doc, "status") or patch_status(doc, "work-bottom")
 raise_bar_row(doc)
-did_panel = refresh_existing("ai-usage-panel", panel_block, ("hidden", "size")) or patch_work_body(doc)
+did_panel = refresh_existing("ai-usage-panel", panel_block, ("hidden", "size", "min", "max")) or patch_work_body(doc)
+sync_panel_option_looks(doc)
 
 if (did_status or did_panel) and doc == json.loads(original):
     if did_status and did_panel:

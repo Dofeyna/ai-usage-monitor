@@ -12,6 +12,8 @@ import { runPython } from "./providers/runtime.js";
 export const USAGE_LAYOUT = "main-usage";
 export const BAR_BLOCK_ID = "ai-usage-bar";
 export const PANEL_BLOCK_ID = "ai-usage-panel";
+/** The mod block inside the panel column (the column is what toggles and gets rounded corners). */
+export const PANEL_BODY_ID = "ai-usage-panel-body";
 const MOD_NAME = "ai-usage-monitor";
 
 /** Layout we came from before setup, so Undo can switch back. */
@@ -26,16 +28,63 @@ function barBlock() {
   };
 }
 
+function panelBody() {
+  return { id: PANEL_BODY_ID, type: "block", content: { mod: MOD_NAME, props: { mode: "panel" } } };
+}
+
+// A column, like Herdr's own `panel`: layout `corners` only apply to rows,
+// columns and stacks, so a plain block could never get the rounded frame the
+// pane-gaps option gives Herdr's panel.
 function panelBlock(hidden) {
   return {
     id: PANEL_BLOCK_ID,
-    type: "block",
+    type: "column",
     hidden,
     size: { px: 390 },
     min: 300,
     max: 640,
-    content: { mod: MOD_NAME, props: { mode: "panel" } },
+    children: [panelBody()],
   };
+}
+
+/** Turns an older block-style panel into the column form, keeping its state. */
+function migratePanelNode(tree) {
+  const node = findLayoutNode(tree, PANEL_BLOCK_ID);
+  if (!node || node.type !== "block" || node.content?.mod !== MOD_NAME) return false;
+  const body = { ...panelBody(), content: node.content };
+  delete node.content;
+  node.type = "column";
+  node.children = [body];
+  return true;
+}
+
+// Look fields an option may copy from Herdr's `panel` onto ours (never
+// visibility or size: toggle/show/hide would then be rejected).
+const PANEL_LOOK_FIELDS = ["background", "corners", "padding", "radius", "border", "shadow"];
+
+/**
+ * Wherever a layout option restyles Herdr's `panel` (e.g. Pane gaps giving it
+ * rounded corners), give our panel the same look in the same option value.
+ */
+function syncPanelOptionLooks(doc) {
+  const options = doc && typeof doc.options === "object" && !Array.isArray(doc.options) ? doc.options : null;
+  if (!options || !findLayoutNode(doc, "panel")) return false;
+  let changed = false;
+  for (const option of Object.values(options)) {
+    const sets = option && typeof option.set === "object" && !Array.isArray(option.set) ? option.set : null;
+    if (!sets) continue;
+    for (const patch of Object.values(sets)) {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) continue;
+      const theirs = patch.panel;
+      if (!theirs || typeof theirs !== "object" || Object.hasOwn(patch, PANEL_BLOCK_ID)) continue;
+      const look = {};
+      for (const field of PANEL_LOOK_FIELDS) if (Object.hasOwn(theirs, field)) look[field] = theirs[field];
+      if (!Object.keys(look).length) continue;
+      patch[PANEL_BLOCK_ID] = look;
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 /** Depth-first search for a node by id in a layout tree. */
@@ -180,8 +229,13 @@ export function patchUsageLayout(doc, { panelHidden = false } = {}) {
   // Rerun repair: the row that already holds the bar gets at least the minimum
   // height; a larger custom size is kept.
   const resizedBar = present.bar ? enforceBarRowMin(doc) : false;
+  const migratedPanel = present.panel ? migratePanelNode(doc) : false;
   const addedPanel = present.panel ? false : patchWorkBody(doc, panelHidden);
-  return { doc, addedBar, addedPanel, resizedBar, changed: addedBar || addedPanel || resizedBar };
+  const styledPanel = findLayoutNode(doc, PANEL_BLOCK_ID) ? syncPanelOptionLooks(doc) : false;
+  return {
+    doc, addedBar, addedPanel, resizedBar, migratedPanel, styledPanel,
+    changed: addedBar || addedPanel || resizedBar || migratedPanel || styledPanel,
+  };
 }
 
 /** A layout name is a single file-name component: no separators, dots-only names or control characters. */
@@ -364,7 +418,7 @@ def owns(node):
     if not isinstance(node, dict):
         return False
     content = node.get("content")
-    if node.get("id") in ("ai-usage-bar", "ai-usage-panel") and isinstance(content, dict):
+    if node.get("id") in ("ai-usage-bar", "ai-usage-panel", "ai-usage-panel-body") and isinstance(content, dict):
         if content.get("mod") == "ai-usage-monitor":
             return True
     children = node.get("children")

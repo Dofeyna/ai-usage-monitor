@@ -261,7 +261,7 @@ def owns(node):
     if not isinstance(node, dict):
         return False
     content = node.get("content")
-    if node.get("id") in ("ai-usage-bar", "ai-usage-panel") and isinstance(content, dict):
+    if node.get("id") in ("ai-usage-bar", "ai-usage-panel", "ai-usage-panel-body") and isinstance(content, dict):
         if content.get("mod") == "ai-usage-monitor":
             return True
     children = node.get("children")

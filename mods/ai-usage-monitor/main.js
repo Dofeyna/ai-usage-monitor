@@ -148,6 +148,8 @@ const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
 // { [key]: { owner, gen, untilMs } }; and the generation of the newest committed result.
 const SHARED_INFLIGHT_PREFIX = "ai-usage-monitor.inflight.v2:";
 const INFLIGHT_LEASE_MS = 120000;
+// Settle time before a claimed lease is trusted (plus up to the same again, randomized).
+const INFLIGHT_SETTLE_MS = 60;
 // The one copy that watches this computer's agent log folders: { owner, untilMs }.
 const SHARED_LOG_WATCH_KEY = "ai-usage-monitor.log-watch.v1";
 const LOG_WATCH_LEASE_MS = 60000;
@@ -860,6 +862,7 @@ export default class AIUsageMonitor extends View {
     this.loadingTokens.local = true;
     this.lastTokensPollAt.local = Date.now();
     try {
+      if (!(await this.confirmInflight("tokens::local", lease, cx))) return;
       const revision = shared(SHARED_LOG_REVISION);
       const data = await fetchLocalTokens({ exec, machine: null, prices: this.livePrices() });
       if (!this.ownsInflight("tokens::local", lease) || revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(null)) return;
@@ -1833,6 +1836,17 @@ export default class AIUsageMonitor extends View {
     return token;
   }
 
+  /**
+   * shared() is last-writer-wins, so two copies claiming in the same instant
+   * can both read back their own token. Wait a short, randomized moment for
+   * the other copy's write to land, then go on only if this copy's token is
+   * still the stored one. Called before any helper process is started.
+   */
+  async confirmInflight(key, token, cx) {
+    await cx.sleep(INFLIGHT_SETTLE_MS + Math.floor(Math.random() * INFLIGHT_SETTLE_MS));
+    return this.ownsInflight(key, token);
+  }
+
   ownsInflight(key, token) {
     const lease = shared(SHARED_INFLIGHT_PREFIX + key);
     return !this.closed && lease?.token === token && lease.untilMs > Date.now();
@@ -2198,6 +2212,7 @@ export default class AIUsageMonitor extends View {
     if (!spendLease) return; // Another copy is reading per-tab spend right now.
     this.loadingAgentSpend = true;
     try {
+      if (!(await this.confirmInflight("agent-spend", spendLease, cx))) return;
       const accounts = this.readCustomAccounts();
       for (const [mKey, list] of byMachine) {
         const machine = mKey || null;
@@ -2294,6 +2309,7 @@ export default class AIUsageMonitor extends View {
       revision === shared(SHARED_CACHE_REVISION) && screenRevision === shared(SHARED_SCREEN_REVISION);
     this.scanningAgents = true;
     try {
+      if (!(await this.confirmInflight("agent-scan", scanLease, cx))) return;
       const list = this.listAgents();
       const byAddr = new Map(list.map((a) => [a.address, a]));
       const state = readSharedObject(SHARED_LIMITS_KEY, {});
@@ -2934,6 +2950,7 @@ export default class AIUsageMonitor extends View {
     const saved = this.accountsSaveSeen;
     cx.spawn(async (cx) => {
       try {
+        if (!(await this.confirmInflight(entry.key, lease, cx))) return;
         const configError = profileCredentialError(entry);
         if (configError) throw new Error(configError);
         const prevSnap = this.readSnapshots()[entry.key] || null;
@@ -3018,6 +3035,7 @@ export default class AIUsageMonitor extends View {
     const revision = shared(SHARED_CACHE_REVISION);
     cx.spawn(async (cx) => {
       try {
+        if (!(await this.confirmInflight(`health::${mKey}`, lease, cx))) return;
         const health = await fetchMachineHealth({
           exec,
           machine,
@@ -3049,6 +3067,7 @@ export default class AIUsageMonitor extends View {
     this.lastTokensPollAt[mKey] = now;
     cx.spawn(async (cx) => {
       try {
+        if (!(await this.confirmInflight(`tokens::${mKey}`, lease, cx))) return;
         const revision = shared(SHARED_LOG_REVISION);
         const data = await fetchLocalTokens({ exec, machine, prices: this.livePrices() });
         if (!this.ownsInflight(`tokens::${mKey}`, lease) || revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(machine)) return;
@@ -3078,6 +3097,7 @@ export default class AIUsageMonitor extends View {
     this.lastLocalLlmPollAt[mKey] = now;
     cx.spawn(async (cx) => {
       try {
+        if (!(await this.confirmInflight(`llm::${mKey}`, lease, cx))) return;
         const revision = shared(SHARED_LOG_REVISION);
         const data = await fetchLocalLlmUsage({ exec, machine });
         if (!this.ownsInflight(`llm::${mKey}`, lease) || revision !== shared(SHARED_LOG_REVISION) || !this.logsAllowed(machine)) return;
@@ -3176,6 +3196,7 @@ export default class AIUsageMonitor extends View {
     const revision = shared(SHARED_CACHE_REVISION);
     cx.spawn(async (cx) => {
       try {
+        if (!(await this.confirmInflight("incidents", lease, cx))) return;
         const next = await fetchProviderIncidents({ exec, providerIds });
         if (this.ownsInflight("incidents", lease) && revision === shared(SHARED_CACHE_REVISION) && next && Object.keys(next).length > 0) {
           const prev = readSharedObject(SHARED_INCIDENTS_KEY, {});
