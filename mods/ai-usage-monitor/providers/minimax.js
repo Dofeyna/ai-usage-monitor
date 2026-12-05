@@ -1,5 +1,5 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Queries MiniMax Coding Plan's official read-only /v1/api/openplatform/coding_plan/remains
 // endpoint using MINIMAX_API_KEY (or ~/.minimax/api_key).
@@ -136,8 +136,7 @@ export const minimaxProvider = {
 
     const res = await runPython(exec, machine, MINIMAX_FETCH_SCRIPT, [], 15000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `MiniMax helper exited with code ${res.code}`);
+      throw helperExitError(res, "MiniMax");
     }
     const payload = parseJsonPayload(res.stdout, "minimax quota");
     if (!payload.ok) {

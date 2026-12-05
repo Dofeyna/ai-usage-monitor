@@ -1,4 +1,4 @@
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, helperExitError } from "./runtime.js";
 import { SCAN_PY } from "./localTokens.js";
 
 // Reference cloud API pricing (USD per 1M tokens) used to calculate how much
@@ -409,7 +409,7 @@ print(json.dumps({"ok": True, "models": models_list, "partial": scan_partial[0]}
 export async function fetchLocalLlmUsage({ exec, machine }) {
   const res = await runPython(exec, machine, LOCAL_LLM_SCRIPT, [], 15000);
   if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || "").trim() || `local LLM helper exited ${res.code}`);
+    throw helperExitError(res, "Local LLM");
   }
   const payload = parseJsonPayload(res.stdout, "local llm usage");
   return {

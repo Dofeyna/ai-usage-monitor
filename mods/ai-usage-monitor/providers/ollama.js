@@ -1,5 +1,5 @@
 import { clampFraction, formatPercent } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, helperExitError } from "./runtime.js";
 
 // Queries local Ollama daemon (/api/ps and /api/tags) on the target machine
 // to report loaded local models, VRAM footprint, and remaining memory headroom.
@@ -158,8 +158,7 @@ export const ollamaProvider = {
 
     const res = await runPython(exec, machine, OLLAMA_FETCH_SCRIPT, [], 8000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Ollama helper exited with code ${res.code}`);
+      throw helperExitError(res, "Ollama");
     }
     const payload = parseJsonPayload(res.stdout, "ollama status");
     if (!payload.ok) {

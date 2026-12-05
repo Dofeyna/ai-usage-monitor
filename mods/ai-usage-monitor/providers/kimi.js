@@ -1,5 +1,5 @@
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Queries Moonshot / Kimi's official /v1/users/me/balance endpoint using
 // MOONSHOT_API_KEY (or ~/.moonshot/api_key). Supports global (.ai) and CN (.cn).
@@ -131,8 +131,7 @@ export const kimiProvider = {
 
     const res = await runPython(exec, machine, KIMI_FETCH_SCRIPT, [], 15000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Kimi helper exited with code ${res.code}`);
+      throw helperExitError(res, "Kimi");
     }
     const payload = parseJsonPayload(res.stdout, "kimi balance");
     if (!payload.ok) {

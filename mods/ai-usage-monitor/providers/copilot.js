@@ -1,6 +1,6 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
-import { helperExitError } from "./claude.js";
+import { helperExitError } from "./runtime.js";
 
 // Queries GitHub Copilot's internal user quota endpoint using an existing Copilot
 // OAuth token (~/.config/github-copilot/apps.json, hosts.json, or `gh auth token`).

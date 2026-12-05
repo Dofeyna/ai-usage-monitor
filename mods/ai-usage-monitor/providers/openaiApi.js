@@ -1,5 +1,5 @@
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Queries OpenAI's official read-only /v1/organization/costs endpoint (month-to-date USD spend)
 // using OPENAI_ADMIN_KEY (or ~/.openai/admin_key). Optional OPENAI_MONTHLY_BUDGET sets a progress bar cap.
@@ -125,8 +125,7 @@ export const openaiApiProvider = {
 
     const res = await runPython(exec, machine, OPENAI_API_FETCH_SCRIPT, [], 15000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `OpenAI API helper exited with code ${res.code}`);
+      throw helperExitError(res, "OpenAI API");
     }
     const payload = parseJsonPayload(res.stdout, "openai costs");
     if (!payload.ok) {

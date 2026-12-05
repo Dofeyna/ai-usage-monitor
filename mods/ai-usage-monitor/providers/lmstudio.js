@@ -1,5 +1,5 @@
 import { clampFraction, formatPercent } from "../format.js";
-import { parseJsonPayload, runPython } from "./runtime.js";
+import { parseJsonPayload, runPython, helperExitError } from "./runtime.js";
 
 // Queries local LM Studio server (default http://127.0.0.1:1234/api/v0/models)
 // to report loaded local models, quantization, and context lengths.
@@ -112,8 +112,7 @@ export const lmstudioProvider = {
 
     const res = await runPython(exec, machine, LMSTUDIO_FETCH_SCRIPT, [], 8000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `LM Studio helper exited with code ${res.code}`);
+      throw helperExitError(res, "LM Studio");
     }
     const payload = parseJsonPayload(res.stdout, "lmstudio status");
     if (!payload.ok) {

@@ -1,5 +1,5 @@
 import { clampFraction } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Queries Vercel AI Gateway's official read-only GET /v1/credits endpoint using
 // AI_GATEWAY_API_KEY (or ~/.vercel-ai/api_key).
@@ -108,8 +108,7 @@ export const vercelGatewayProvider = {
 
     const res = await runPython(exec, machine, VERCEL_GW_FETCH_SCRIPT, [], 15000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Vercel AI helper exited with code ${res.code}`);
+      throw helperExitError(res, "Vercel AI Gateway");
     }
     const payload = parseJsonPayload(res.stdout, "vercel gateway credits");
     if (!payload.ok) {

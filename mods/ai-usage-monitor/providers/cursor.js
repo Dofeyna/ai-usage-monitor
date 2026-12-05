@@ -1,6 +1,6 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
 import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
-import { helperExitError } from "./claude.js";
+import { helperExitError } from "./runtime.js";
 
 // Reads Cursor's local access token (read-only from state.vscdb) and queries
 // Cursor's /api/usage endpoint for monthly fast/premium request quotas.

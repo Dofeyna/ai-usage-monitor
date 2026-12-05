@@ -213,3 +213,14 @@ export async function runPython(exec, machine, script, args = [], timeout = 2500
 
   return execPython(exec, pyArgs, opts);
 }
+
+/** A helper exit as fixed text: never its stderr or stdout. */
+export function helperExitError(res, name) {
+  const line = String(res?.stderr || "")
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => /^Credential reference unavailable: [A-Za-z_][A-Za-z0-9_]*$/.test(l));
+  if (res?.code === 78 && line) return new Error(line);
+  if (res?.code === 127) return new Error(`${name} helper: python3 not found`);
+  return new Error(`${name} helper exited with code ${res?.code}`);
+}

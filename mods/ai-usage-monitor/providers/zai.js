@@ -1,5 +1,5 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Queries Z.ai / Zhipu GLM Coding Plan's official read-only quota endpoint
 // using ZAI_API_KEY / ZHIPU_API_KEY (or ~/.zai/api_key).
@@ -144,8 +144,7 @@ export const zaiProvider = {
 
     const res = await runPython(exec, machine, ZAI_FETCH_SCRIPT, [], 15000, env);
     if (res.code !== 0) {
-      const msg = (res.stderr || res.stdout || "").trim();
-      throw new Error(msg || `Z.ai helper exited with code ${res.code}`);
+      throw helperExitError(res, "Z.ai");
     }
     const payload = parseJsonPayload(res.stdout, "z.ai quota");
     if (!payload.ok) {

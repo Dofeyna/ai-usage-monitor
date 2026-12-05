@@ -1,5 +1,5 @@
 import { clampFraction, formatPercent, parseResetTime } from "../format.js";
-import { parseJsonPayload, runPython, SAFE_HTTP_PY } from "./runtime.js";
+import { parseJsonPayload, runPython, SAFE_HTTP_PY, helperExitError } from "./runtime.js";
 
 // Runs locally or on a remote Herdr machine so OAuth tokens never leave the host.
 // Reads the freshest accessToken from macOS Keychain or ~/.claude/.credentials.json
@@ -362,15 +362,7 @@ function normalizeClaude(payload, machine) {
 // Helper stdout and stderr are never shown verbatim: they can carry upstream
 // response text. Only a credential-reference failure (a variable name) and the
 // exit code are surfaced.
-export function helperExitError(res, name) {
-  const line = String(res?.stderr || "")
-    .split("\n")
-    .map((l) => l.trim())
-    .find((l) => /^Credential reference unavailable: [A-Za-z_][A-Za-z0-9_]*$/.test(l));
-  if (res?.code === 78 && line) return new Error(line);
-  if (res?.code === 127) return new Error(`${name} helper: python3 not found`);
-  return new Error(`${name} helper exited with code ${res?.code}`);
-}
+export { helperExitError };
 
 // Builds the user-facing error from the helper's typed fields only.
 export function claudeErrorText(payload) {
