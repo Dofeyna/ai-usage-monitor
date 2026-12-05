@@ -80,6 +80,34 @@ const SUITES = {
       assert(!p4.ok && /status/.test(p4.error), "layout without anchors refused");
       assert(!L.planUsageLayout(null, null, "nope").ok, "missing source refused");
       assert(!L.planUsageLayout(null, "{oops", "main").ok, "invalid JSON refused");
+      const sheetMain = JSON.stringify({
+        id: "root",
+        type: "row",
+        children: [
+          {
+            id: "work",
+            type: "column",
+            children: [
+              {
+                id: "work-body",
+                type: "row",
+                children: [{ id: "sheet", type: "row", children: [{ id: "main", type: "block" }] }],
+              },
+              { id: "work-bottom", type: "row", size: { px: 8 }, children: [] },
+            ],
+          },
+        ],
+      });
+      const pSheet = L.planUsageLayout(null, sheetMain, "main");
+      const dSheet = JSON.parse(pSheet.text);
+      assert(
+        pSheet.ok &&
+          pSheet.created &&
+          L.usageBlocksIn(dSheet).bar &&
+          L.usageBlocksIn(dSheet).panel &&
+          L.findLayoutNode(dSheet, "sheet").children.some((c) => c.id === L.PANEL_BLOCK_ID),
+        "new Herdr sheet layout docks panel inside sheet and bar at bottom",
+      );
         },
 
   forecast(assert) {

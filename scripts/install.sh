@@ -166,6 +166,25 @@ def patch_status(node):
                     ],
                 }
                 return True
+            if isinstance(child, dict) and child.get("id") == "work-bottom":
+                children[i] = {
+                    "id": "status",
+                    "type": "row",
+                    "size": {"px": 28},
+                    "resizable": False,
+                    "divider": {"width": 0, "color": "border"},
+                    "background": "chrome",
+                    "children": [
+                        {
+                            "id": "status-spacer",
+                            "type": "row",
+                            "size": {"weight": 1},
+                            "children": [],
+                        },
+                        bar_block,
+                    ],
+                }
+                return True
             if patch_status(child):
                 return True
     return False
@@ -175,7 +194,12 @@ def patch_work_body(node):
         return False
     if node.get("id") == "work-body" and isinstance(node.get("children"), list):
         children = node["children"]
-        for i, child in enumerate(children):
+        target = children
+        for c in children:
+            if isinstance(c, dict) and c.get("id") == "sheet" and isinstance(c.get("children"), list):
+                target = c["children"]
+                break
+        for i, child in enumerate(target):
             if isinstance(child, dict) and child.get("id") == "ai-usage-panel":
                 # Preserve current hidden/size state if user adjusted it.
                 merged = dict(panel_block)
@@ -183,9 +207,9 @@ def patch_work_body(node):
                     merged["hidden"] = child["hidden"]
                 if "size" in child:
                     merged["size"] = child["size"]
-                children[i] = merged
+                target[i] = merged
                 return True
-        children.append(panel_block)
+        target.append(panel_block)
         return True
     for child in node.get("children") or []:
         if patch_work_body(child):

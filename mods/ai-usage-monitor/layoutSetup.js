@@ -56,9 +56,11 @@ export function usageBlocksIn(tree) {
   };
 }
 
-/** True when a layout has the `status` + `work-body` anchors we attach to (Herdr's `main` and its clones). */
+/** True when a layout has anchors we can attach the bar and side panel to (classic `status` or new `sheet`/`work-bottom`). */
 export function layoutHasAnchors(tree) {
-  return !!findLayoutNode(tree, "status") && !!findLayoutNode(tree, "work-body");
+  const hasBody = !!findLayoutNode(tree, "work-body");
+  const hasBarAnchor = !!findLayoutNode(tree, "status") || !!findLayoutNode(tree, "work-bottom");
+  return hasBody && hasBarAnchor;
 }
 
 function patchStatus(node) {
@@ -93,6 +95,26 @@ function patchStatus(node) {
       };
       return true;
     }
+    if (child && typeof child === "object" && child.id === "work-bottom") {
+      children[i] = {
+        id: "status",
+        type: "row",
+        size: { px: 28 },
+        resizable: false,
+        divider: { width: 0, color: "border" },
+        background: "chrome",
+        children: [
+          {
+            id: "status-spacer",
+            type: "row",
+            size: { weight: 1 },
+            children: [],
+          },
+          barBlock(),
+        ],
+      };
+      return true;
+    }
     if (patchStatus(child)) return true;
   }
   return false;
@@ -100,7 +122,19 @@ function patchStatus(node) {
 
 function patchWorkBody(node, panelHidden) {
   if (!node || typeof node !== "object") return false;
+  // New Herdr sheet layout: dock inside `sheet` so the panel shares the sheet's divider and corners.
+  if (node.id === "sheet" && Array.isArray(node.children)) {
+    if (node.children.some((c) => c && c.id === PANEL_BLOCK_ID)) return false;
+    node.children.push(panelBlock(panelHidden));
+    return true;
+  }
   if (node.id === "work-body" && Array.isArray(node.children)) {
+    const sheet = node.children.find((c) => c && c.id === "sheet" && Array.isArray(c.children));
+    if (sheet) {
+      if (sheet.children.some((c) => c && c.id === PANEL_BLOCK_ID)) return false;
+      sheet.children.push(panelBlock(panelHidden));
+      return true;
+    }
     if (node.children.some((c) => c && c.id === PANEL_BLOCK_ID)) return false;
     node.children.push(panelBlock(panelHidden));
     return true;

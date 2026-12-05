@@ -3227,6 +3227,18 @@ export default class AIUsageMonitor extends View {
   }
 
   onKeyDown(e, cx) {
+    if (e.key === "u" && e.modifiers?.shift && (e.modifiers?.cmd || e.modifiers?.ctrl)) {
+      if (props()?.overlay) {
+        cx.stop_propagation();
+        closeOverlay(props().overlay);
+        return;
+      }
+      if (this.isPanelMode()) {
+        cx.stop_propagation();
+        run("layout.hide", { id: PANEL_BLOCK_ID });
+        return;
+      }
+    }
     if (e.key === "escape") {
       if (this.showProviderPicker) {
         this.showProviderPicker = false;
