@@ -104,6 +104,9 @@ function parseArgs(argv) {
     }
   }
   if (!opts.configDir.trim()) throw new UsageError("--config-dir needs a value");
+  // "--config-dir=~/x" reaches us unexpanded (the shell only expands a leading ~ word).
+  if (opts.configDir === "~") opts.configDir = os.homedir();
+  else if (opts.configDir.startsWith("~/")) opts.configDir = path.join(os.homedir(), opts.configDir.slice(2));
   return opts;
 }
 
@@ -336,6 +339,12 @@ async function main() {
   }
   return status;
 }
+
+// Piped into `head` and the like: a closed stdout ends the run quietly.
+process.stdout.on("error", (err) => {
+  if (err?.code === "EPIPE") process.exit(process.exitCode ?? 0);
+  throw err;
+});
 
 main().then(
   (code) => {

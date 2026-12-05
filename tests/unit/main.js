@@ -11,7 +11,7 @@ import { LOCAL_TOKENS_SCRIPT, SCAN_PY } from "./providers/localTokens.js";
 import { LOCAL_LLM_SCRIPT } from "./providers/localLlmSavings.js";
 import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
 import { autoMatchCloudBenchmark } from "./providers/localLlmSavings.js";
-import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv, applyAccountsMutation } from "./providers/accounts.js";
+import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv, applyAccountsMutation, hasUrlUserinfo } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, buildWeeklyWrapped, csvCell, makeNamer } from "./providers/exportReport.js";
 import { describeWebhookTarget } from "./providers/webhook.js";
 import { helperExitError, claudeErrorText } from "./providers/claude.js";
@@ -62,6 +62,12 @@ const SUITES = {
     const dupAll = parseAccountsConfig(dupText, { includeDisabled: true });
     assert(dupAll.map((p) => p.id).join() === "work,work-2" && parseAccountsConfig(dupText).map((p) => p.id).join() === "work-2", "duplicate profiles get distinct, stable ids");
     const afterDelete = JSON.parse(applyAccountsMutation(dupText, (l) => l.filter((p) => p.id !== dupAll[0].id)).text).accounts;
+    const hostEnv = cleanProfileEnv({ OLLAMA_HOST: "http://user:pw@10.0.0.5:11434", LMSTUDIO_HOST: "http://10.0.0.6:1234" });
+    assert(hasUrlUserinfo("http://u:p@h") && !hasUrlUserinfo("http://h:1") && !hostEnv.env.OLLAMA_HOST && hostEnv.env.LMSTUDIO_HOST && hostEnv.refused.includes("OLLAMA_HOST"), "host settings with a password are refused");
+    const hostDir = parseAccountsConfig(JSON.stringify({ accounts: [{ provider: "ollama", configDir: "http://u:pw@box:11434" }] }))[0];
+    assert(hostDir.configDir === "http://box:11434", "a host URL profile folder drops user:password");
+    setShowEmails(false);
+    assert(redactText("ssh devbox.tail1.ts.net and printer.local in /root/x") === "ssh <host> and <host> in ~/x", "private host names and /root masked");
     assert(afterDelete.length === 1 && afterDelete[0].configDir === "/b" && afterDelete[0].note === "n2", "deleting one duplicate leaves the other and its fields");
   },
   anonymous(assert) {

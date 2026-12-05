@@ -94,6 +94,11 @@ export function envRef(value) {
   return kinds.length === 1 ? { kind: kinds[0], target: value[kinds[0]].trim() } : null;
 }
 
+/** True for `scheme://user[:password]@host…`. */
+export function hasUrlUserinfo(value) {
+  return /^[a-z][\w+.-]*:\/\/[^/?#\s]*@/i.test(String(value || ""));
+}
+
 /** Returns supported settings and credential references, along with refused names. */
 export function cleanProfileEnv(raw, { allowCredentials = true } = {}) {
   const env = {};
@@ -104,7 +109,12 @@ export function cleanProfileEnv(raw, { allowCredentials = true } = {}) {
     const ref = allowCredentials && PROFILE_CREDENTIALS.has(k) ? envRef(v) : null;
     if (ref) {
       env[k] = { [ref.kind]: ref.target };
-    } else if (PROFILE_SETTINGS.has(k) && (typeof v === "string" || typeof v === "number") && !String(v).startsWith(ENV_REF_PREFIX)) {
+    } else if (
+      PROFILE_SETTINGS.has(k) &&
+      (typeof v === "string" || typeof v === "number") &&
+      !String(v).startsWith(ENV_REF_PREFIX) &&
+      !hasUrlUserinfo(String(v)) // a password in a URL would be stored in clear and shared state
+    ) {
       env[k] = String(v);
     } else {
       refused.push(k);
@@ -143,7 +153,9 @@ function parseAccountEntries(rawText, { includeDisabled = false } = {}) {
     const provider = String(item.provider || "").toLowerCase().trim();
     if (!VALID_PROVIDERS.has(provider)) continue;
 
-    const configDir = item.configDir ? String(item.configDir).trim() : null;
+    const rawDir = item.configDir ? String(item.configDir).trim() : null;
+    // A host URL (Ollama / LM Studio) never keeps a user:password part.
+    const configDir = rawDir && hasUrlUserinfo(rawDir) ? rawDir.replace(/^([a-z][\w+.-]*:\/\/)[^/?#\s]*@/i, "$1") : rawDir;
     const { env, refused: envRefused } = cleanProfileEnv(item.env, { allowCredentials: item.machine !== "*" });
     const label = item.label ? String(item.label).trim() : basename(configDir) || null;
     const baseId = item.id

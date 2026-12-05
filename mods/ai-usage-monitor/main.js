@@ -137,6 +137,8 @@ const INFLIGHT_LEASE_MS = 120000;
 // The one copy that watches this computer's agent log folders: { owner, untilMs }.
 const SHARED_LOG_WATCH_KEY = "ai-usage-monitor.log-watch.v1";
 const LOG_WATCH_LEASE_MS = 60000;
+// An accounts file that stays empty this long was emptied on purpose.
+const ACCOUNTS_EMPTY_GRACE_MS = 90000;
 const sameProfile = (a, b) =>
   Boolean(a && b) && a.provider === b.provider && a.machine === b.machine && a.id === b.id;
 const COPY_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
@@ -1446,11 +1448,21 @@ export default class AIUsageMonitor extends View {
       } catch {
         dir = null;
       }
+      // A save by another copy while this read is in flight is newer: don't overwrite it.
+      const loadedBefore = readSharedObject(SHARED_ACCOUNTS_KEY, {}).loadedAt || 0;
       const next = await loadAccountsConfig(readTextFile, dir);
+      if ((readSharedObject(SHARED_ACCOUNTS_KEY, {}).loadedAt || 0) !== loadedBefore) return;
       const prev = this.readCustomAccountsState();
-      // An empty file (an editor mid-save) or one that can't be read or parsed is
-      // not "every profile was removed": keep the profiles and their cached data.
-      if (next.empty && prev.allAccounts.length > 0) return;
+      // An empty file is usually an editor mid-save, not "every profile was
+      // removed": keep the profiles and their cached data until the file has
+      // stayed empty for a while (then it was emptied on purpose).
+      if (next.empty && prev.allAccounts.length > 0) {
+        const now = Date.now();
+        if (!this.accountsEmptySince) this.accountsEmptySince = now;
+        if (now - this.accountsEmptySince < ACCOUNTS_EMPTY_GRACE_MS) return;
+      } else {
+        this.accountsEmptySince = 0;
+      }
       if (next.error) {
         if (prev.error !== next.error) {
           setShared(SHARED_ACCOUNTS_KEY, { ...readSharedObject(SHARED_ACCOUNTS_KEY, {}), error: next.error, loadedAt: Date.now() });
