@@ -256,7 +256,8 @@ scan_partial = [False]
 scan_incomplete = [False]
 partial_reasons = set()
 discovery_state = None
-STATE_VERSION = 3
+STATE_VERSION = 4
+STATE_SHARDS = 16                    # progress is split by key hash; only changed shards are rewritten
 
 def mark_partial(reason, incomplete=False):
     scan_partial[0] = True
@@ -472,13 +473,18 @@ def _keep(recs, cutoff):
     return out
 
 class ScanState:
-    """Per-file progress between runs, in ~/.cache/ai-usage-monitor/<name> (0600).
-    Keyed by hashes of log file paths, and holds numeric
-    usage, model names, timestamps and project folder names; never message
-    text. Losing it only costs a full reread.
+    """Per-file progress between runs, in ~/.cache/ai-usage-monitor/ (0600).
+    Keyed by hashes of log file paths, and holds numeric usage, model names,
+    timestamps and project folder names; never message text. Losing it only
+    costs a full reread.
 
-    Several scanners (each Herdr copy, the CLI) can share one cache. <name>.rev
-    holds a random token replaced on every save; a save that finds a token other
+    Storage: <name> holds the discovery cursors; <name>.s0 … <name>.sf hold the
+    per-file entries, split by the first hex digit of their key, so a scan that
+    touched a few active logs rewrites only their shards instead of the whole
+    cache (STATE_SHARDS files of at most MAX_STATE_BYTES / STATE_SHARDS each).
+
+    Several scanners (each Herdr copy, the CLI) can share one cache. Every file
+    has a <file>.rev token replaced on each save; a save that finds a token other
     than the one it loaded merges the other writer's entries under the lock
     instead of overwriting them."""
 
@@ -486,33 +492,59 @@ class ScanState:
         self.dir = cache_directory()
         self.name = name
         self.generation = None
-        self.rev = None
         self.keep = keep_secs
         self.old = {}
         self.cursors = {}
+        self.cursors_dirty = False
         self.new = {}
-        self.dirty = False
+        self.changed = set()          # keys put with new content this run
+        self.revs = {}                # file name -> token loaded
         started = _stime.monotonic()
-        raw = None
         try:
             with cache_handle(self.dir) as parent:
                 _lock.flock(parent, _lock.LOCK_SH)
                 self.generation = cache_read(parent, ".generation", 64)
-                self.rev = cache_read(parent, name + ".rev", 64)
-                raw = cache_read(parent, name, MAX_STATE_BYTES)
+                for fname in self._files():
+                    self.revs[fname] = cache_read(parent, fname + ".rev", 64)
+                    raw = cache_read(parent, fname, self._limit(fname))
+                    oversized = bool(raw) and len(raw) > self._limit(fname)
+                    parsed = self._parse(raw) if raw and not oversized else None
+                    if fname == name and raw and parsed is None:
+                        # A pre-shard (v3) single-file cache: replaced by the small
+                        # cursor file on the next save; its logs are read again once.
+                        self.cursors_dirty = True
+                        continue
+                    if oversized:
+                        mark_partial("oversized log cache")
+                    if parsed is None:
+                        continue
+                    if fname == name:
+                        self.cursors = parsed[1]
+                    else:
+                        self.old.update(parsed[0])
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
             mark_partial("unreadable log cache")
-        if raw and len(raw) > MAX_STATE_BYTES:
-            mark_partial("oversized log cache")
-        if raw and len(raw) <= MAX_STATE_BYTES:
-            parsed = self._parse(raw)
-            if parsed is not None:
-                self.old, self.cursors = parsed
-        # Writing the cache back costs about as much as reading it: keep that
-        # much of the scan budget free (on top of what the load already used).
+        # Writing back costs about as much as reading: keep that much of the
+        # scan budget free (on top of what the load already used).
         SAVE_RESERVE[0] = min(SCAN_SECONDS / 2, 2 * (_stime.monotonic() - started))
+
+    def _files(self):
+        return [self.name] + [self._shard_file(i) for i in range(STATE_SHARDS)]
+
+    def _shard_file(self, i):
+        return "%s.s%x" % (self.name, i)
+
+    def _limit(self, fname):
+        return 1024 * 1024 if fname == self.name else MAX_STATE_BYTES // STATE_SHARDS
+
+    @staticmethod
+    def _shard_of(key):
+        try:
+            return int(key[0], 16) % STATE_SHARDS
+        except (ValueError, IndexError, TypeError):
+            return 0
 
     @staticmethod
     def _parse(raw):
@@ -520,11 +552,12 @@ class ScanState:
             d = _sjson.loads(raw.decode("utf-8", "ignore"))
         except Exception:
             return None
-        if not (isinstance(d, dict) and d.get("v") == STATE_VERSION and isinstance(d.get("files"), dict)):
+        if not (isinstance(d, dict) and d.get("v") == STATE_VERSION):
             return None
+        files = d.get("files") if isinstance(d.get("files"), dict) else {}
         cursors = d.get("cursors")
         cursors = {k: v for k, v in cursors.items() if isinstance(v, list) and v and all(type(i) is int and i >= 0 for i in v)} if isinstance(cursors, dict) else {}
-        return d["files"], cursors
+        return files, cursors
 
     def set_cursor(self, key, cursor):
         if self.cursors.get(key) == cursor:
@@ -533,7 +566,7 @@ class ScanState:
             self.cursors.pop(key, None)
         else:
             self.cursors[key] = cursor
-        self.dirty = True
+        self.cursors_dirty = True
 
     def get(self, key):
         ent = self.old.get(_hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest())
@@ -542,17 +575,19 @@ class ScanState:
     def put(self, key, ent, changed):
         ent["seen"] = int(_stime.time())
         ent["source"] = key.split("|", 1)[0]
-        self.new[_hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()] = ent
+        h = _hashlib.sha256(key.encode("utf-8", "surrogateescape")).hexdigest()
+        self.new[h] = ent
         if changed:
-            self.dirty = True
+            self.changed.add(h)
 
-    def _merge(self, base, concurrent):
-        """This run's entries, plus the unvisited ones worth keeping from base.
-        With concurrent=True, base is another writer's newer save: any entry it
-        added or changed is kept, since this run never saw it."""
-        files = dict(self.new)
+    def _merge(self, shard, base, concurrent):
+        """This run's entries for one shard, plus the unvisited ones worth keeping
+        from base. With concurrent=True, base is another writer's newer save:
+        any entry it added or changed is kept, since this run never saw it.
+        Returns (entries, dirty)."""
+        files = {k: e for k, e in self.new.items() if self._shard_of(k) == shard}
+        dirty = concurrent or any(k in self.changed for k in files)
         now = _stime.time()
-        dropped = False
         for k, e in base.items():
             if k in files:
                 continue
@@ -560,64 +595,82 @@ class ScanState:
                     self.keep and isinstance(e, dict) and now - (e.get("seen") or 0) < self.keep):
                 files[k] = e
             else:
-                dropped = True
-        return files, dropped
+                dirty = True
+        return files, dirty
+
+    def _write(self, parent, fname, payload, entries=None):
+        """Streams one cache file (entries newest first, bounded) and swaps it in."""
+        limit = self._limit(fname)
+        tmp, fd = cache_temp(parent)
+        try:
+            encoder = _sjson.JSONEncoder(separators=(",", ":"))
+            with _sos.fdopen(fd, "w", encoding="ascii") as f:
+                header = encoder.encode(payload)[:-1] + ',"files":{'
+                remaining = limit - len(header) - 2
+                f.write(header)
+                comma = ""
+                def _mt_key(pair):
+                    v = pair[1].get("mt", 0) if isinstance(pair[1], dict) else 0
+                    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+                for key, entry in sorted((entries or {}).items(), key=_mt_key, reverse=True):
+                    start = f.tell()
+                    prefix = comma + encoder.encode(key) + ":"
+                    size = len(prefix)
+                    f.write(prefix)
+                    for chunk in encoder.iterencode(entry):
+                        size += len(chunk)
+                        if size > remaining:
+                            f.seek(start)
+                            f.truncate()
+                            mark_partial("log cache capacity")
+                            break
+                        f.write(chunk)
+                    else:
+                        remaining -= size
+                        comma = ","
+                f.write("}}")
+            _sos.replace(tmp, fname, src_dir_fd=parent, dst_dir_fd=parent)
+            tmp = None
+            rtmp, rfd = cache_temp(parent)
+            with _sos.fdopen(rfd, "wb") as rf:
+                rf.write(_secrets.token_hex(16).encode("ascii"))
+            _sos.replace(rtmp, fname + ".rev", src_dir_fd=parent, dst_dir_fd=parent)
+        finally:
+            if tmp is not None:
+                _sos.unlink(tmp, dir_fd=parent)
 
     def save(self):
-        files, dropped = self._merge(self.old, False)
-        if not (self.dirty or dropped):
+        by_shard = [dict() for _ in range(STATE_SHARDS)]
+        for k, e in self.old.items():
+            by_shard[self._shard_of(k)][k] = e
+        plan = {}
+        for i in range(STATE_SHARDS):
+            entries, dirty = self._merge(i, by_shard[i], False)
+            if dirty:
+                plan[i] = entries
+        if not plan and not self.cursors_dirty:
             return
         try:
             with cache_handle(self.dir, create=True) as parent:
-                # One writer at a time; the revision check and the write happen
-                # under the same lock, so a concurrent save is merged, never lost.
+                # One writer at a time; each file's revision check and write
+                # happen under the same lock, so a concurrent save is merged.
                 _lock.flock(parent, _lock.LOCK_EX)
                 if cache_read(parent, ".generation", 64) != self.generation:
                     return
-                if cache_read(parent, self.name + ".rev", 64) != self.rev:
-                    raw = cache_read(parent, self.name, MAX_STATE_BYTES)
-                    parsed = self._parse(raw) if raw and len(raw) <= MAX_STATE_BYTES else None
+                for i in range(STATE_SHARDS):
+                    fname = self._shard_file(i)
+                    if cache_read(parent, fname + ".rev", 64) == self.revs.get(fname):
+                        continue
+                    if i not in plan:
+                        continue  # only the other writer changed this shard: leave it
+                    raw = cache_read(parent, fname, self._limit(fname))
+                    parsed = self._parse(raw) if raw and len(raw) <= self._limit(fname) else None
                     if parsed is not None:
-                        files, _ = self._merge(parsed[0], True)
-                tmp, fd = cache_temp(parent)
-                try:
-                    # Stream bounded encoded entries. Recent files receive the cache space first.
-                    encoder = _sjson.JSONEncoder(separators=(",", ":"))
-                    remaining = MAX_STATE_BYTES
-                    with _sos.fdopen(fd, "w", encoding="ascii") as f:
-                        header = encoder.encode({"v": STATE_VERSION, "cursors": self.cursors})[:-1] + ',"files":{'
-                        remaining -= len(header) + 2
-                        f.write(header)
-                        comma = ""
-                        def _mt_key(pair):
-                            v = pair[1].get("mt", 0) if isinstance(pair[1], dict) else 0
-                            return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
-                        for key, entry in sorted(files.items(), key=_mt_key, reverse=True):
-                            start = f.tell()
-                            prefix = comma + encoder.encode(key) + ":"
-                            size = len(prefix)
-                            f.write(prefix)
-                            for chunk in encoder.iterencode(entry):
-                                size += len(chunk)
-                                if size > remaining:
-                                    f.seek(start)
-                                    f.truncate()
-                                    mark_partial("log cache capacity")
-                                    break
-                                f.write(chunk)
-                            else:
-                                remaining -= size
-                                comma = ","
-                        f.write("}}")
-                    _sos.replace(tmp, self.name, src_dir_fd=parent, dst_dir_fd=parent)
-                    tmp = None
-                    rtmp, rfd = cache_temp(parent)
-                    with _sos.fdopen(rfd, "wb") as rf:
-                        rf.write(_secrets.token_hex(16).encode("ascii"))
-                    _sos.replace(rtmp, self.name + ".rev", src_dir_fd=parent, dst_dir_fd=parent)
-                finally:
-                    if tmp is not None:
-                        _sos.unlink(tmp, dir_fd=parent)
+                        plan[i], _ = self._merge(i, parsed[0], True)
+                for i, entries in plan.items():
+                    self._write(parent, self._shard_file(i), {"v": STATE_VERSION}, entries)
+                if self.cursors_dirty:
+                    self._write(parent, self.name, {"v": STATE_VERSION, "cursors": self.cursors})
         except (OSError, ValueError, TypeError):
             mark_partial("unwritable log cache")
 
@@ -1390,8 +1443,9 @@ with cache_handle(cache_directory(), create=True) as parent:
     finally:
         if tmp is not None:
             _sos.unlink(tmp, dir_fd=parent)
-    for name in ("local-tokens-v1.json", "agent-spend-v1.json", "local-llm-v1.json",
-                 "local-tokens-v1.json.rev", "agent-spend-v1.json.rev", "local-llm-v1.json.rev"):
+    bases = ("local-tokens-v1.json", "agent-spend-v1.json", "local-llm-v1.json")
+    names = [b + sfx for b in bases for sfx in [""] + [".s%x" % i for i in range(16)]]
+    for name in names + [n + ".rev" for n in names]:
         try:
             _sos.unlink(name, dir_fd=parent)
         except FileNotFoundError:

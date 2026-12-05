@@ -211,7 +211,7 @@ const SUITES = {
       });
       const pMig = L.planUsageLayout(migrated, null, "main");
       const dMig = JSON.parse(pMig.text);
-      assert(pMig.ok && !pMig.changed && countIds(dMig, L.PANEL_BLOCK_ID) === 1 && countIds(dMig, L.BAR_BLOCK_ID) === 1, "migrated layout with panel under work-body and a sheet gains no second panel");
+      assert(pMig.ok && L.findLayoutNode(dMig, L.PANEL_BLOCK_ID).type === "column" && countIds(dMig, L.PANEL_BLOCK_ID) === 1 && countIds(dMig, L.BAR_BLOCK_ID) === 1, "migrated layout with panel under work-body and a sheet gains no second panel");
       const customBottom = JSON.stringify({
         id: "root", type: "row", children: [{ id: "work", type: "column", children: [
           { id: "work-body", type: "row", children: [{ id: "main", type: "block" }] },
@@ -719,6 +719,28 @@ SUITES.audit5 = (assert) => {
   const k = machineStorageKey("devbox.tail1.ts.net");
   assert(machineStorageKey(null) === "local" && /^host-[0-9a-f]{16}$/.test(k) && !k.includes("devbox") && k === machineStorageKey("devbox.tail1.ts.net"),
     "audit5: machine storage keys are opaque and stable");
+  // Panel corners: an old block-style panel becomes a column, and pane-gap
+  // looks for Herdr's `panel` are mirrored onto ours (look fields only).
+  const gaps = { kind: "choice", label: "Pane gaps", default: "off", choices: [{ value: "off", label: "Off" }, { value: "4", label: "4" }],
+    set: { "4": { sheet: { gap: 4 }, panel: { background: "background", corners: { radii: [11, 11, 11, 11], outside: "chrome" }, padding: 0, hidden: false } } } };
+  const oldPanel = JSON.stringify({ id: "root", type: "column", options: { pane_gaps: gaps }, children: [
+    { id: "work-body", type: "row", children: [{ id: "sheet", type: "row", children: [{ id: "main", type: "block" },
+      { id: "panel", type: "column", hidden: true, children: [] },
+      { id: "ai-usage-panel", type: "block", hidden: true, size: { px: 444 }, min: 300, max: 640, content: { mod: "ai-usage-monitor", props: { mode: "panel" } } }] }] },
+    { id: "status", type: "row", size: { px: 28 }, children: [{ id: "status-main", type: "block" }, { id: "ai-usage-bar", type: "block" }] },
+  ] });
+  const mig = L.planUsageLayout(oldPanel, null, "main");
+  const md = JSON.parse(mig.text);
+  const mp = findId(md, "ai-usage-panel");
+  assert(mig.changed && mp.type === "column" && !mp.content && mp.hidden === true && mp.size.px === 444 && mp.children[0].id === L.PANEL_BODY_ID && mp.children[0].content.props.mode === "panel",
+    "audit5: a block panel migrates to a column and keeps its state");
+  const look = md.options.pane_gaps.set["4"]["ai-usage-panel"];
+  assert(look && look.corners.radii[0] === 11 && look.padding === 0 && !("hidden" in look) && !md.options.pane_gaps.set.off,
+    "audit5: pane-gap looks are mirrored onto the usage panel, without visibility");
+  assert(L.planUsageLayout(mig.text, null, "main").changed === false, "audit5: panel migration and styling are idempotent");
+  const fresh = JSON.parse(L.planUsageLayout(null, MAIN, "main").text);
+  assert(findId(fresh, "ai-usage-panel").type === "column" && findId(fresh, L.PANEL_BODY_ID).content.mod === "ai-usage-monitor", "audit5: new panels are columns");
+
   setShowEmails(false);
   assert(redactText("C:\\Users\\someone\\proj failed") === "~\\proj failed", "audit5: Windows home paths are masked");
 };
