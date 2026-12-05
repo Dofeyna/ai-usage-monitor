@@ -18,6 +18,7 @@ import { normalizeZai } from "./providers/zai.js";
 import { helperExitError, claudeErrorText } from "./providers/claude.js";
 import { runPython, runCli, CREDENTIAL_FILE_MAX_BYTES, SAFE_HTTP_PY } from "./providers/runtime.js";
 import { machineName, setKnownMachines, redactText, stripIdentity, stripHealthIdentity, accountIdentity } from "./format.js";
+import { manualRetryAllowed, nextBackoff, MANUAL_RETRY_AFTER_MS } from "./format.js";
 import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken, formatWeeklyAllowance, formatContextFill, formatCacheWarmth, formatMemoryMb, isHeavyIdleAgent, buildActivityHeatmap, evaluateSpendAlerts, windowTitleText } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
@@ -743,6 +744,43 @@ SUITES.audit5 = (assert) => {
 
   setShowEmails(false);
   assert(redactText("C:\\Users\\someone\\proj failed") === "~\\proj failed", "audit5: Windows home paths are masked");
+
+  // keys.json: only the other platform's duplicate of this mod's shortcut goes.
+  const shipped = () => ({
+    global: { "cmd-shift-u": "mod.open:ai-usage-monitor", "ctrl-shift-u": "mod.open:ai-usage-monitor", "cmd-t": "tab.new" },
+    "layout:main-usage": {
+      "cmd-shift-u": { command: "layout.toggle", args: { id: "ai-usage-panel" } },
+      "ctrl-shift-u": { command: "layout.toggle", args: { id: "ai-usage-panel" } },
+    },
+  });
+  const mac = shipped();
+  assert(L.pruneForeignShortcuts(mac, "macos") === 2 && !("ctrl-shift-u" in mac.global) && !("ctrl-shift-u" in mac["layout:main-usage"])
+    && mac.global["cmd-shift-u"] && mac.global["cmd-t"] === "tab.new", "keys: macOS drops this mod's ctrl-shift-u and keeps cmd-shift-u");
+  const lin = shipped();
+  assert(L.pruneForeignShortcuts(lin, "linux") === 2 && !("cmd-shift-u" in lin.global) && lin.global["ctrl-shift-u"], "keys: Linux drops this mod's cmd-shift-u");
+  const mine = shipped();
+  mine.global["ctrl-shift-u"] = "terminal";
+  delete mine["layout:main-usage"]["cmd-shift-u"];
+  assert(L.pruneForeignShortcuts(mine, "macos") === 0 && mine.global["ctrl-shift-u"] === "terminal" && mine["layout:main-usage"]["ctrl-shift-u"],
+    "keys: a key bound to something else, or the mod's only binding, stays");
+  // Proxy opt-out: only "off" or "system", never a URL.
+  assert(cleanProfileEnv({ AI_USAGE_PROXY: "off" }).env?.AI_USAGE_PROXY === "off" && cleanProfileEnv({ AI_USAGE_PROXY: "System" }).env?.AI_USAGE_PROXY === "System"
+    && cleanProfileEnv({ AI_USAGE_PROXY: "http://proxy:8080" }).refused[0] === "AI_USAGE_PROXY", "proxy: AI_USAGE_PROXY takes off/system only");
+  assert(SAFE_HTTP_PY.includes('== "off"') && SAFE_HTTP_PY.includes('("http", "https")'), "proxy: credentialed requests honor the opt-out and refuse non-http(s) proxies");
+  // 429: one manual try per step backoff, a minute in; Retry-After holds.
+  const steps = [5, 10, 20, 30];
+  const t0 = 1_000_000;
+  const b1 = nextBackoff(null, { now: t0, steps });
+  assert(b1.untilMs === t0 + 5 * 60_000 && b1.attempts === 1 && !manualRetryAllowed(b1, t0 + 1000), "backoff: no manual try in the first minute");
+  assert(manualRetryAllowed(b1, t0 + MANUAL_RETRY_AFTER_MS), "backoff: one manual try a minute into a step backoff");
+  const b2 = nextBackoff({ ...b1, probed: true }, { probe: true, now: t0 + 90_000, steps });
+  assert(b2.untilMs === b1.untilMs && b2.attempts === 1 && !manualRetryAllowed(b2, t0 + 120_000), "backoff: a failed manual try keeps the wait and spends the try");
+  const b3 = nextBackoff(b1, { now: b1.untilMs + 1, steps });
+  assert(b3.attempts === 2 && b3.untilMs === b1.untilMs + 1 + 10 * 60_000, "backoff: an automatic retry still steps up");
+  const s1 = nextBackoff(b1, { retryAfterSec: 900, probe: true, now: t0, steps });
+  assert(s1.serverRetry && s1.untilMs === t0 + 900_000 && !manualRetryAllowed(s1, t0 + 600_000), "backoff: a server Retry-After is honored");
+  assert(manualRetryAllowed(null, t0) && manualRetryAllowed({ untilMs: t0 - 1 }, t0) && !manualRetryAllowed({ untilMs: t0 + 5 }, t0), "backoff: expired or legacy entries");
+  assert(L.pruneForeignShortcuts(null, "macos") === 0 && L.pruneForeignShortcuts({ global: [] }, "macos") === 0, "keys: odd files are left alone");
 };
 
 export default class UnitTests extends View {

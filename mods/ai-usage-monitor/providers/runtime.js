@@ -50,7 +50,19 @@ class _NoRedirect(_ur.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise _ue.HTTPError(req.full_url, code, "refused redirect to " + (_up.urlsplit(newurl).hostname or "?"), headers, fp)
 
-_opener = _ur.build_opener(_NoRedirect)
+def _proxy_handler():
+    # HTTPS through a proxy is a CONNECT tunnel: the proxy sees the provider's
+    # host name, never the credential or the reply. AI_USAGE_PROXY=off (in a
+    # profile's env, or Herdr's environment) connects directly instead. Only
+    # an http(s) proxy for https is used: no plaintext or SOCKS hop.
+    if (_os.environ.get("AI_USAGE_PROXY") or "").strip().lower() == "off":
+        return _ur.ProxyHandler({})
+    proxy = _ur.getproxies().get("https")
+    if not proxy or _up.urlsplit(proxy).scheme not in ("http", "https"):
+        return _ur.ProxyHandler({})
+    return _ur.ProxyHandler({"https": proxy})
+
+_opener = _ur.build_opener(_proxy_handler(), _NoRedirect)
 
 def safe_urlopen(req, timeout=12):
     u = _up.urlsplit(req.full_url)

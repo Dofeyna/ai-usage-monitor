@@ -258,6 +258,15 @@ for section, desired in wanted.items():
         print(f"{section}.{shortcut} already set")
     else:
         print(f"{section}.{shortcut} is bound to something else; left unchanged")
+# keys.json has no per-platform sections, so a herdr.dev install merges both
+# shortcuts. Drop this mod's binding of the other platform's one where this
+# platform's is ours too (macOS Ctrl+Shift+U would only take a terminal key).
+other = "ctrl-shift-u" if shortcut == "cmd-shift-u" else "cmd-shift-u"
+for section, sec in data.items():
+    if isinstance(sec, dict) and is_ours(sec.get(other)) and is_ours(sec.get(shortcut)):
+        del sec[other]
+        changed = True
+        print(f"Removed {section}.{other} (not this platform's shortcut) from {path}")
 if changed:
     try:
         atomic_replace(path, json.dumps(data, indent=2) + "\n", original)

@@ -290,14 +290,16 @@ MAX = ${LAYOUT_MAX_BYTES}
 def bail(code):
     sys.exit(code)
 
-def open_layouts(app_home):
+def open_folder(app_home, folder):
     app_home = os.path.abspath(app_home)
-    if os.path.islink(app_home):
+    if os.path.islink(app_home) or folder not in ("layouts", "."):
         bail(2)
     root_real = os.path.join(os.path.realpath(os.path.dirname(app_home)), os.path.basename(app_home))
     root_fd = os.open(root_real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if folder == ".":
+        return root_fd
     try:
-        return os.open("layouts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+        return os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
     finally:
         os.close(root_fd)
 
@@ -322,9 +324,10 @@ def plain(name):
 
 op, app_home = sys.argv[1], sys.argv[2]
 try:
-    parent = open_layouts(app_home)
+    parent = open_folder(app_home, sys.argv[3])
 except OSError:
     bail(2)
+del sys.argv[3]
 try:
     if op == "read":
         target, source = sys.argv[3], sys.argv[4]
@@ -383,7 +386,7 @@ export async function writeUsageLayout({ exec, appHomeDir, sourceName }) {
     return { ok: false, error: `"${String(sourceName).slice(0, 64)}" is not a plain layout name` };
   }
   const target = `${USAGE_LAYOUT}.json`;
-  const read = await runPython(exec, null, LAYOUT_IO_PY, ["read", appHomeDir, target, `${sourceName}.json`], 5000);
+  const read = await runPython(exec, null, LAYOUT_IO_PY, ["read", appHomeDir, "layouts", target, `${sourceName}.json`], 5000);
   if (read.code !== 0) {
     return { ok: false, error: "The layouts folder or a layout file could not be read safely (symlink, non-regular or too large)." };
   }
@@ -402,7 +405,7 @@ export async function writeUsageLayout({ exec, appHomeDir, sourceName }) {
     }
     const expected = existing == null ? "-" : String(files.existingDigest || "");
     if (!/^(-|[0-9a-f]{64})$/.test(expected)) return { ok: false, error: "Could not read the layout files." };
-    const write = await runPython(exec, null, LAYOUT_IO_PY, ["write", appHomeDir, target, expected, plan.text], 5000);
+    const write = await runPython(exec, null, LAYOUT_IO_PY, ["write", appHomeDir, "layouts", target, expected, plan.text], 5000);
     if (write.code === 3) return { ok: false, error: `${target} changed while writing; left unchanged. Try again.` };
     if (write.code !== 0) return { ok: false, error: `${target} could not be written safely.` };
   }
@@ -454,4 +457,76 @@ finally:
     os.close(root_fd)
 `, [appHomeDir, `${USAGE_LAYOUT}.json`], 5000);
   if (result.code !== 0) throw new Error("Could not safely remove the AI Usage Monitor layout.");
+}
+
+// The shipped keys.json binds both `cmd-shift-u` and `ctrl-shift-u` because it
+// has no per-platform sections, and a herdr.dev install merges both. Only one
+// is this platform's shortcut: the other would take a key from terminal
+// programs (macOS `ctrl-shift-u`) for nothing.
+const SHORTCUTS = { primary: "cmd-shift-u", other: "ctrl-shift-u" };
+
+/** True for an action this mod's keys.json or installer binds. */
+export function isOwnKeyAction(val) {
+  if (val === "mod.open:ai-usage-monitor") return true;
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const args = val.args && typeof val.args === "object" && !Array.isArray(val.args) ? val.args : {};
+  return (
+    (val.command === "mod.open" && args.name === MOD_NAME) ||
+    (val.command === "pane.split" && args.mod === MOD_NAME) ||
+    (val.command === "layout.toggle" && args.id === PANEL_BLOCK_ID)
+  );
+}
+
+/** The shortcut that is not this platform's: `ctrl-shift-u` on macOS, `cmd-shift-u` elsewhere. */
+export function foreignShortcut(platform) {
+  return platform === "macos" ? SHORTCUTS.other : SHORTCUTS.primary;
+}
+
+/**
+ * Drops this mod's binding for the other platform's shortcut from each
+ * keys.json section, but only where the same section also binds this
+ * platform's shortcut to this mod: a key the person bound to anything else,
+ * or set up on its own, stays. Mutates `doc`; returns how many it removed.
+ */
+export function pruneForeignShortcuts(doc, platform) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return 0;
+  const drop = foreignShortcut(platform);
+  const keep = drop === SHORTCUTS.other ? SHORTCUTS.primary : SHORTCUTS.other;
+  let removed = 0;
+  for (const section of Object.values(doc)) {
+    if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+    if (!Object.prototype.hasOwnProperty.call(section, drop)) continue;
+    if (isOwnKeyAction(section[drop]) && isOwnKeyAction(section[keep])) {
+      delete section[drop];
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
+/**
+ * Applies pruneForeignShortcuts to `<app home>/keys.json` through the same
+ * symlink-refusing, compare-and-swap writer as the layout. Returns the count
+ * removed; 0 when there was nothing to do or the file could not be handled.
+ */
+export async function pruneShortcutsFile({ exec, appHomeDir, platform }) {
+  const read = await runPython(exec, null, LAYOUT_IO_PY, ["read", appHomeDir, ".", "keys.json", "keys.json"], 5000);
+  if (read.code !== 0) return 0;
+  let files;
+  let doc;
+  try {
+    files = JSON.parse(String(read.stdout || "").trim());
+    if (typeof files?.existing !== "string") return 0;
+    doc = JSON.parse(files.existing);
+  } catch {
+    return 0;
+  }
+  const removed = pruneForeignShortcuts(doc, platform);
+  if (!removed) return 0;
+  const expected = String(files.existingDigest || "");
+  if (!/^[0-9a-f]{64}$/.test(expected)) return 0;
+  const text = JSON.stringify(doc, null, 2) + "\n";
+  if (text.length > LAYOUT_MAX_BYTES / 4) return 0;
+  const write = await runPython(exec, null, LAYOUT_IO_PY, ["write", appHomeDir, ".", "keys.json", expected, text], 5000);
+  return write.code === 0 ? removed : 0;
 }
