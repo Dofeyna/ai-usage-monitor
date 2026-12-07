@@ -1,6 +1,6 @@
 # AI Usage Monitor
 
-See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity, Copilot, Cursor, OpenCode and 9 more — in a quiet [Herdr](https://herdr.dev) bottom bar, compact sidebar, and a side panel that stays across tabs. It reads usage the way the tools themselves do, so checking **burns zero tokens**.
+See every AI coding quota you pay for (Claude Code, Codex, Grok, Antigravity, Copilot, Cursor, OpenCode and 9 more) in a quiet [Herdr](https://herdr.dev) bottom bar, compact sidebar, and a side panel that stays across tabs. It reads usage the way the tools themselves do, so checking **burns zero tokens**.
 
 ![AI Usage Monitor](preview.png)
 
@@ -21,6 +21,16 @@ See every AI coding quota you pay for — Claude Code, Codex, Grok, Antigravity,
 `Ctrl+Shift+L` cycles layouts. **Settings → Switch back** returns to your previous layout, and **Delete main-usage** (shown from any other layout) removes it.
 
 > **Platforms:** macOS and Linux (provider helpers use POSIX `/bin/sh`, `python3`, `ps`/`lsof`, `pbcopy`/`wl-copy`/`xclip`, and `osascript`/`notify-send`). The shipped `keys.json` binds both `cmd-shift-u` and `ctrl-shift-u` (Herdr's keys file has no per-platform sections), so the shortcut works on Linux without extra setup. On start the mod removes its own binding of the other platform's key from your `keys.json` (on macOS, `ctrl-shift-u`, so terminal programs keep it), and only where the same section also binds this platform's key to the mod.
+
+## What's new in 1.2.2
+
+- **One request per provider, however many copies are open.** The bottom bar, side panel and floating windows share each provider's check. A copy that closes or crashes mid-check frees it within 45 seconds.
+- **Gentler rate limits.** A server's `Retry-After` is honored exactly, even when it is shorter than a minute. A manual Refresh during a backoff gets one early try, and otherwise a toast says when the next try is due.
+- **Proxy opt-out.** Set `AI_USAGE_PROXY=off` in a profile's `env` or Herdr's environment to connect directly.
+- **Cleaner shortcut on macOS.** The mod removes its own `Ctrl+Shift+U` binding there, so terminal programs keep that key.
+- **Security and privacy hardening.** Webhook URLs never enter shared state, command lines or the UI. Helper errors use fixed text. Credential files must be regular files, and identities are removed inside helpers when hidden.
+
+Full notes: [Releases](https://github.com/Dofeyna/ai-usage-monitor/releases).
 
 ## Providers
 
@@ -133,20 +143,22 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
 ## Usage in Herdr
 
-- **Bottom Bar Glimpse** — Always visible on the bottom-right of `main-usage` when at least one provider is available on the active space's machine. Hover for the compact read-only breakdown and host health.
-- **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux) — In `main-usage`: toggle the persistent **AI Usage** side panel (stays visible across all tabs). In any other layout: toggle the floating window.
-- **Command Palette (`Cmd+Shift+P`)** — Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, New Tab, Refresh All Providers, Copy Summary, or Settings & Profiles. (Refresh and Copy need the bar, panel or window to be showing.)
+- **Bottom Bar Glimpse**: Always visible on the bottom-right of `main-usage` when at least one provider is available on the active space's machine. Hover for the compact read-only breakdown and host health.
+- **`Cmd+Shift+U`** (macOS) / **`Ctrl+Shift+U`** (Linux): In `main-usage`, toggles the persistent **AI Usage** side panel (stays visible across all tabs). In any other layout, toggles the floating window.
+- **Command Palette (`Cmd+Shift+P`)**: Search **"AI Usage"** for Toggle Side Panel (All Tabs), Toggle Floating Window, Split Right, Split Down, New Tab, Refresh All Providers, Copy Summary, or Settings & Profiles. (Refresh and Copy need the bar, panel or window to be showing.)
+- **Several copies at once**: The bar, side panel and any floating windows share one live state. Each provider/profile has one check in flight across all of them, and **Refresh All Providers** runs once, not once per copy; every copy shows the new readings. A copy that dies mid-check releases its claim within 45 seconds.
+- **Using Herdr from another computer**: The mod runs inside the Herdr window, so it runs on the computer that shows the window. Provider checks for a remote space run on that space's machine through Herdr's connection.
 - **Inside the panel**:
-  - `0` — **All** overview dashboard
-  - `1`–`9` — Switch between visible provider tabs
-  - `r` — Refresh active tab
-  - `Shift+R` — Reload `ai-usage-accounts.json` and refresh all providers
-  - `Esc` — Close provider picker, Profiles view, side panel, or floating window
+  - `0`: **All** overview dashboard
+  - `1`–`9`: Switch between visible provider tabs
+  - `r`: Refresh active tab
+  - `Shift+R`: Reload `ai-usage-accounts.json` and refresh all providers
+  - `Esc`: Close provider picker, Profiles view, side panel, or floating window
 
 ## Multi-Account Configuration
 
-1. **In-Panel UI (easiest)** — Click **Profiles** in the panel header, pick a provider, target machine, label, and click **Browse…** to select the profile directory, then click **Save Profile**.
-2. **Manual JSON (optional)** — Profiles are saved outside the repo in `~/.config/herdr-app/ai-usage-accounts.json` (see [ai-usage-accounts.example.json](ai-usage-accounts.example.json)):
+1. **In-Panel UI (easiest)**: Click **Profiles** in the panel header, pick a provider, target machine, label, and click **Browse…** to select the profile directory, then click **Save Profile**.
+2. **Manual JSON (optional)**: Profiles are saved outside the repo in `~/.config/herdr-app/ai-usage-accounts.json` (see [ai-usage-accounts.example.json](ai-usage-accounts.example.json)):
 
 ```json
 {
@@ -183,8 +195,8 @@ git clone https://github.com/Dofeyna/ai-usage-monitor.git ~/Development/ai-usage
 ~/Development/ai-usage-monitor/scripts/install.sh --with-keybind --with-bar
 ```
 Flags for `scripts/install.sh`:
-- `--with-keybind` — Binds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) in `~/.config/herdr-app/keys.json`: globally to the floating window (`mod.open`), and in a `layout:main-usage` section to toggle the persistent cross-tab `ai-usage-panel`. Never replaces a binding that isn't this mod's.
-- `--with-bar` — Clones Herdr's default `main` layout to a personal `main-usage` layout (leaving Herdr's shipped `main` untouched), adds the auto-sizing bottom bar (`ai-usage-bar`) and persistent right side panel (`ai-usage-panel`), and switches to `main-usage`. (Press `Ctrl+Shift+L` anytime to switch layouts.)
+- `--with-keybind`: Binds `Cmd+Shift+U` (macOS) / `Ctrl+Shift+U` (Linux) in `~/.config/herdr-app/keys.json`: globally to the floating window (`mod.open`), and in a `layout:main-usage` section to toggle the persistent cross-tab `ai-usage-panel`. Never replaces a binding that isn't this mod's.
+- `--with-bar`: Clones Herdr's default `main` layout to a personal `main-usage` layout (leaving Herdr's shipped `main` untouched), adds the auto-sizing bottom bar (`ai-usage-bar`) and persistent right side panel (`ai-usage-panel`), and switches to `main-usage`. (Press `Ctrl+Shift+L` anytime to switch layouts.)
 
 Already cloned? Pull updates and apply layout changes:
 ```sh
@@ -198,11 +210,11 @@ cd ~/Development/ai-usage-monitor && git pull && ./scripts/install.sh --with-key
 ```
 
 Flags for `scripts/uninstall.sh`:
-- *(no flags)* — Unlinks `~/.config/herdr-app/mods/ai-usage-monitor` (preserves your keybinds, layouts, and `ai-usage-accounts.json`).
-- `--remove-keybind` — Also removes this mod's bindings (`global` and `layout:*` sections) from `~/.config/herdr-app/keys.json`.
-- `--remove-layout` — Also removes `~/.config/herdr-app/layouts/main-usage.json` and switches Herdr back to `main` when the app is running.
-- `--force-remove-dir` — Only needed if `~/.config/herdr-app/mods/ai-usage-monitor` is a real folder rather than this clone's symlink: without it, uninstall leaves the folder in place and exits 1.
-- `--all` — Runs all of the above (keeps `~/.config/herdr-app/ai-usage-accounts.json` intact in case you reinstall later).
+- *(no flags)*: Unlinks `~/.config/herdr-app/mods/ai-usage-monitor` (preserves your keybinds, layouts, and `ai-usage-accounts.json`).
+- `--remove-keybind`: Also removes this mod's bindings (`global` and `layout:*` sections) from `~/.config/herdr-app/keys.json`.
+- `--remove-layout`: Also removes `~/.config/herdr-app/layouts/main-usage.json` and switches Herdr back to `main` when the app is running.
+- `--force-remove-dir`: Only needed if `~/.config/herdr-app/mods/ai-usage-monitor` is a real folder rather than this clone's symlink: without it, uninstall leaves the folder in place and exits 1.
+- `--all`: Runs all of the above (keeps `~/.config/herdr-app/ai-usage-accounts.json` intact in case you reinstall later).
 
 ## Repository Layout (`herdr.dev/mods` compatible)
 
@@ -223,6 +235,7 @@ ai-usage-monitor/
 │       └── providers/               # 16 provider fetchers + accounts, detect, machineHealth, localTokens,
 │                                    # localLlmSavings, statusPage, exportReport, webhook, runtime
 ├── tests/unit/                      # Unit tests (run by scripts/check.sh)
+├── tests/node/                      # Node tests for multi-copy leases, backoff and profile saves (check.sh runs them when Node is installed)
 ├── bin/
 │   └── ai-usage.mjs                 # Optional standalone Node CLI (--json / --line / --wrapped)
 └── scripts/
