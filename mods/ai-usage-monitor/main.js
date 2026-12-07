@@ -152,7 +152,13 @@ const SHARED_BACKOFF_KEY = "ai-usage-monitor.backoff.v1";
 // One in-flight request per provider/profile key across every copy (bar, panel, window):
 // { [key]: { owner, gen, untilMs } }; and the generation of the newest committed result.
 const SHARED_INFLIGHT_PREFIX = "ai-usage-monitor.inflight.v2:";
-const INFLIGHT_LEASE_MS = 120000;
+const INFLIGHT_LEASE_MS = 45000;
+// How often a live lease renews itself; the lease is short enough that a copy
+// that died mid-fetch can't suppress refreshes for long.
+const INFLIGHT_RENEW_MS = 15000;
+// How long a live lease renews itself; after this the lease expires even if
+// the fetch is still running.
+const INFLIGHT_MAX_AGE_MS = 5 * 60_000;
 // Settle time before a claimed lease is trusted (plus up to the same again, randomized).
 const INFLIGHT_SETTLE_MS = 60;
 // The one copy that watches this computer's agent log folders: { owner, untilMs }.
@@ -636,6 +642,7 @@ export default class AIUsageMonitor extends View {
     this.checkFixtures = null;
     this.accountsState = {};
     this.heldLeases = new Map();
+    this.heldLeaseTasks = new Map();
     this.leaseSequence = 0;
     this.accountsRead = 0;
     this.accountsSaveSeen = undefined;
@@ -860,7 +867,7 @@ export default class AIUsageMonitor extends View {
     // logs even while it shows a remote space.
     if (this.loadingTokens.local) return;
     if (!this.claimCommand("log-rescan", LOG_WATCH_SETTLE_MS - 1000)) return;
-    const lease = this.claimInflight("tokens::local");
+    const lease = this.claimInflight("tokens::local", cx);
     if (!lease) {
       this.onLogsChanged(); // A scan is running elsewhere: try again once it settles.
       return;
@@ -1830,7 +1837,7 @@ export default class AIUsageMonitor extends View {
   }
 
   /** Claims one operation without modifying the leases of unrelated operations. */
-  claimInflight(key) {
+  claimInflight(key, cx) {
     if (this.closed) return null;
     const now = Date.now();
     const storageKey = SHARED_INFLIGHT_PREFIX + key;
@@ -1839,6 +1846,25 @@ export default class AIUsageMonitor extends View {
     setShared(storageKey, { token, untilMs: now + INFLIGHT_LEASE_MS });
     if (!this.ownsInflight(key, token)) return null;
     this.heldLeases.set(key, token);
+    // Renew the lease while the fetch runs, so a slow fetch can't look
+    // abandoned to another copy. A copy that dies mid-fetch still expires
+    // within INFLIGHT_LEASE_MS; a hung fetch stops renewing after
+    // INFLIGHT_MAX_AGE_MS.
+    if (cx && typeof cx.spawn === "function") {
+      const started = Date.now();
+      const task = cx.spawn(async (cx) => {
+        for (;;) {
+          await cx.sleep(INFLIGHT_RENEW_MS);
+          if (this.closed || Date.now() - started > INFLIGHT_MAX_AGE_MS) return;
+          if (!this.ownsInflight(key, token)) return;
+          setShared(storageKey, { token, untilMs: Date.now() + INFLIGHT_LEASE_MS });
+        }
+      });
+      if (task && typeof task.cancel === "function") {
+        this.cancelLeaseRenewal(key);
+        this.heldLeaseTasks.set(key, { token, task });
+      }
+    }
     return token;
   }
 
@@ -1858,8 +1884,17 @@ export default class AIUsageMonitor extends View {
     return !this.closed && lease?.token === token && lease.untilMs > Date.now();
   }
 
+  cancelLeaseRenewal(key) {
+    const held = this.heldLeaseTasks?.get(key);
+    if (!held) return;
+    this.heldLeaseTasks.delete(key);
+    try { held.task.cancel(); } catch { /* already done */ }
+  }
+
   releaseInflight(key, token) {
     if (this.heldLeases.get(key) === token) this.heldLeases.delete(key);
+    // Only this token's renewal: a newer claim of the same key keeps its own.
+    if (this.heldLeaseTasks?.get(key)?.token === token) this.cancelLeaseRenewal(key);
     const storageKey = SHARED_INFLIGHT_PREFIX + key;
     if (shared(storageKey)?.token === token) setShared(storageKey, null);
   }
@@ -2214,7 +2249,7 @@ export default class AIUsageMonitor extends View {
       return;
     }
     const revision = shared(SHARED_LOG_REVISION);
-    const spendLease = this.claimInflight("agent-spend");
+    const spendLease = this.claimInflight("agent-spend", cx);
     if (!spendLease) return; // Another copy is reading per-tab spend right now.
     this.loadingAgentSpend = true;
     try {
@@ -2306,7 +2341,7 @@ export default class AIUsageMonitor extends View {
     if (!this.readPrefs().inspectAgentScreens || !this.claimCommand("agent-scan", AGENT_SCAN_MS - 1000)) return;
     // The tick claim is short; a scan of many agents can outlast it. The lease is
     // held for the whole scan so two copies never both send "continue".
-    const scanLease = this.claimInflight("agent-scan");
+    const scanLease = this.claimInflight("agent-scan", cx);
     if (!scanLease) return;
     const revision = shared(SHARED_CACHE_REVISION);
     const screenRevision = shared(SHARED_SCREEN_REVISION);
@@ -2967,7 +3002,7 @@ export default class AIUsageMonitor extends View {
     const bo = this.readBackoffs()[entry.key];
     const backedOff = Boolean(bo && bo.untilMs > Date.now());
     if (backedOff && !(probe && manualRetryAllowed(bo, Date.now()))) return;
-    const lease = this.claimInflight(entry.key);
+    const lease = this.claimInflight(entry.key, cx);
     if (!lease) return; // Another copy is already fetching this profile.
     // Spend the one early try now, so other copies don't make a second one.
     if (backedOff) this.writeBackoff(entry.key, { ...bo, probed: true });
@@ -3053,7 +3088,7 @@ export default class AIUsageMonitor extends View {
     const last = Math.max(this.lastHealthPollAt[mKey] || 0, cached?.fetchedAt || 0);
     if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
 
-    const lease = this.claimInflight(`health::${mKey}`);
+    const lease = this.claimInflight(`health::${mKey}`, cx);
     if (!lease) return;
     this.loadingHealth[mKey] = true;
     this.lastHealthPollAt[mKey] = now;
@@ -3086,7 +3121,7 @@ export default class AIUsageMonitor extends View {
     const last = Math.max(this.lastTokensPollAt[mKey] || 0, cached?.fetchedAt || 0);
     if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
 
-    const lease = this.claimInflight(`tokens::${mKey}`);
+    const lease = this.claimInflight(`tokens::${mKey}`, cx);
     if (!lease) return; // Another copy is scanning these logs.
     this.loadingTokens[mKey] = true;
     this.lastTokensPollAt[mKey] = now;
@@ -3116,7 +3151,7 @@ export default class AIUsageMonitor extends View {
     const last = Math.max(this.lastLocalLlmPollAt[mKey] || 0, cached?.fetchedAt || 0);
     if (!force && last > 0 && now - last < this.pollIntervalMs()) return;
 
-    const lease = this.claimInflight(`llm::${mKey}`);
+    const lease = this.claimInflight(`llm::${mKey}`, cx);
     if (!lease) return;
     this.loadingLocalLlm[mKey] = true;
     this.lastLocalLlmPollAt[mKey] = now;
@@ -3213,7 +3248,7 @@ export default class AIUsageMonitor extends View {
     const providerIds = this.visibleProviders().map((p) => p.id);
     if (providerIds.length === 0) return;
 
-    const lease = this.claimInflight("incidents");
+    const lease = this.claimInflight("incidents", cx);
     if (!lease) return; // Another copy is already polling status pages.
     this.loadingIncidents = true;
     this.lastIncidentsPollAt = now;

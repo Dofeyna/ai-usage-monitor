@@ -829,7 +829,7 @@ export function manualRetryAllowed(backoff, now) {
 export function nextBackoff(prev, { retryAfterSec, probe = false, now, steps }) {
   const attempts = (prev?.attempts || 0) + 1;
   if (Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-    const waitSec = Math.max(60, Math.ceil(retryAfterSec));
+    const waitSec = Math.max(1, Math.ceil(retryAfterSec));
     return { untilMs: now + waitSec * 1000, sinceMs: now, attempts, retryAfterSec: waitSec, serverRetry: true };
   }
   if (probe && prev && prev.untilMs > now) return { ...prev, probed: true };

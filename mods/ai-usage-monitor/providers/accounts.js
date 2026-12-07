@@ -492,7 +492,7 @@ const profileKey = (p) => `${p.provider}\u0000${p.machine}\u0000${p.id}`;
  * key besides "accounts". Only `env` is rewritten, which drops plaintext
  * credentials and unsupported overrides on purpose.
  */
-export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePath, mutate, { attempts = 3 } = {}) {
+export async function saveAccountsConfig(readTextFile, writeTextFile, appHomePath, mutate, { attempts = 6 } = {}) {
   if (!appHomePath) throw new Error("Herdr app home path is unavailable");
   if (typeof mutate !== "function") throw new Error("saveAccountsConfig needs a mutation function");
   const filePath = `${appHomePath}/${ACCOUNTS_FILENAME}`;

@@ -25,7 +25,7 @@ const LEASE = (key) => [...store.shared.keys()].find((k) => k.endsWith(key));
 function makeCopy(Cls) {
   const v = Object.create(Cls.prototype);
   Object.assign(v, {
-    closed: false, heldLeases: new Map(), leaseSequence: 0, accountsState: {}, accountsRead: 0,
+    closed: false, heldLeases: new Map(), heldLeaseTasks: new Map(), leaseSequence: 0, accountsState: {}, accountsRead: 0,
     accountsSaveSeen: undefined, accountsReady: false, accountsEmptySince: 0, loading: {},
     lastPollAt: {}, checkFixtures: null, now: Date.now(),
   });
@@ -35,15 +35,56 @@ function makeCopy(Cls) {
   return v;
 }
 
-function makeCx() {
-  const pending = [];
+// Like Herdr's: spawn returns a Task, and cancelling one leaves its promise
+// pending for ever (here its timers are cleared and settle() stops waiting).
+function makeCx(pending = []) {
+  const timers = new Set();
   const cx = {
-    spawn: (fn) => { pending.push(fn(cx)); },
+    spawn(fn) {
+      const child = makeCx(pending);
+      let stop;
+      const stopped = new Promise((r) => { stop = r; });
+      let done = false;
+      pending.push(Promise.race([fn(child), stopped]).finally(() => { done = true; }));
+      return { cancel: () => { child.stopTimers(); stop(); }, is_done: () => done };
+    },
     notify() {},
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    sleep: (ms) => new Promise((r) => {
+      const t = setTimeout(() => { timers.delete(t); r(); }, ms);
+      timers.add(t);
+    }),
+    stopTimers() { for (const t of timers) clearTimeout(t); timers.clear(); },
     settle: async () => { while (pending.length) await pending.shift(); },
   };
   return cx;
+}
+
+// A cx whose sleeps resolve only on tick(), and a clock the test moves.
+function manualCx() {
+  const sleepers = [];
+  const tasks = [];
+  const cx = {
+    spawn(fn) {
+      const task = { cancelled: false, cancel() { this.cancelled = true; }, is_done: () => false };
+      tasks.push(task);
+      fn({ ...cx, sleep: () => new Promise((r) => sleepers.push(() => { if (!task.cancelled) r(); })) });
+      return task;
+    },
+    notify() {},
+    tasks,
+    async tick() {
+      for (const wake of sleepers.splice(0)) wake();
+      await new Promise((r) => setImmediate(r));
+    },
+  };
+  return cx;
+}
+
+function withClock(fn) {
+  const realNow = Date.now;
+  let offset = 0;
+  Date.now = () => realNow() + offset;
+  return Promise.resolve(fn((ms) => { offset += ms; })).finally(() => { Date.now = realNow; });
 }
 
 async function reload(copy) {
@@ -69,6 +110,52 @@ test("two copies that both read back their claim: only one keeps the lease", asy
   b.releaseInflight("tokens::local", tb);
   a.releaseInflight("tokens::local", ta);
   assert.equal(store.shared.get(key), null, "released by its owner only");
+});
+
+test("a live lease renews itself; a dead copy's lease expires within 45 s", () => withClock(async (advance) => {
+  store.shared.clear();
+  const a = makeCopy(CopyA), b = makeCopy(CopyB);
+  const cx = manualCx();
+  const ta = a.claimInflight("tokens::local", cx);
+  assert.ok(ta && cx.tasks.length === 1, "claiming starts a renewal task");
+  for (let i = 0; i < 6; i++) { advance(15_000); await cx.tick(); } // 90 s, past the 45 s lease
+  assert.equal(b.claimInflight("tokens::local"), null, "a renewed lease still blocks other copies");
+  assert.ok(a.ownsInflight("tokens::local", ta));
+
+  // A dies mid-fetch: nothing renews or releases its lease.
+  cx.tasks[0].cancel();
+  advance(44_000);
+  assert.equal(b.claimInflight("tokens::local"), null, "not before the lease runs out");
+  advance(2_000);
+  const tb = b.claimInflight("tokens::local");
+  assert.ok(tb, "another copy takes over once the dead copy's lease expires");
+  b.releaseInflight("tokens::local", tb);
+}));
+
+test("a hung fetch stops renewing after 5 minutes", () => withClock(async (advance) => {
+  store.shared.clear();
+  const a = makeCopy(CopyA), b = makeCopy(CopyB);
+  const cx = manualCx();
+  const ta = a.claimInflight("agent-scan", cx);
+  for (let i = 0; i < 21; i++) { advance(15_000); await cx.tick(); } // 5 min 15 s
+  assert.ok(a.ownsInflight("agent-scan", ta), "still held until the last renewal runs out");
+  advance(45_000);
+  assert.ok(b.claimInflight("agent-scan"), "free once renewals stopped and the lease ran out");
+}));
+
+test("releasing an old token leaves a newer claim's renewal running", () => {
+  store.shared.clear();
+  const a = makeCopy(CopyA);
+  const cx = manualCx();
+  const t1 = a.claimInflight("incidents", cx);
+  a.releaseInflight("incidents", t1);
+  assert.ok(cx.tasks[0].cancelled, "release cancels its own renewal");
+  const t2 = a.claimInflight("incidents", cx);
+  a.releaseInflight("incidents", t1); // stale release, e.g. a late finally
+  assert.equal(cx.tasks[1].cancelled, false, "the newer claim keeps renewing");
+  assert.ok(a.ownsInflight("incidents", t2));
+  a.releaseInflight("incidents", t2);
+  assert.ok(cx.tasks[1].cancelled);
 });
 
 test("an external accounts edit blocks a stale copy until it reloads", async () => {

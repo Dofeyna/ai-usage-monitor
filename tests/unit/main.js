@@ -779,6 +779,8 @@ SUITES.audit5 = (assert) => {
   assert(b3.attempts === 2 && b3.untilMs === b1.untilMs + 1 + 10 * 60_000, "backoff: an automatic retry still steps up");
   const s1 = nextBackoff(b1, { retryAfterSec: 900, probe: true, now: t0, steps });
   assert(s1.serverRetry && s1.untilMs === t0 + 900_000 && !manualRetryAllowed(s1, t0 + 600_000), "backoff: a server Retry-After is honored");
+  const s2 = nextBackoff(null, { retryAfterSec: 5, now: t0, steps });
+  assert(s2.serverRetry && s2.untilMs === t0 + 5_000, "backoff: a short Retry-After is honored as given");
   assert(manualRetryAllowed(null, t0) && manualRetryAllowed({ untilMs: t0 - 1 }, t0) && !manualRetryAllowed({ untilMs: t0 + 5 }, t0), "backoff: expired or legacy entries");
   assert(L.pruneForeignShortcuts(null, "macos") === 0 && L.pruneForeignShortcuts({ global: [] }, "macos") === 0, "keys: odd files are left alone");
 };
