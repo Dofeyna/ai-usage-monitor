@@ -506,6 +506,11 @@ export function renderLocalLlmSavingsCard(
       .child(div().text_size(10.5).text_color(t.muted).child(emptyHint));
   }
 
+  // OpenRouter routes are only priced when a live models.dev list matched at least
+  // one of the local models.
+  const orPriced = Boolean(savings.openRouter?.available && savings.openRouter.weekTokens > 0);
+  const orUnmatched = orPriced ? Math.max(0, savings.openRouter.localModels - savings.openRouter.pricedModels) : 0;
+
   const todayInOut =
     savings.today.tokens > 0
       ? `${formatTokensCompact(savings.today.tokens)} tok (${formatTokensCompact(savings.today.input)} in / ${formatTokensCompact(savings.today.output)} out)`
@@ -581,6 +586,33 @@ export function renderLocalLlmSavingsCard(
             ),
         ),
     )
+    .when(Boolean(orPriced), (el) =>
+      el.child(
+        div()
+          .id(`${idPrefix}-local-llm-openrouter`)
+          .text_size(10)
+          .text_color(t.muted)
+          .child(
+            baseline === "openrouter"
+              ? `Priced on OpenRouter routes · ${savings.openRouter.pricedModels} of ${savings.openRouter.localModels} models matched` +
+                (orUnmatched > 0 ? ` · ${orUnmatched} priced vs a cloud tier` : "")
+              : `On OpenRouter routes: $${savings.openRouter.weekUsd.toFixed(2)} / 7d` +
+                (savings.openRouter.todayUsd > 0 ? ` · $${savings.openRouter.todayUsd.toFixed(2)} today` : "") +
+                ` · ${savings.openRouter.pricedModels} of ${savings.openRouter.localModels} models matched`,
+          ),
+      ),
+    )
+    .when(
+      Boolean(savings.openRouter?.catalogAvailable) && savings.openRouter.pricedModels === 0,
+      (el) =>
+        el.child(
+          div()
+            .id(`${idPrefix}-local-llm-openrouter-none`)
+            .text_size(10)
+            .text_color(t.dim)
+            .child("None of these models matched an OpenRouter route; savings use cloud tiers."),
+        ),
+    )
     .when((savings.models || []).length > 0, (el) =>
       el.child(
         v_flex()
@@ -619,6 +651,17 @@ export function renderLocalLlmSavingsCard(
                         .text_size(9)
                         .text_color(t.dim)
                         .child(m.runtime),
+                    )
+                    .when(Boolean(m.openRouter), (row) =>
+                      row.child(
+                        div()
+                          .flex_none()
+                          .max_w(120)
+                          .truncate()
+                          .text_size(9)
+                          .text_color(t.dim)
+                          .child(m.openRouter.id),
+                      ),
                     ),
                 )
                 .child(

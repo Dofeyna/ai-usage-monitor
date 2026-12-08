@@ -13,13 +13,19 @@ export const CLOUD_BENCHMARKS = [
   { id: "mini", label: "Haiku 5.5 / GPT-6 Luna", shortLabel: "Mini", inPerM: 0.1, outPerM: 0.5 },
 ];
 
+// Baselines you can price local tokens against. "auto" picks a cloud tier per
+// model; "openrouter" prices each local model against the closest OpenRouter
+// route (falling back to auto when OpenRouter doesn't carry that model).
 export const LOCAL_BASELINE_OPTIONS = [
   { id: "auto", label: "Auto" },
   { id: "sonnet", label: "Sonnet" },
   { id: "opus", label: "Opus" },
   { id: "gpt5", label: "GPT" },
   { id: "gemini", label: "Gemini" },
+  { id: "openrouter", label: "OpenRouter" },
 ];
+
+export const OPENROUTER_BASELINE = "openrouter";
 
 const BENCHMARK_MAP = Object.fromEntries(CLOUD_BENCHMARKS.map((b) => [b.id, b]));
 
@@ -155,6 +161,7 @@ def record_local(runtime, ts, model_raw, inp, out):
     if rec is None:
         rec = {
             "model": m,
+            "rawModel": str(model_raw or m)[:120],
             "runtime": runtime,
             "today": new_bucket(),
             "week": new_bucket(),
@@ -183,7 +190,10 @@ def fresh(st):
 def rec(key, ts, runtime, model, inp, out):
     if ts < earliest_cutoff or inp + out <= 0:
         return []
-    return [[key, ts, runtime, clean_model(model), inp, out]]
+    # Kept close to raw so OpenRouter matching sees the whole name; record_local
+    # does the display cleaning.
+    name = re.sub("[^A-Za-z0-9._:/@+-]", " ", str(model or "")).strip()[:120]
+    return [[key, ts, runtime, name, inp, out]]
 
 def lines_of(src, path, st, handler, ctx0, needles=None, as_json=True):
     collected.extend(scan_lines(state, src + "|" + path, path, st, handler, ctx0, needles, as_json, cutoff=earliest_cutoff))
@@ -436,9 +446,15 @@ for r in collected:
         record_local(rt, ts, model, inp, out)
 
 models_list = sorted(models_map.values(), key=lambda x: x["week"]["tokens"], reverse=True)
-print(json.dumps({"ok": True, "models": models_list, "partial": scan_partial[0], "partialReasons": sorted(partial_reasons)}))
+print(json.dumps({
+    "ok": True,
+    "models": models_list,
+    "partial": scan_partial[0],
+    "partialReasons": sorted(partial_reasons),
+}))
 `;
 
+/** Scans local token counters on one machine. */
 export async function fetchLocalLlmUsage({ exec, machine }) {
   const res = await runPython(exec, machine, LOCAL_LLM_SCRIPT, [], 15000);
   if (res.code !== 0) {
@@ -454,15 +470,226 @@ export async function fetchLocalLlmUsage({ exec, machine }) {
   };
 }
 
+// Suffixes local runtimes and quantizers add that OpenRouter route IDs omit.
+const OR_QUANT_RE =
+  /(?:^|[-_.:/\s])(?:i?q[2-8](?:_[a-z0-9]+)*|fp(?:4|8|16|32)|bf16|f16|f32|[2-8]bit|awq|gptq|gguf|mlx|exl[23])(?=$|[-_.:/\s])/gi;
+const OR_NOISE = new Set([
+  "instruct",
+  "chat",
+  "it",
+  "latest",
+  "preview",
+  "base",
+  "draft",
+  "gguf",
+  "mlx",
+  "awq",
+  "gptq",
+  "fp16",
+  "bf16",
+  "fp8",
+  "f16",
+  "f32",
+]);
+const OR_RUNTIME_PREFIX_RE =
+  /^(?:ollama|lmstudio|local|openai|llamacpp|vllm|hf|huggingface|lmstudio-community|mlx-community|bartowski|unsloth|ggml-org|thebloke)\//i;
+
+function normalizeModelForOr(name) {
+  let s = String(name || "").trim();
+  if (!s) return "";
+  // Full file paths (e.g. LM Studio GGUF paths) -> keep the filename.
+  if (s.startsWith("/") || s.startsWith("~/") || s.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(s) || /\.(?:gguf|bin|safetensors)$/i.test(s)) {
+    const parts = s.replace(/[\\/]+$/, "").split(/[\\/]/);
+    s = parts[parts.length - 1] || s;
+  }
+  s = s.replace(/\.(?:gguf|bin|safetensors)$/i, "");
+  // Strip runtime / quantizer org prefixes while preserving the model slug.
+  while (OR_RUNTIME_PREFIX_RE.test(s)) {
+    s = s.replace(OR_RUNTIME_PREFIX_RE, "");
+  }
+  // If still vendor/model, drop the vendor prefix so local "qwen2.5-coder:32b"
+  // compares cleanly against OpenRouter's "qwen/qwen-2.5-coder-32b-instruct".
+  if (s.includes("/")) {
+    s = s.slice(s.lastIndexOf("/") + 1);
+  }
+  return s.trim();
+}
+
+function tokenizeForOr(raw) {
+  const cleaned = normalizeModelForOr(raw)
+    .toLowerCase()
+    .replace(OR_QUANT_RE, " ")
+    // Split letter->digit boundaries so "qwen2.5", "phi4", "llama3.1", "gemma3"
+    // match "qwen-2.5", "phi-4", "llama-3.1", "gemma-3". Keep "a3b" / "32b" intact.
+    .replace(/([a-z])(\d)/g, (m, a, d, offset, str) => {
+      // Keep active-param MoE tags like "a3b" together.
+      if (a === "a" && /^\d+(?:\.\d+)?b(?:\b|[^a-z0-9])/i.test(str.slice(offset + 1))) return m;
+      return `${a} ${d}`;
+    });
+  const all = cleaned
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const kept = all.filter((t) => !OR_NOISE.has(t));
+  const tokens = kept.length > 0 ? kept : all;
+  const sizes = new Set();
+  for (const t of tokens) {
+    // Capture total parameter sizes like "32b", "70b", "7b", "14b" (not MoE "a3b").
+    if (/^\d+b$/.test(t)) sizes.add(t);
+  }
+  return {
+    tokens: new Set(tokens),
+    compact: tokens.join("").slice(0, 64),
+    sizes,
+  };
+}
+
+function diceSimilarity(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  if (a.length < 2 || b.length < 2) return 0;
+  const bigrams = new Map();
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    bigrams.set(bg, (bigrams.get(bg) || 0) + 1);
+  }
+  let inter = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const n = bigrams.get(bg) || 0;
+    if (n > 0) {
+      inter++;
+      bigrams.set(bg, n - 1);
+    }
+  }
+  return (2 * inter) / (a.length - 1 + (b.length - 1));
+}
+
+function buildOpenRouterIndex(openRouterPrices) {
+  if (!openRouterPrices || typeof openRouterPrices !== "object") return [];
+  const entries = [];
+  for (const [mid, rates] of Object.entries(openRouterPrices)) {
+    if (typeof mid !== "string" || !mid || !Array.isArray(rates) || rates.length < 3) continue;
+    const inPerM = Number(rates[0]);
+    const outPerM = Number(rates[2]);
+    if (!(inPerM > 0) || !(outPerM > 0)) continue;
+    const base = mid.split("/").slice(-1)[0].split(":")[0];
+    const parsed = tokenizeForOr(base);
+    if (parsed.tokens.size === 0 || parsed.compact.length < 4) continue;
+    entries.push({ mid, inPerM, outPerM, ...parsed, isPlain: !mid.includes(":") });
+  }
+  return entries;
+}
+
+/**
+ * Matches a local model name to the closest OpenRouter route in `openRouterPrices`,
+ * ignoring quantization/runtime suffixes and respecting parameter sizes.
+ */
+export function matchOpenRouterModel(modelName, openRouterPrices, prebuiltIndex = null) {
+  const index = prebuiltIndex || buildOpenRouterIndex(openRouterPrices);
+  if (index.length === 0) return null;
+  const want = tokenizeForOr(modelName);
+  if (want.tokens.size === 0 || want.compact.length < 4) return null;
+
+  let best = null;
+  let bestScore = 0;
+  for (const entry of index) {
+    let inter = 0;
+    for (const t of want.tokens) {
+      if (entry.tokens.has(t)) inter++;
+    }
+    const union = want.tokens.size + entry.tokens.size - inter;
+    const jaccard = union > 0 ? inter / union : 0;
+    let sim = diceSimilarity(want.compact, entry.compact);
+
+    // Parameter-size alignment: avoid matching a 32B distill to a 671B flagship
+    // or a 7B model to a 70B model.
+    let sizeAdj = 0;
+    if (want.sizes.size > 0 && entry.sizes.size > 0) {
+      let sameSize = false;
+      for (const sz of want.sizes) {
+        if (entry.sizes.has(sz)) sameSize = true;
+      }
+      sizeAdj = sameSize ? 0.12 : -0.35;
+    } else if (want.sizes.size > 0 && entry.sizes.size === 0) {
+      // Local model specifies a size (e.g. deepseek-r1:32b or phi4:14b), route has none.
+      // Modest penalty so a sized distill route wins when present, while unsized
+      // single-size models like microsoft/phi-4 can still match.
+      sizeAdj = -0.12;
+    }
+
+    let bonus = 0;
+    if (
+      sizeAdj >= 0 &&
+      want.compact.length >= 4 &&
+      entry.compact.length >= 4 &&
+      (want.compact.includes(entry.compact) || entry.compact.includes(want.compact))
+    ) {
+      sim = Math.max(sim, 0.9);
+      bonus = 0.12;
+    }
+
+    let score = 0.5 * jaccard + 0.5 * sim + bonus + sizeAdj;
+    if (entry.isPlain) score += 0.02;
+    if (score > bestScore) {
+      bestScore = score;
+      best = entry;
+    }
+  }
+  if (!best || bestScore < 0.55) return null;
+  return { id: best.mid, inPerM: best.inPerM, outPerM: best.outPerM };
+}
+
+/** Validates a pre-matched OpenRouter object (e.g. from fixtures), or null. */
+function openRouterMatch(m) {
+  const or = m?.openRouter;
+  if (!or || typeof or.id !== "string" || !or.id) return null;
+  const inPerM = Number(or.inPerM);
+  const outPerM = Number(or.outPerM);
+  if (!(inPerM > 0) || !(outPerM > 0)) return null;
+  return { id: or.id, inPerM, outPerM };
+}
+
+/** Cost of tokens at per-million rates. */
+export function computeRatesCostUsd(inputTokens, outputTokens, inPerM, outPerM) {
+  const inp = Math.max(0, Number(inputTokens) || 0);
+  const out = Math.max(0, Number(outputTokens) || 0);
+  return (inp * inPerM + out * outPerM) / 1_000_000;
+}
+
+/**
+ * What one local model is priced against: its matched OpenRouter route when that
+ * baseline is selected, otherwise the closest cloud tier.
+ */
+function benchmarkForModel(m, baseline) {
+  if (baseline === OPENROUTER_BASELINE && m.openRouter) {
+    return {
+      id: OPENROUTER_BASELINE,
+      label: `OpenRouter ${m.openRouter.id}`,
+      shortLabel: "OpenRouter",
+      fullLabel: `OpenRouter ${m.openRouter.id}`,
+      inPerM: m.openRouter.inPerM,
+      outPerM: m.openRouter.outPerM,
+    };
+  }
+  return resolveCloudBenchmark(m.model, baseline);
+}
+
 /**
  * Aggregates raw local LLM token counters across one or more machines and
  * computes both per-model cloud savings (against auto-matched or user-chosen
  * cloud baseline) and a 4-way cloud model comparison matrix (Opus, Sonnet,
  * GPT, Gemini).
  */
-export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFilter = null } = {}) {
+export function summarizeLocalLlmSavings(
+  rawList,
+  { baseline = "auto", runtimeFilter = null, openRouterPrices = null } = {},
+) {
   const scans = rawList || [];
   const partial = scans.some((entry) => entry?.partial === true);
+  const orIndex = buildOpenRouterIndex(openRouterPrices);
+  const catalogAvailable = orIndex.length > 0 || scans.some((entry) => entry?.openRouterAvailable === true);
   const merged = new Map();
   for (const data of scans) {
     if (!data || !Array.isArray(data.models)) continue;
@@ -470,13 +697,19 @@ export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFi
       if (!m?.model) continue;
       if (runtimeFilter && m.runtime !== runtimeFilter) continue;
       const key = `${m.runtime || "local"}::${m.model.toLowerCase()}`;
+      const matchedOr =
+        orIndex.length > 0
+          ? matchOpenRouterModel(m.rawModel || m.model, null, orIndex)
+          : openRouterMatch(m);
       const prev = merged.get(key) || {
         model: m.model,
         runtime: m.runtime || "local",
+        openRouter: matchedOr,
         today: { input: 0, output: 0, tokens: 0, turns: 0 },
         week: { input: 0, output: 0, tokens: 0, turns: 0 },
         month: { input: 0, output: 0, tokens: 0, turns: 0 },
       };
+      if (!prev.openRouter && matchedOr) prev.openRouter = matchedOr;
       for (const win of ["today", "week", "month"]) {
         const s = m[win];
         if (!s) continue;
@@ -499,7 +732,7 @@ export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFi
 
   const models = [];
   for (const m of merged.values()) {
-    const bench = resolveCloudBenchmark(m.model, baseline);
+    const bench = benchmarkForModel(m, baseline);
     const todaySaved = computeBenchmarkCostUsd(m.today.input, m.today.output, bench);
     const weekSaved = computeBenchmarkCostUsd(m.week.input, m.week.output, bench);
     const monthSaved = computeBenchmarkCostUsd(m.month.input, m.month.output, bench);
@@ -526,6 +759,7 @@ export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFi
       model: m.model,
       runtime: m.runtime,
       benchmark: bench,
+      openRouter: m.openRouter,
       today: { ...m.today, savedUsd: todaySaved },
       week: { ...m.week, savedUsd: weekSaved },
       month: { ...m.month, savedUsd: monthSaved },
@@ -544,6 +778,28 @@ export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFi
     monthUsd: computeBenchmarkCostUsd(totals.month.input, totals.month.output, b),
   }));
 
+  // OpenRouter row: each local model at its own matched route's price. Cheaper
+  // than any frontier tier, and the honest "what would this have cost me" figure.
+  const priced = models.filter((m) => m.openRouter);
+  const orUsd = { today: 0, week: 0, month: 0 };
+  for (const m of priced) {
+    for (const win of ["today", "week", "month"]) {
+      orUsd[win] += computeRatesCostUsd(m[win].input, m[win].output, m.openRouter.inPerM, m.openRouter.outPerM);
+    }
+  }
+  const orTokens = priced.reduce((a, m) => a + m.week.tokens, 0);
+  if (priced.length > 0 && orTokens > 0) {
+    cloudComparisonWeek.push({
+      id: OPENROUTER_BASELINE,
+      label: "OpenRouter",
+      fullLabel: "OpenRouter (matched routes)",
+      savedUsd: orUsd.week,
+      todayUsd: orUsd.today,
+      monthUsd: orUsd.month,
+      models: priced.length,
+    });
+  }
+
   return {
     baseline,
     today: totals.today,
@@ -553,5 +809,17 @@ export function summarizeLocalLlmSavings(rawList, { baseline = "auto", runtimeFi
     partial,
     partialReasons: [...new Set(scans.flatMap((entry) => entry?.partialReasons || []))],
     cloudComparisonWeek,
+    openRouter: {
+      // True when at least one local model matched an OpenRouter route.
+      available: priced.length > 0,
+      // True when an OpenRouter price list was supplied (even if 0 models matched).
+      catalogAvailable: catalogAvailable || priced.length > 0,
+      pricedModels: priced.length,
+      localModels: models.length,
+      weekTokens: orTokens,
+      weekUsd: orUsd.week,
+      todayUsd: orUsd.today,
+      monthUsd: orUsd.month,
+    },
   };
 }

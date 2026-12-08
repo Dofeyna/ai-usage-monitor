@@ -10,7 +10,7 @@ import { spendKind, AGENT_SPEND_SCRIPT } from "./providers/agentSpend.js";
 import { LOCAL_TOKENS_SCRIPT, SCAN_PY } from "./providers/localTokens.js";
 import { LOCAL_LLM_SCRIPT } from "./providers/localLlmSavings.js";
 import { priceSourceSummary, PRICE_LIST_URL } from "./providers/priceList.js";
-import { autoMatchCloudBenchmark, summarizeLocalLlmSavings } from "./providers/localLlmSavings.js";
+import { autoMatchCloudBenchmark, matchOpenRouterModel, summarizeLocalLlmSavings } from "./providers/localLlmSavings.js";
 import { formatEntryTitle, describeProviderError, cleanProfileEnv, parseAccountsConfig, resolveProviderEntries, profileCredentialError, serializeAccountsConfig, parseCustomPrices, parseWebhookConfig, buildLaunchArgv, applyAccountsMutation, hasUrlUserinfo, machineStorageKey } from "./providers/accounts.js";
 import { buildCsvReport, buildJsonReport, buildWeeklyWrapped, csvCell, makeNamer } from "./providers/exportReport.js";
 import { describeWebhookTarget } from "./providers/webhook.js";
@@ -603,6 +603,129 @@ SUITES.repeatAudit = (assert) => {
   const llm = summarizeLocalLlmSavings([{ models: [], partial: true, partialReasons: ["oversized JSON log"] }]);
   assert(llm?.partial && llm.week.tokens === 0 && llm.partialReasons[0] === "oversized JSON log",
     "partial local LLM scans remain visible when there are no valid models");
+};
+
+// OpenRouter pricing for local models: matched routes price each model, unmatched
+// ones keep a cloud benchmark, and nothing claims an OpenRouter figure when no
+// price list was supplied.
+SUITES.localLlmOpenRouter = (assert) => {
+  const prices = {
+    "qwen/qwen3-coder": [0.3, 0.3, 1.0],
+    "qwen/qwen3-coder-30b-a3b-instruct": [0.07, 0.07, 0.28],
+    "qwen/qwen-2.5-coder-32b-instruct": [0.07, 0.07, 0.16],
+    "deepseek/deepseek-r1": [0.55, 0.14, 2.19],
+    "deepseek/deepseek-r1-distill-qwen-32b": [0.12, 0.12, 0.18],
+    "meta-llama/llama-3.1-8b-instruct": [0.02, 0.02, 0.05],
+    "meta-llama/llama-3.1-70b-instruct": [0.4, 0.4, 0.4],
+    "microsoft/phi-4": [0.07, 0.07, 0.14],
+  };
+
+  assert(
+    matchOpenRouterModel("qwen3-coder:30b-a3b-q4_K_M", prices)?.id === "qwen/qwen3-coder-30b-a3b-instruct",
+    "matcher strips quantization suffixes and matches MoE coder route",
+  );
+  assert(
+    matchOpenRouterModel("deepseek-r1:32b", prices)?.id === "deepseek/deepseek-r1-distill-qwen-32b" &&
+      matchOpenRouterModel("deepseek-r1-32b-mlx", prices)?.id === "deepseek/deepseek-r1-distill-qwen-32b",
+    "matcher prefers 32B distill over 671B flagship for 32B local models",
+  );
+  assert(
+    matchOpenRouterModel(
+      "/Users/dev/.lmstudio/models/lmstudio-community/DeepSeek-R1-Distill-Qwen-32B-GGUF/DeepSeek-R1-Distill-Qwen-32B-Q4_K_M.gguf",
+      prices,
+    )?.id === "deepseek/deepseek-r1-distill-qwen-32b",
+    "matcher extracts filename from full LM Studio GGUF paths",
+  );
+  assert(
+    matchOpenRouterModel("phi4:14b", prices)?.id === "microsoft/phi-4" &&
+      matchOpenRouterModel("llama3.1:405b", prices) === null &&
+      matchOpenRouterModel("my-custom-finetune-v1", prices) === null,
+    "matcher handles unsized single-size models and rejects mismatched sizes or unknown models",
+  );
+
+  const scan = (models) => [{ models, partial: false, partialReasons: [] }];
+  const model = (name, rt, inp, out, openRouter = null, rawModel = null) => ({
+    model: name,
+    ...(rawModel ? { rawModel } : {}),
+    runtime: rt,
+    openRouter,
+    today: { input: 0, output: 0, tokens: 0, turns: 0 },
+    week: { input: inp, output: out, tokens: inp + out, turns: 1 },
+    month: { input: inp, output: out, tokens: inp + out, turns: 1 },
+  });
+  const qwen = model("qwen3-coder:30b-a3b-q4_K_M", "ollama", 1_000_000, 200_000);
+  const plain = model("my-local-model", "lmstudio", 500_000, 100_000);
+
+  const orSum = summarizeLocalLlmSavings(scan([qwen, plain]), {
+    baseline: "openrouter",
+    openRouterPrices: prices,
+  });
+  assert(orSum.baseline === "openrouter", "the OpenRouter baseline stays the selected baseline");
+  const orRow = orSum.cloudComparisonWeek.find((c) => c.id === "openrouter");
+  assert(
+    orRow && Math.abs(orRow.savedUsd - (1 * 0.07 + 0.2 * 0.28)) < 1e-9 && orRow.models === 1,
+    "the OpenRouter row only counts tokens from models with a matched route",
+  );
+  assert(
+    orSum.openRouter.available && orSum.openRouter.catalogAvailable &&
+      orSum.openRouter.pricedModels === 1 && orSum.openRouter.localModels === 2 &&
+      Math.abs(orSum.openRouter.weekUsd - orRow.savedUsd) < 1e-9,
+    "the OpenRouter block reports matched models and the same week figure",
+  );
+  const byName = (n) => orSum.models.find((m) => m.model === n);
+  assert(
+    byName("qwen3-coder:30b-a3b-q4_K_M")?.benchmark.id === "openrouter" && byName("my-local-model")?.benchmark.id !== "openrouter",
+    "unmatched models keep a cloud benchmark under the OpenRouter baseline",
+  );
+
+  const noOr = summarizeLocalLlmSavings(scan([plain]), { openRouterPrices: prices });
+  assert(
+    !noOr.openRouter.available && noOr.openRouter.catalogAvailable && noOr.openRouter.pricedModels === 0 &&
+      !noOr.cloudComparisonWeek.some((c) => c.id === "openrouter") && noOr.week.savedUsd > 0,
+    "no OpenRouter row is added when nothing matched a route, while catalogAvailable stays true",
+  );
+
+  const mergedMachines = summarizeLocalLlmSavings(
+    [
+      { models: [model("qwen3-coder", "ollama", 100_000, 50_000, null)], partial: false, partialReasons: [] },
+      { models: [model("qwen3-coder", "ollama", 100_000, 50_000, { id: "qwen/qwen3-coder", inPerM: 0.3, outPerM: 1.0 })], partial: false, partialReasons: [] },
+    ],
+    { baseline: "openrouter" },
+  );
+  assert(
+    mergedMachines.openRouter.available && mergedMachines.models[0]?.openRouter?.id === "qwen/qwen3-coder",
+    "multi-machine merge preserves a valid OpenRouter match from a later scan",
+  );
+
+  const bad = summarizeLocalLlmSavings(
+    scan([model("qwen3-coder", "ollama", 1_000_000, 0, { id: "qwen/qwen3-coder", inPerM: 0, outPerM: "x" })]),
+    { baseline: "openrouter" },
+  );
+  assert(!bad.openRouter.available && Number.isFinite(bad.week.savedUsd),
+    "an OpenRouter match with unusable rates falls back to a cloud benchmark");
+
+  const csvRedacted = buildCsvReport({ liveItems: [], localLlmSavings: orSum, redact: true });
+  assert(
+    csvRedacted.includes("local_llm_vs_openrouter_7d") && !csvRedacted.includes("qwen/qwen3-coder"),
+    "the redacted CSV export carries the OpenRouter row without leaking the route id",
+  );
+  const jsonRedacted = JSON.parse(buildJsonReport({ liveItems: [], localLlmSavings: orSum, redact: true }));
+  assert(
+    jsonRedacted.localLlmSavings.models.every((m) => m.openRouterRoute !== "qwen/qwen3-coder-30b-a3b-instruct") &&
+      jsonRedacted.localLlmSavings.models.some((m) => m.openRouterRoute === "route-1" && m.comparedAgainst === "OpenRouter"),
+    "the redacted JSON export anonymizes OpenRouter route ids and comparedAgainst labels",
+  );
+  const jsonFull = JSON.parse(buildJsonReport({ liveItems: [], localLlmSavings: orSum, redact: false }));
+  assert(
+    Math.abs(jsonFull.localLlmSavings.openRouter.weekUsd - orSum.openRouter.weekUsd) < 1e-9 &&
+      jsonFull.localLlmSavings.models.some((m) => m.openRouterRoute === "qwen/qwen3-coder-30b-a3b-instruct"),
+    "the unredacted JSON export carries the OpenRouter block and the per-model route",
+  );
+
+  assert(
+    LOCAL_LLM_SCRIPT.includes('"rawModel"'),
+    "LOCAL_LLM_SCRIPT preserves rawModel so JS matching sees the full local model name",
+  );
 };
 
 SUITES.audit4 = (assert) => {

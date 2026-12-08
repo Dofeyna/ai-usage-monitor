@@ -567,6 +567,7 @@ function buildCheckFixtures(now) {
           {
             model: "qwen2.5-coder:32b",
             runtime: "ollama",
+            openRouter: { id: "qwen/qwen3-coder-30b-a3b-instruct", inPerM: 0.07, outPerM: 0.28 },
             today: { input: 620000, output: 140000, tokens: 760000, turns: 28 },
             week: { input: 3400000, output: 780000, tokens: 4180000, turns: 152 },
             month: { input: 8900000, output: 2100000, tokens: 11000000, turns: 410 },
@@ -574,6 +575,7 @@ function buildCheckFixtures(now) {
           {
             model: "deepseek-r1-32b-mlx",
             runtime: "lmstudio",
+            openRouter: { id: "deepseek/deepseek-r1-0528", inPerM: 0.5, outPerM: 2.15 },
             today: { input: 240000, output: 85000, tokens: 325000, turns: 12 },
             week: { input: 1150000, output: 390000, tokens: 1540000, turns: 64 },
             month: { input: 2900000, output: 950000, tokens: 3850000, turns: 160 },
@@ -3192,6 +3194,18 @@ export default class AIUsageMonitor extends View {
     return { ...(live || {}), ...(hasCustom ? custom : {}) };
   }
 
+  /**
+   * OpenRouter per-million rates from the price cache, or null on built-in prices.
+   * Local-model savings then fall back to the cloud benchmark tiers.
+   */
+  liveOpenRouterPrices() {
+    if (this.checkFixtures || this.readPrefs().priceSource !== "live") return null;
+    const cache = this.readPriceCache();
+    const map = cache.openRouter;
+    if (!map || typeof map !== "object" || Object.keys(map).length === 0) return null;
+    return map;
+  }
+
   /** Recount costs after the price source or list changes. */
   repriceLocalStats(cx) {
     for (const m of this.targetMachines()) this.refreshLocalTokens(cx, true, m);
@@ -3215,18 +3229,33 @@ export default class AIUsageMonitor extends View {
     const cache = this.readPriceCache();
     const now = Date.now();
     const due = cache.error ? (cache.checkedAt || 0) + PRICE_RETRY_MS : (cache.fetchedAt || 0) + PRICE_REFRESH_MS;
-    if (!force && now < due) return;
+    // A cached list without an openRouter block (written before that block existed)
+    // is stale, so refetch once without ETag instead of waiting out the day.
+    const missingRoutes = Boolean(cache.prices && !cache.openRouter);
+    if (!force && !missingRoutes && now < due) return;
     if (!this.claimCommand("price-list", 60 * 1000)) return; // one copy fetches
     this.loadingPrices = true;
     cx.spawn(async (cx) => {
       try {
-        const res = await fetchPriceList({ exec, etag: cache.prices ? cache.etag || "" : "" });
+        // Re-fetch without the etag when the routes are missing, or models.dev would
+        // answer 304 and we'd never learn them.
+        const res = await fetchPriceList({ exec, etag: cache.prices && !missingRoutes ? cache.etag || "" : "" });
         const at = Date.now();
         if (res.notModified) {
           setShared(SHARED_PRICES_KEY, { ...cache, fetchedAt: at, checkedAt: at, error: null });
         } else {
-          setShared(SHARED_PRICES_KEY, { fetchedAt: at, checkedAt: at, etag: res.etag, count: res.count, prices: res.prices, error: null });
-          if (JSON.stringify(res.prices) !== JSON.stringify(cache.prices || null)) this.repriceLocalStats(cx);
+          setShared(SHARED_PRICES_KEY, {
+            fetchedAt: at,
+            checkedAt: at,
+            etag: res.etag,
+            count: res.count,
+            prices: res.prices,
+            openRouter: res.openRouter,
+            error: null,
+          });
+          if (JSON.stringify(res.prices) !== JSON.stringify(cache.prices || null)) {
+            this.repriceLocalStats(cx);
+          }
         }
       } catch {
         setShared(SHARED_PRICES_KEY, { ...cache, checkedAt: Date.now(), error: "Could not refresh API prices." });
@@ -3388,6 +3417,7 @@ export default class AIUsageMonitor extends View {
     return summarizeLocalLlmSavings(rawList, {
       baseline: this.readPrefs().localLlmBaseline || "auto",
       runtimeFilter,
+      openRouterPrices: this.liveOpenRouterPrices(),
     });
   }
 
@@ -3421,6 +3451,11 @@ export default class AIUsageMonitor extends View {
       lines.push(
         `Local LLM Saved: $${llmSavings.week.savedUsd.toFixed(2)} / 7d (${formatTokensCompact(llmSavings.week.tokens)} tok · MTD $${llmSavings.month.savedUsd.toFixed(2)})`,
       );
+      if (llmSavings.openRouter?.available && llmSavings.openRouter.weekTokens > 0) {
+        lines.push(
+          `Same on OpenRouter routes: ~$${llmSavings.openRouter.weekUsd.toFixed(2)} / 7d (${llmSavings.openRouter.pricedModels} matched models)`,
+        );
+      }
     }
     const text = lines.join("\n");
     cx.spawn(async (cx) => {

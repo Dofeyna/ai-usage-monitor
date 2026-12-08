@@ -770,38 +770,52 @@ export function renderSettingsView(view, t) {
             ),
         )
         .child(
-          h_flex()
-            .items_center()
-            .justify_between()
-            .gap(8)
-            .child(div().text_size(11.5).text_color(t.muted).child("Local LLM comparison"))
+          v_flex()
+            .gap(3)
             .child(
               h_flex()
-                .gap(4)
-                .children(
-                  LOCAL_BASELINE_OPTIONS.map((opt) => {
-                    const active = (prefs.localLlmBaseline || "auto") === opt.id;
-                    return div()
-                      .id(`llm-base-${opt.id}`)
-                      .px(7)
-                      .h(24)
-                      .flex()
-                      .items_center()
-                      .rounded(6)
-                      .border(1)
-                      .border_color(active ? t.accent : t.border)
-                      .bg(active ? t.selected : t.background)
-                      .text_size(10.5)
-                      .text_color(active ? t.foreground : t.muted)
-                      .cursor_pointer()
-                      .hover((s) => s.bg(active ? t.selected : t.hover))
-                      .on_mouse_down("left", stop)
-                      .on_click((_e, cx) => {
-                        view.updatePrefs({ localLlmBaseline: opt.id });
-                        cx.notify();
-                      })
-                      .child(opt.label);
-                  }),
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .child(div().text_size(11.5).text_color(t.muted).child("Local LLM comparison"))
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .children(
+                      LOCAL_BASELINE_OPTIONS.map((opt) => {
+                        const active = (prefs.localLlmBaseline || "auto") === opt.id;
+                        return div()
+                          .id(`llm-base-${opt.id}`)
+                          .px(7)
+                          .h(24)
+                          .flex()
+                          .items_center()
+                          .rounded(6)
+                          .border(1)
+                          .border_color(active ? t.accent : t.border)
+                          .bg(active ? t.selected : t.background)
+                          .text_size(10.5)
+                          .text_color(active ? t.foreground : t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(active ? t.selected : t.hover))
+                          .on_mouse_down("left", stop)
+                          .on_click((_e, cx) => {
+                            view.updatePrefs({ localLlmBaseline: opt.id });
+                            cx.notify();
+                          })
+                          .child(opt.label);
+                      }),
+                    ),
+                ),
+            )
+            .when(
+              (prefs.localLlmBaseline || "auto") === "openrouter" && prefs.priceSource !== "live",
+              (row) =>
+                row.child(
+                  div()
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .child("OpenRouter pricing needs the live models.dev price list (Settings → API prices → Live)."),
                 ),
             ),
         )

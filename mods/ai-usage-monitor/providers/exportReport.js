@@ -87,10 +87,13 @@ export function buildJsonReport({
           week: localLlmSavings.week,
           month: localLlmSavings.month,
           cloudComparisonWeek: localLlmSavings.cloudComparisonWeek || [],
+          openRouter: localLlmSavings.openRouter || null,
           models: (localLlmSavings.models || []).map((m) => ({
             model: name("model", m.model),
             runtime: m.runtime,
-            comparedAgainst: m.benchmark?.label || null,
+            comparedAgainst:
+              redact && m.benchmark?.id === "openrouter" ? "OpenRouter" : m.benchmark?.label || null,
+            openRouterRoute: m.openRouter?.id ? name("route", m.openRouter.id) : null,
             todayTokens: m.today?.tokens || 0,
             todaySavedUsd: Number(Number(m.today?.savedUsd || 0).toFixed(2)),
             weekTokens: m.week?.tokens || 0,
@@ -204,7 +207,21 @@ export function buildCsvReport({ liveItems, localTokens, localLlmSavings, now = 
         name("model", m.model),
         Number(m.week?.savedUsd || 0).toFixed(2),
         "",
-        `${m.week?.tokens || 0} tokens vs ${m.benchmark?.label || "cloud"}`,
+        `${m.week?.tokens || 0} tokens vs ${
+          redact && m.benchmark?.id === "openrouter" ? "OpenRouter" : m.benchmark?.label || "cloud"
+        }`,
+      ]);
+    }
+    if (localLlmSavings.openRouter?.available) {
+      rows.push([
+        "local_llm_vs_openrouter_7d",
+        "local",
+        "",
+        "local",
+        "openrouter_routes",
+        Number(localLlmSavings.openRouter.weekUsd || 0).toFixed(2),
+        "",
+        `${localLlmSavings.openRouter.pricedModels} matched OpenRouter routes`,
       ]);
     }
     for (const cmp of localLlmSavings.cloudComparisonWeek || []) {
@@ -272,6 +289,11 @@ export function buildWeeklyWrapped({
     lines.push(
       `Local LLMs (7d): ${formatTokensCompact(localLlmSavings.week.tokens)} tokens, ~$${Number(localLlmSavings.week.savedUsd || 0).toFixed(2)} saved vs cloud`,
     );
+    if (localLlmSavings.openRouter?.available && localLlmSavings.openRouter.weekTokens > 0) {
+      lines.push(
+        `Same tokens on OpenRouter routes (7d): ~$${Number(localLlmSavings.openRouter.weekUsd || 0).toFixed(2)}`,
+      );
+    }
   }
 
   return lines.join("\n");
