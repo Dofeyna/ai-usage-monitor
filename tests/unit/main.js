@@ -19,7 +19,7 @@ import { helperExitError, claudeErrorText } from "./providers/claude.js";
 import { runPython, runCli, CREDENTIAL_FILE_MAX_BYTES, SAFE_HTTP_PY } from "./providers/runtime.js";
 import { machineName, setKnownMachines, redactText, stripIdentity, stripHealthIdentity, accountIdentity } from "./format.js";
 import { manualRetryAllowed, nextBackoff, MANUAL_RETRY_AFTER_MS } from "./format.js";
-import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, badgeText, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken, formatWeeklyAllowance, formatContextFill, formatCacheWarmth, formatMemoryMb, isHeavyIdleAgent, buildActivityHeatmap, evaluateSpendAlerts, windowTitleText } from "./format.js";
+import { estimateBurnEta, groupDepletionForecast, quotaAlertTag, isMajorIncident, reorderIds, setShowEmails, formatAccountTag, formatAccountSummary, pruneHistoryMap, parseLimitNotice, findSwitchSuggestion, switchAlternatives, switchDismissToken, formatWeeklyAllowance, formatContextFill, formatCacheWarmth, formatMemoryMb, isHeavyIdleAgent, buildActivityHeatmap, evaluateSpendAlerts, windowTitleText } from "./format.js";
 
 const RESULT_PATH = "__RESULT_PATH__";
 const CANARY = "__CANARY__" === "1";
@@ -261,16 +261,6 @@ const SUITES = {
     assert(!isMajorIncident({ indicator: "minor" }) && !isMajorIncident(null), "minor/none are not");
   },
 
-  badge(assert) {
-    const b = (o) => badgeText({ mode: "low", threshold: 0.2, fractions: [0.9, 0.15], majorIncident: false, ...o });
-    assert(b() === "15%", "low mode under threshold -> lowest %");
-    assert(b({ fractions: [0.9, 0.5] }) === null, "low mode, all healthy -> no badge");
-    assert(b({ fractions: [0.9, 0.5], majorIncident: true }) === "!", "healthy + major incident -> !");
-    assert(b({ mode: "always", fractions: [0.9, 0.5] }) === "50%", "always -> lowest %");
-    assert(b({ mode: "off", majorIncident: true }) === null, "off -> nothing");
-    assert(b({ fractions: [] }) === null && b({ fractions: [NaN, undefined] }) === null, "no data -> no badge");
-    assert(b({ mode: "always", fractions: [1.4, -0.2] }) === "0%", "fractions clamped to 0..1");
-  },
   logs(assert) {
     // The Python itself is exercised outside Herdr; these guard the templates.
     const scripts = [LOCAL_TOKENS_SCRIPT, AGENT_SPEND_SCRIPT, LOCAL_LLM_SCRIPT];

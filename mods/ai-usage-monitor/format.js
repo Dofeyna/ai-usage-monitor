@@ -675,20 +675,6 @@ export function isMajorIncident(incident) {
 }
 
 /**
- * Dock badge text. mode: "off" | "low" | "always". fractions: the remaining
- * fraction of each bar group. Shows the lowest percentage when it is at or
- * under the alert threshold (or always), else "!" for a major incident, else null.
- */
-export function badgeText({ mode, threshold, fractions, majorIncident }) {
-  if (mode === "off") return null;
-  const valid = (fractions || []).filter((f) => typeof f === "number" && Number.isFinite(f));
-  const lowest = valid.length ? Math.min(...valid.map(clampFraction)) : null;
-  const low = lowest !== null && threshold > 0 && lowest <= threshold;
-  if (lowest !== null && (mode === "always" || low)) return `${Math.round(lowest * 100)}%`;
-  return majorIncident ? "!" : null;
-}
-
-/**
  * Moves `id` to where `targetId` is: before it when moving left, after it when
  * moving right (the usual drag-to-reorder result). Returns a new array, or the
  * same order when either id is missing.

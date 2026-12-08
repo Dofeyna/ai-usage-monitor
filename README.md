@@ -7,7 +7,7 @@ See every AI coding quota you pay for (Claude Code, Codex, Grok, Antigravity, Co
 ## Why
 
 - **One glance, every account.** `● CLD 42–97%  ● CDX 99%  ● GRK 98%` in the bottom bar; hover for 5-hour and weekly windows, reset times and plan details. Multiple accounts and Herdr machines included.
-- **Warned before you hit the wall.** A notification when an account runs low (click it to open AI Usage and review your healthiest other account), a forecast when your pace will empty a quota before it resets, a Dock badge, and outage alerts from provider status pages.
+- **Warned before you hit the wall.** A notification when an account runs low (click it to open AI Usage and review your healthiest other account), a forecast when your pace will empty a quota before it resets, and outage alerts from provider status pages.
 - **Made for parallel agents.** Each agent tab's tokens, cost, context window fill % (with one-click `/compact` when a Claude session fills up), Claude prompt cache warmth countdown, and when an agent stops on a usage limit: an alert with its reset time, one-click switch to a healthy account, or resume once the limit resets.
 - **Know what your plan is worth.** Token totals, cache hit rate and API-equivalent cost from local logs, per repo and per model; what your local models (Ollama, LM Studio) saved you versus cloud prices.
 - **Private by design.** No monitor telemetry. Live API pricing uses models.dev and can be switched to built-in prices. See [Permissions & Privacy](#permissions--privacy).
@@ -117,11 +117,10 @@ Who you are stays off screen unless you turn on **Settings → Privacy → Show 
 
 **Alerts** (every one can be turned off in **Settings → Alerts & notifications**)
 - **What:** running low (`10%` / `20%` / `30%`, or `Off`), quota reset, provider outages, daily and single-tab API-equivalent spend caps (runaway loop guard), an agent hitting a usage limit, and switch suggestions, each with its own switch.
-- **How:** Herdr toasts, system notifications (macOS Notification Center / Linux `notify-send`), sound, Dock badge, optional Herdr **window title quota** indicator, and opt-in **HTTPS webhooks** (ntfy, Slack, Discord, generic JSON), each with its own switch.
+- **How:** Herdr toasts, system notifications (macOS Notification Center / Linux `notify-send`), sound, optional Herdr **window title quota** indicator, and opt-in **HTTPS webhooks** (ntfy, Slack, Discord, generic JSON), each with its own switch.
 - Clicking a low or reset alert opens the monitor so you can review or launch a healthy account with its current profile settings.
 - **Switch suggestions** can be dismissed until that quota resets; a low account's card keeps a **Switch to …** button either way.
 - **Forecast:** `· out ~40m` in the bar and `Empty in ~40m, resets in 2h` on cards when every account of a provider will run dry before its reset.
-- **Dock badge** (macOS): lowest percentage when low (or always), `!` during a major outage.
 - **Outages:** status pages for Anthropic, OpenAI, GitHub and Cursor; one notification per major incident.
 - **Usage limits in agent tabs:** when a Claude Code, Codex or other agent tab stops on a usage-limit message, you get one alert with its reset time (read from the message, else from the provider's usage). The tab's row offers **Resume at reset** (types `continue` once the limit resets and the agent is waiting), **Resume now** and **Dismiss**. Screen inspection must be enabled in Privacy settings.
 - **Calm rate limits:** honours `Retry-After` and backs off `5m → 10m → 20m → 30m`, keeping the last reading visible until the backoff expires. A manual Refresh tries once more a minute into one of these step backoffs (a failed try doesn't lengthen it), honours a server's `Retry-After` as given, and otherwise says when the next try is due.

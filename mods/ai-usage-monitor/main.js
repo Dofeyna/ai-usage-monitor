@@ -16,7 +16,6 @@ import {
   layouts,
   notify,
   playSound,
-  setBadge,
   setWindowTitle,
   theme,
   props,
@@ -80,7 +79,6 @@ import {
   windowTitleText,
   groupDepletionForecast,
   healthColor,
-  badgeText,
   isMajorIncident,
   quotaAlertTag,
   parseLimitNotice,
@@ -113,7 +111,7 @@ import { renderProviderView } from "./ui/providerView.js";
 import {
   ALERT_THRESHOLDS,
   BAR_DENSITIES,
-  BADGE_MODES,
+  WINDOW_TITLE_MODES,
   BAR_WINDOWS,
   MONTHLY_BUDGET_PRESETS,
   DAILY_SPEND_ALERT_PRESETS,
@@ -610,7 +608,6 @@ export default class AIUsageMonitor extends View {
     this.showSettings = Boolean(p?.settings);
     this.settingsTab = p?.settingsTab || "general";
     this.showProviderPicker = false;
-    this.lastBadge = undefined;
     this.lastWindowTitle = undefined;
     this.providerDrag = null;
     this.privacyMsg = null;
@@ -719,7 +716,7 @@ export default class AIUsageMonitor extends View {
         return;
       }
       this.syncBarLayout();
-      this.syncBadge();
+      this.syncWindowTitle();
       cx.notify();
     });
 
@@ -749,7 +746,7 @@ export default class AIUsageMonitor extends View {
 
     this.refreshAccountsConfig(cx, true);
     this.syncBarLayout();
-    this.syncBadge();
+    this.syncWindowTitle();
     if (!this.detectHandled() && !this.detectState()) {
       this.runDetection(cx);
     }
@@ -992,7 +989,7 @@ export default class AIUsageMonitor extends View {
     for (const id of plan.add) this.refreshProvider(id, cx, false);
     if (plan.add.length) this.refreshIncidents(cx, true);
     this.syncBarLayout();
-    this.syncBadge();
+    this.syncWindowTitle();
     cx.notify();
   }
 
@@ -1158,8 +1155,7 @@ export default class AIUsageMonitor extends View {
       sessionSpendAlertUsd,
       inspectAgentScreens: raw.inspectAgentScreens === true,
       switchHints: raw.switchHints !== false,
-      badgeMode: BADGE_MODES.includes(raw.badgeMode) ? raw.badgeMode : "low",
-      windowTitleMode: BADGE_MODES.includes(raw.windowTitleMode) ? raw.windowTitleMode : "off",
+      windowTitleMode: WINDOW_TITLE_MODES.includes(raw.windowTitleMode) ? raw.windowTitleMode : "off",
       monthlyBudgetUsd,
       enabledProviders,
       showEmails: raw.showEmails === true,
@@ -1291,7 +1287,7 @@ export default class AIUsageMonitor extends View {
         : "Cached data cleared. Monitoring will continue on the next refresh.";
       cx.notify();
     });
-    this.syncBadge();
+    this.syncWindowTitle();
     cx.notify();
   }
 
@@ -2543,36 +2539,18 @@ export default class AIUsageMonitor extends View {
     cx.notify();
   }
 
-  /** Dock badge (macOS) + optional Herdr window title indicator. Only set on change. */
-  syncBadge() {
+  /** Optional Herdr window title indicator. Only set on change. */
+  syncWindowTitle() {
     if (checking()) return;
     const prefs = this.readPrefs();
-    const needGroups = prefs.badgeMode !== "off" || prefs.windowTitleMode !== "off";
-    const groups = needGroups ? this.barProviderGroups(this.activeSpaceMachine(), this.readSnapshots()) : [];
-    const visible = needGroups ? new Set(this.visibleProviders().map((p) => p.id)) : null;
-    const majorIncident = needGroups
+    const enabled = prefs.windowTitleMode !== "off";
+    const groups = enabled ? this.barProviderGroups(this.activeSpaceMachine(), this.readSnapshots()) : [];
+    const visible = enabled ? new Set(this.visibleProviders().map((p) => p.id)) : null;
+    const majorIncident = enabled
       ? Object.entries(this.readIncidentsMap()).some(
           ([pid, inc]) => visible.has(pid) && isMajorIncident(inc),
         )
       : false;
-
-    let text = null;
-    if (prefs.badgeMode !== "off") {
-      text = badgeText({
-        mode: prefs.badgeMode,
-        threshold: prefs.alertThreshold,
-        fractions: groups.map((g) => g.summary.maxFrac),
-        majorIncident,
-      });
-    }
-    if (text !== this.lastBadge) {
-      this.lastBadge = text;
-      try {
-        setBadge(text);
-      } catch {
-        // setBadge is a no-op off macOS; ignore older hosts without it.
-      }
-    }
 
     const title = windowTitleText({
       mode: prefs.windowTitleMode,
@@ -3075,7 +3053,7 @@ export default class AIUsageMonitor extends View {
         this.loading[entry.key] = false;
         if (!this.closed) {
           this.syncBarLayout();
-          this.syncBadge();
+          this.syncWindowTitle();
           cx.notify();
         }
       }
@@ -3291,7 +3269,7 @@ export default class AIUsageMonitor extends View {
           const prev = readSharedObject(SHARED_INCIDENTS_KEY, {});
           setShared(SHARED_INCIDENTS_KEY, { ...prev, ...next });
           this.maybeAlertIncidents(prev, next);
-          this.syncBadge();
+          this.syncWindowTitle();
         }
       } catch {
         // Public status feeds are best-effort.

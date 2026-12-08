@@ -11,8 +11,8 @@ import { machineName, redactText } from "../format.js";
 
 export const ALERT_THRESHOLDS = [0, 0.1, 0.2, 0.3];
 export const BAR_DENSITIES = ["minimal", "compact", "detailed"];
-export const BADGE_MODES = ["off", "low", "always"];
-const BADGE_MODE_LABELS = { off: "Off", low: "When low", always: "Always" };
+export const WINDOW_TITLE_MODES = ["off", "low", "always"];
+const WINDOW_TITLE_MODE_LABELS = { off: "Off", low: "When low", always: "Always" };
 export const BAR_WINDOWS = [
   { id: "min", label: "Lowest" },
   { id: "5h", label: "5h" },
@@ -243,10 +243,10 @@ export function renderAlertsCard(view, t) {
         String(prefs.alertThreshold),
         (id, cx) => {
           view.updatePrefs({ alertThreshold: Number(id) });
-          view.syncBadge();
+          view.syncWindowTitle();
           cx.notify();
         },
-        "The level that counts as low for alerts, the badge and switch suggestions.",
+        "The level that counts as low for alerts and switch suggestions.",
       ),
     )
     .child(toggle("Low quota", "alert-low", "alertLowQuota"))
@@ -288,27 +288,13 @@ export function renderAlertsCard(view, t) {
     .child(
       choiceRow(
         t,
-        "Dock icon badge",
-        "badge-mode",
-        BADGE_MODES.map((mode) => ({ id: mode, label: BADGE_MODE_LABELS[mode] })),
-        prefs.badgeMode,
-        (id, cx) => {
-          view.updatePrefs({ badgeMode: id });
-          view.syncBadge();
-          cx.notify();
-        },
-      ),
-    )
-    .child(
-      choiceRow(
-        t,
         "Window title quota",
         "title-mode",
-        BADGE_MODES.map((mode) => ({ id: mode, label: BADGE_MODE_LABELS[mode] })),
+        WINDOW_TITLE_MODES.map((mode) => ({ id: mode, label: WINDOW_TITLE_MODE_LABELS[mode] })),
         prefs.windowTitleMode,
         (id, cx) => {
           view.updatePrefs({ windowTitleMode: id });
-          view.syncBadge();
+          view.syncWindowTitle();
           cx.notify();
         },
         "Shows the tightest quota in the Herdr window title for Mission Control and app switchers.",
